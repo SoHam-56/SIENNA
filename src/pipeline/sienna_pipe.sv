@@ -503,13 +503,18 @@ module sienna_pipe #(
       lanes_room = 1'b1;
       for (int i = 0; i < NUM_LANES; i++) if (int'(l4_cnt[i]) <= int'(l3_pend)) lanes_room = 1'b0;
     end
-    assign l3_more    = live && (g_state == G_ROUND) && (l3_owed != '0) && (act_bypass || lanes_room);
+    // At most L3_INIT beats outstanding on L3 (granted, not yet arrived): a lane set keeps it through lanes_room, a set the lanes do not
+    // take through l3_out, so L3's checker has L3_INIT slots.
+    logic [GPNAE_ADDR_LINES:0] l3_out;
+    assign l3_more    = live && (g_state == G_ROUND) && (l3_owed != '0) && (act_bypass ? (int'(l3_out) < L3_INIT) : lanes_room);
     assign l3c.credit = l3_grant ? L3_CRW'(L3_INIT) : L3_CRW'(l3_more);
     always_ff @(posedge clk_i or negedge rstn_i)
       if (!rstn_i) begin
         l3_owed <= '0;
         l3_pend <= '0;
+        l3_out  <= '0;
       end else begin
+        l3_out <= l3_out + (GPNAE_ADDR_LINES + 1)'(l3_grant ? L3_INIT : int'(l3_more)) - (GPNAE_ADDR_LINES + 1)'(l3c.put);
         if (l3_grant) l3_owed <= FCNT_W'(PER_LANE - L3_INIT);
         else if (l3_more) l3_owed <= l3_owed - 1'b1;
         if (l3_grant) l3_pend <= (GPNAE_ADDR_LINES + 1)'(L3_INIT);
@@ -1586,7 +1591,7 @@ module sienna_pipe #(
       if (drained && !drained_q) drain_n <= drain_n + 1;
     end
   credit_link_checker #(.SLOTS(2)) l1_chk (.clk_i(clk_i), .rstn_i(rstn_i), .drained_i(drained), .lnk(l1m));
-  credit_link_checker #(.SLOTS(PER_LANE)) l3_chk (.clk_i(clk_i), .rstn_i(rstn_i), .drained_i(drained), .lnk(l3m));
+  credit_link_checker #(.SLOTS(L3_INIT)) l3_chk (.clk_i(clk_i), .rstn_i(rstn_i), .drained_i(drained), .lnk(l3m));  // a set's grant, or the stream's
   credit_link_checker #(.SLOTS(2)) l6_chk (.clk_i(clk_i), .rstn_i(rstn_i), .drained_i(drained), .lnk(l6));
   // L4, L5 (Task 2 carries, Review Focus 5): a lane's words and results, checked on registered terms.
   always_comb begin

@@ -483,7 +483,7 @@ module TB_sienna #(
       if (wc_last_i) wc_open_tb[weight_tile_i[$clog2(WC_TILES)-1]] = 1'b0;
     endtask
 
-    // The bias the mesh captures (bias_push into its bias queue, L0 and L1 stages after the host put) must be want: a zero-extended or flushed bf16 row reads wrong here even where the sums cannot show it.
+    // The bias the mesh captures (bias_push into its bias queue, L0 and L1 stages after the host put, written a cycle later) must be want: a zero-extended or flushed bf16 row reads wrong here even where the sums cannot show it.
     task automatic check_mesh_bias(input logic [N-1:0][ACC_DATA_WIDTH-1:0] want);
       fork
         begin
@@ -494,6 +494,13 @@ module TB_sienna #(
             failed++;
             $display("  [FAIL] Bias check: the mesh captured no bias %0d cycles after the host put", 2 * LINK_STAGES);
           end else begin
+            // The mesh registers the push (bp_v, SystolicMesh ebd8e0f): the entry is written a cycle after the accept, at bq_wr then.
+            @(posedge clk_i);
+            #1;
+            if (!g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.bp_v) begin
+              failed++;
+              $display("  [FAIL] Bias check: the mesh's registered push did not follow its bias_push");
+            end
             q = int'(g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.bq_wr);  // the queue entry this capture writes
             @(posedge clk_i);
             #1;  // the registered entry

@@ -217,6 +217,8 @@ module sienna_pipe #(
   logic [ID_W-1:0] g_next_id, g_set_id, p_next_id, p_set_id, host_next_id;
   // Dropout mode and seed travel with each set, indexed by its id, so sets in flight keep their own.
   logic                  set_train[NUM_IDS];
+  logic                  p_train;  // set_train[p_set_id] as a register, loaded with p_set_id: dropout's mode in every lane (the select by
+                                   // p_set_id into each lane's scale enable and output mux was the fp32 top's DROPOUT, 0.94 ns at ee4faf2)
   logic [LFSR_WIDTH-1:0] set_seed [NUM_IDS];
   logic                  set_accum[NUM_IDS];  // the set is a partial sum: accumulate it, output nothing
   logic set_hold[NUM_IDS], set_add[NUM_IDS];  // int8 residual: a hold set, an add set
@@ -757,7 +759,7 @@ module sienna_pipe #(
           .rst_n        (rstn_i),
           .in           (drp),
           .out          (l9p),
-          .training_mode(set_train[p_set_id]),
+          .training_mode(p_train),
           .reseed_i     (p_accept_qq),
           .seed_i       (lane_seed),
           .seed_early_i (lane_d1),  // lane_seed two cycles ahead
@@ -953,6 +955,7 @@ module sienna_pipe #(
       g_set_id  <= '0;
       p_next_id <= '0;
       p_set_id  <= '0;
+      p_train   <= 1'b0;
       host_next_id <= '0;
       g_pack    <= 1'b0;
       g_ents    <= '0;
@@ -1031,6 +1034,7 @@ module sienna_pipe #(
       if (g_accept || g_null_done) g_next_id <= g_next_id + 1'b1;
       if (p_accept || p_null) begin
         p_set_id  <= p_next_id;
+        p_train   <= set_train[p_next_id];
         p_next_id <= p_next_id + 1'b1;
       end
     end
@@ -1439,6 +1443,10 @@ module sienna_pipe #(
       if (dropout_out_count[i] != lane_windows_total[i]) streaming_complete = 1'b0;
     end
   end
+`ifndef SYNTHESIS
+  a_p_train: assert property (@(posedge clk_i) disable iff (!rstn_i) p_state != P_IDLE |-> p_train == set_train[p_set_id])
+    else $error("sienna_pipe: a_p_train: p_train %b is not set %0d's train bit %b", p_train, p_set_id, set_train[p_set_id]);
+`endif
 
   // One cycle per set, in issue order, with the put of its last word on L9; a partial set completes with no outputs as it passes pooling.
   assign set_complete = pool_done || p_null;

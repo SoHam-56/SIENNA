@@ -1437,15 +1437,32 @@ module sienna_pipe #(
     end
   end
 
+  // streaming_complete as a register, decided a cycle ahead from the counts' next values: each lane's next count is its total when it
+  // is the total and holds, or one under and counts (two compares against constants, no increment in front). The compare of the counts
+  // into pool_done -> set_complete -> gp_sets was the tops' plain-clock group (dropout_out_count -> gp_sets, 0.98 ns at ee4faf2).
+  logic sc_next;
   always_comb begin
-    streaming_complete = 1'b1;
+    sc_next = 1'b1;
     for (int i = 0; i < NUM_LANES; i++) begin
-      if (dropout_out_count[i] != lane_windows_total[i]) streaming_complete = 1'b0;
+      if (p_state == P_IDLE) begin
+        if (lane_windows_total[i] != '0) sc_next = 1'b0;  // the counts clear
+      end else if (dropout_valid_out[i] ? (dropout_out_count[i] != lane_windows_total[i] - 1'b1)
+                                        : (dropout_out_count[i] != lane_windows_total[i])) sc_next = 1'b0;
     end
   end
+  always_ff @(posedge clk_i or negedge rstn_i)
+    if (!rstn_i) streaming_complete <= (MAXPOOL_OUT_COUNT == 0);  // the counts reset to 0
+    else streaming_complete <= sc_next;
 `ifndef SYNTHESIS
+  logic sc_comb;  // the compare it replaces
+  always_comb begin
+    sc_comb = 1'b1;
+    for (int i = 0; i < NUM_LANES; i++) if (dropout_out_count[i] != lane_windows_total[i]) sc_comb = 1'b0;
+  end
   a_p_train: assert property (@(posedge clk_i) disable iff (!rstn_i) p_state != P_IDLE |-> p_train == set_train[p_set_id])
     else $error("sienna_pipe: a_p_train: p_train %b is not set %0d's train bit %b", p_train, p_set_id, set_train[p_set_id]);
+  a_streaming_complete: assert property (@(posedge clk_i) disable iff (!rstn_i) streaming_complete == sc_comb)
+    else $error("sienna_pipe: a_streaming_complete: the registered %b differs from the counts' compare %b", streaming_complete, sc_comb);
 `endif
 
   // One cycle per set, in issue order, with the put of its last word on L9; a partial set completes with no outputs as it passes pooling.

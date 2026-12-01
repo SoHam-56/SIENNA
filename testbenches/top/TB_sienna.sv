@@ -52,6 +52,8 @@ module TB_sienna #(
     logic [N-1:0][ACC_DATA_WIDTH-1:0] bias_i;  // int32 in int8, where it carries the folded input zero point; fp32 bits in floats
     logic [N-1:0][ACC_DATA_WIDTH-1:0] bias_want;  // the bias the mesh must see with this set's put: the file's row, widened exactly
     int bias_checked = 0;  // puts whose bias reached the mesh's bias queue and was compared
+    int bias_cut = 0;  // bias checks a reset() cut: the reset clears the queue inside the check's window, so there is nothing to compare
+    int reset_epoch = 0;  // reset()s so far: a bias check started before one and finishing after it is cut
     // int8: the requantize and GPNAE parameters of the set being started (D-2); zero in other formats
     logic [N-1:0][23:0] req_mult_i;
     logic [N-1:0][5:0]  req_shift_i;
@@ -488,34 +490,38 @@ module TB_sienna #(
       fork
         begin
           automatic int q;
+          automatic int ep = reset_epoch;  // a reset() inside the window clears the push and the queue: that check is cut, not judged
           repeat (2 * LINK_STAGES) @(negedge clk_i);
           #1;  // after the put's combinational paths settle
-          if (!g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.bias_push) begin
+          if (reset_epoch == ep && !g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.bias_push) begin
             failed++;
             $display("  [FAIL] Bias check: the mesh captured no bias %0d cycles after the host put", 2 * LINK_STAGES);
-          end else begin
+          end else if (reset_epoch == ep) begin
             // The mesh registers the push (bp_v, SystolicMesh ebd8e0f): the entry is written a cycle after the accept, at bq_wr then.
             @(posedge clk_i);
             #1;
-            if (!g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.bp_v) begin
+            if (reset_epoch == ep && !g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.bp_v) begin
               failed++;
               $display("  [FAIL] Bias check: the mesh's registered push did not follow its bias_push");
             end
             q = int'(g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.bq_wr);  // the queue entry this capture writes
             @(posedge clk_i);
             #1;  // the registered entry
-            bias_checked++;
-            if (!g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.bias_qv[q]) begin
-              failed++;
-              $display("  [FAIL] Bias check: bias queue entry %0d was captured without its bias_valid", q);
-            end
-            for (int c = 0; c < N; c++)
-              if (g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.bias_q[q][c] !== want[c]) begin
+            if (reset_epoch == ep) begin
+              bias_checked++;
+              if (!g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.bias_qv[q]) begin
                 failed++;
-                $display("  [FAIL] Bias check: the mesh's bias queue entry %0d column %0d is %h, the bias row widened is %h", q, c,
-                         g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.bias_q[q][c], want[c]);
+                $display("  [FAIL] Bias check: bias queue entry %0d was captured without its bias_valid", q);
               end
+              for (int c = 0; c < N; c++)
+                if (g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.bias_q[q][c] !== want[c]) begin
+                  failed++;
+                  $display("  [FAIL] Bias check: the mesh's bias queue entry %0d column %0d is %h, the bias row widened is %h", q, c,
+                           g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.bias_q[q][c], want[c]);
+                end
+            end
           end
+          if (reset_epoch != ep) bias_cut++;
         end
       join_none
     endtask
@@ -660,6 +666,7 @@ module TB_sienna #(
     // ── Reset ─────────────────────────────────────────────────────────────
     task automatic reset();
       $display("\n[STAGE] Reset");
+      reset_epoch++;
       rstn_i = 0;
       put_seq = 0;
       out_cr = '0;  // the downstream consumer drops its L9 credits with the reset, as it does every other link signal
@@ -2020,7 +2027,8 @@ module TB_sienna #(
       if (k_has_bias != 0 && bias_checked == 0) begin
         failed++;
         $display("  [FAIL] Bias check: a bias test compared no set's bias in the mesh's bias queue");
-      end else $display("  [Bias] %0d puts: the mesh's bias queue entry was compared with the bias row widened", bias_checked);
+      end else $display("  [Bias] %0d puts: the mesh's bias queue entry was compared with the bias row widened (%0d cut by a reset)",
+                        bias_checked, bias_cut);
 
       $display("\n==============================================");
       $display(" RESULT SUMMARY");

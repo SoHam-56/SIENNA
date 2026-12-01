@@ -481,13 +481,15 @@ def _write_residual_groups(cfg: dict, groups: list, reals: list, seed: int, req_
         acc = wrap32(sum(imatmul(a, b) for a, b in parts) + hw_bias[None, :])
         if L not in layer:
             rq = requant_params(acc, s_a, s_w, "linear" if res else act_g, req_rng, zqs[g])
-        if res:  # redrawn until a quarter of the add set's final outputs are off the rails, in 16 codes or more
+        if res:  # redrawn until a quarter of the add set's pooled outputs are off the rails, in 16 codes or more
             arng, q1 = np.random.RandomState(seed + 9000 + g0), requantize(acc, rq)
             for _ in range(ADD_TRIES):
                 fixed = layer.get(L, (None,) * 7)  # a later group of a layer: its (s2 / s1, z2, s_out factor) and output words
                 R, add, ra = _add_draw(arng, q1, rq["s_out"], rq["zp"], act_g, cfg.get("zp_random", False), fixed[6], fixed[4],
                                        act_g != "relu" and (g % 2 == 1 or act_g in cfg.get("tight_acts", ())))
-                F = _golden_int8_residual(parts, hw_bias, rq, R, add, ra, cfg, act_g, set_dropout_seed(drop_seed, g0 + P))[4]
+                # judged before dropout (P): the set's mask is fixed by its seed and lanes, so a draw cannot move it, and in training
+                # its drops sit on zp (ReLU: on amin); a mask keeping 5 of 25 would fail every draw (int8_residual_train at 8 lanes)
+                F = _golden_int8_residual(parts, hw_bias, rq, R, add, ra, cfg, act_g, set_dropout_seed(drop_seed, g0 + P))[3]
                 off, codes = _off_rails(F, ra)
                 if off >= 0.25 and codes >= min(16, F.size // 4):  # 16 codes, or a quarter of a small set's outputs (N = 8 pooled: 16)
                     break

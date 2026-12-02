@@ -5872,7 +5872,7 @@ def perf_trace(name):
 @perf_selftest
 def test_accumulate_outputs_every_third_set():
     a = pa.analyse(perf_trace("matmul_accum3_bias_linear_nopool"), 24, passes=3)
-    assert a["first_latency"] == 153  # host start of pass 0 to the completion of pass 2, read off the trace by hand (133 before rounds D-G, 150 before round H, 151 before the bf16 mesh multiply went 3 -> 5)
+    assert a["first_latency"] == 158  # host start of pass 0 to the completion of pass 2, read off the trace by hand (133 before rounds D-G, 150 before round H, 151 before the bf16 mesh multiply went 3 -> 5, 153 before the mesh adds' split sum, ADD 7 -> 8 and U 8 -> 9 at 749ace8)
     assert statistics.mean(a["steady"]) == 19.0  # cycles per depth pass: 57 per output of 3 passes
     outs = [x for x in a["sets"] if x["latency"] is not None]
     assert len(outs) == 8 and all(x["latency"] > 0 and x["out"] >= 0 for x in outs)
@@ -5882,7 +5882,7 @@ def test_accumulate_outputs_every_third_set():
 @perf_selftest
 def test_single_pass_unchanged():
     a = pa.analyse(perf_trace("matmul_relu_nopool"), 24)
-    assert a["first_latency"] == a["sets"][0]["latency"] == 115  # 113 before the bf16 mesh multiply went 3 -> 5; 112 before round H; 95 before rounds D-G (2026-11-15): the result read and bank write registers (+2), fp32Adder 7 stages and 8 slots (+15)
+    assert a["first_latency"] == a["sets"][0]["latency"] == 120  # 115 before the mesh adds' split sum (ADD 7 -> 8, U 8 -> 9 at 749ace8); 113 before the bf16 mesh multiply went 3 -> 5; 112 before round H; 95 before rounds D-G (2026-11-15): the result read and bank write registers (+2), fp32Adder 7 stages and 8 slots (+15)
     assert statistics.mean(a["steady"]) == 19.0
     assert len(a["sets"]) == 24 and all(x["out"] >= 0 for x in a["sets"])
 
@@ -5907,7 +5907,7 @@ def test_mesh_lat_passes():
         a = pa.analyse(perf_trace("matmul_accum3_bias_linear_nopool"), 24, passes=3)
         P16 = {**PERF_P8, "N": 16, "TILE_SIZE": 4, "HOST_WORDS": 16, "SRAM_DEPTH": 256}
         m1, m3 = pa.model({"act": "linear"}, True, P16, 256), pa.model({"act": "linear", "accum_passes": 3}, True, P16, 256)
-        assert m1["mesh_lat"] == 90 and m3["mesh_lat"] == 90 + 2 * min(a["host_gaps"]) == next(x["mesh"] for x in a["sets"] if x["mesh"] is not None) == 128  # 88 / 126 before the bf16 mesh multiply went 3 -> 5, 87 / 125 before round H, 72 / 110 before round G: 8 slots, the reducer tree 4 levels of 7
+        assert m1["mesh_lat"] == 95 and m3["mesh_lat"] == 95 + 2 * min(a["host_gaps"]) == next(x["mesh"] for x in a["sets"] if x["mesh"] is not None) == 133  # 90 / 128 before the mesh adds' split sum (ADD 7 -> 8, U 8 -> 9 at 749ace8), 88 / 126 before the bf16 mesh multiply went 3 -> 5, 87 / 125 before round H, 72 / 110 before round G: 8 slots, the reducer tree 4 levels of 7
 
 
 @perf_selftest
@@ -5996,7 +5996,7 @@ def test_link_bytes():
 
 @perf_selftest
 def test_rtl_lat():
-    assert pa.UNIT_LAT == {"fp32": (11, 7), "bf16": (5, 7), "int8": (4, 1)}  # sienna_fmt_pkg's MUL_LATENCY, ADD_LATENCY per define, through fmt_pkg.py
+    assert pa.UNIT_LAT == {"fp32": (11, 8), "bf16": (5, 8), "int8": (4, 1)}  # sienna_fmt_pkg's MUL_LATENCY, ADD_LATENCY per define, through fmt_pkg.py (the floats' ADD 7 -> 8 at 749ace8)
     assert (pa.FX_LAT, pa.REQ_LAT, pa.QADD_LAT, pa.GROUP_K, pa.TAIL_CTX) == (5, 9, 10, 32, 8)  # fixedPointMultiplyAdd, REQUANT_LATENCY, QUANT_ADD_LATENCY, gpnae's K, TAIL_CONTEXTS
 
 

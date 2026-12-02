@@ -5997,15 +5997,15 @@ def test_link_bytes():
 @perf_selftest
 def test_rtl_lat():
     assert pa.UNIT_LAT == {"fp32": (11, 8), "bf16": (5, 8), "int8": (4, 1)}  # sienna_fmt_pkg's MUL_LATENCY, ADD_LATENCY per define, through fmt_pkg.py (the floats' ADD 7 -> 8 at 749ace8)
-    assert (pa.FX_LAT, pa.REQ_LAT, pa.QADD_LAT, pa.GROUP_K, pa.TAIL_CTX) == (5, 9, 10, 32, 8)  # fixedPointMultiplyAdd, REQUANT_LATENCY, QUANT_ADD_LATENCY, gpnae's K, TAIL_CONTEXTS
+    assert (pa.FX_LAT, pa.REQ_LAT, pa.QADD_LAT, pa.GROUP_K, pa.TAIL_CTX) == (5, 11, 11, 32, 8)  # fixedPointMultiplyAdd, REQUANT_LATENCY, QUANT_ADD_LATENCY, gpnae's K, TAIL_CONTEXTS (9 / 10 before ArithmeticLibrary's intMulPipe STAGES 4 requantize and the adder's 11)
 
 
 @perf_selftest
 def test_lane_stage_int8():
     with perf_fmt("int8"):  # no tail path, so the stage is data-free; F3's image, as its prototype measured at N = 8 and 16 (activation_perf_regression.log 4),
         stage = lambda act, n: pa.lane_stage(act, {"SRAM_DEPTH": n * n, "NUM_LANES": 32})  # plus the three stages of the pipelined input stage (ACT_IN_LATENCY 5) and the requantize's fifth (REQUANT_LATENCY 5)
-        assert stage("selu", 16) == 113 and stage("tanh", 16) == 107 and stage("sigmoid", 16) == 107  # rounds D-F (2026-11-15): the input stage +2, the Horner step +1, the requantize +1; confirmed by the perf rows below
-        assert stage("selu", 8) == 85 and stage("tanh", 8) == 73 and stage("sigmoid", 8) == 73  # round H (2026-11-16): the Horner step +1, the requantize +2
+        assert stage("selu", 16) == 117 and stage("tanh", 16) == 109 and stage("sigmoid", 16) == 109  # REQUANT_LATENCY 9 -> 11: +2 a requantize, SELU's two (113 / 107 / 107 before); rounds D-F (2026-11-15): the input stage +2, the Horner step +1, the requantize +1; confirmed by the perf rows below
+        assert stage("selu", 8) == 89 and stage("tanh", 8) == 75 and stage("sigmoid", 8) == 75  # REQUANT_LATENCY 9 -> 11 (85 / 73 / 73 before); round H (2026-11-16): the Horner step +1, the requantize +2
 
 
 @perf_selftest

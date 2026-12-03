@@ -1249,7 +1249,7 @@ module TB_sienna #(
         if (maxpool_busy_tb && res_ready && !dut.G_SET.G_COPY[0].pipe.wide_rd_valid && int'(dut.G_SET.G_COPY[0].pipe.g_state) == 0 && !dut.G_SET.G_COPY[0].pipe.l3_armed) pool_with_result++;
         if (mesh_blocked) bp_mesh++;  // a finished set waits because no result bank is free
         if (int'(dut.G_SET.G_COPY[0].pipe.g_state) == 0 && res_ready && dut.G_SET.G_COPY[0].pipe.act_full[dut.G_SET.G_COPY[0].pipe.act_wr])
-          bp_act++;  // a mesh result waits because both activation banks are full
+          bp_act++;  // a mesh result waits because every activation bank is full (the banks fill in turn)
         if (n_started - stream_bounds.size() > max_in_flight)
           max_in_flight = n_started - stream_bounds.size();
       end
@@ -1281,13 +1281,13 @@ module TB_sienna #(
             end
             // A ReLU or linear set's beats are all in, the next result is ready with a free bank, yet no beats granted: the drain holds it.
             else if (rq_add[0] == 0 && rq_byp[0] != 0 && int'(dut.G_SET.G_COPY[0].pipe.g_state) == 0 && !dut.G_SET.G_COPY[0].pipe.l3_armed && !dut.G_SET.G_COPY[0].pipe.l3_grant && next_ready &&
-                     !dut.G_SET.G_COPY[0].pipe.act_full[rq_bank[0] == 0])
+                     !dut.G_SET.G_COPY[0].pipe.act_full[(rq_bank[0] + 1) % dut.G_SET.G_COPY[0].pipe.ACT_BANKS])
               rq_wait++;
-            else if (rq_add[0] != 0 && int'(dut.G_SET.G_COPY[0].pipe.g_state) == 0 && !dut.G_SET.G_COPY[0].pipe.l3_armed && !dut.G_SET.G_COPY[0].pipe.l3_grant && next_ready && !dut.G_SET.G_COPY[0].pipe.act_full[rq_bank[0] == 0])
+            else if (rq_add[0] != 0 && int'(dut.G_SET.G_COPY[0].pipe.g_state) == 0 && !dut.G_SET.G_COPY[0].pipe.l3_armed && !dut.G_SET.G_COPY[0].pipe.l3_grant && next_ready && !dut.G_SET.G_COPY[0].pipe.act_full[(rq_bank[0] + 1) % dut.G_SET.G_COPY[0].pipe.ACT_BANKS])
               add_drain_hold++;  // an add drain holds the next grant by design
             // The draining ReLU or linear set still holds the stage, not leaving this cycle, though the next set could start.
             if (rq_add[0] == 0 && int'(dut.G_SET.G_COPY[0].pipe.g_state) != 0 && rq_id[0] == int'(dut.G_SET.G_COPY[0].pipe.g_set_id) && rq_byp[0] != 0 && dut.G_SET.G_COPY[0].pipe.act_bypass &&
-                rd_in == SRAM_DEPTH / NUM_LANES && !dut.G_SET.G_COPY[0].pipe.g_done && next_ready && !dut.G_SET.G_COPY[0].pipe.act_full[!dut.G_SET.G_COPY[0].pipe.act_wr])
+                rd_in == SRAM_DEPTH / NUM_LANES && !dut.G_SET.G_COPY[0].pipe.g_done && next_ready && !dut.G_SET.G_COPY[0].pipe.act_full[(int'(dut.G_SET.G_COPY[0].pipe.act_wr) + 1) % dut.G_SET.G_COPY[0].pipe.ACT_BANKS])
               rq_hold++;
             // A partial set that could pass the stage but for the drain, and one that passed during it.
             if (int'(dut.G_SET.G_COPY[0].pipe.g_state) == 0 && dut.G_SET.G_COPY[0].pipe.mesh_sets != 0 && dut.G_SET.G_COPY[0].pipe.set_accum[dut.G_SET.G_COPY[0].pipe.g_next_id]) rq_null_wait++;
@@ -1695,11 +1695,11 @@ module TB_sienna #(
         $display("  [FAIL] %0d cycles of output after reset with nothing started", stray);
       end
       // Review Focus 1: every consumer advertised its slots again and every producer counted them from 0.
-      if (host_cnt !== HOST_SLOTS || g_pipeline.dut.G_SET.G_COPY[0].pipe.l1_cnt !== 2 || g_pipeline.dut.G_SET.G_COPY[0].pipe.l0_out !== HOST_SLOTS || g_pipeline.dut.G_SET.G_COPY[0].pipe.sets_out !== 0 || g_pipeline.dut.G_SET.G_COPY[0].pipe.l6_cnt !== 2 || !g_pipeline.dut.G_SET.G_COPY[0].pipe.l3_armed ||
+      if (host_cnt !== HOST_SLOTS || g_pipeline.dut.G_SET.G_COPY[0].pipe.l1_cnt !== 2 || g_pipeline.dut.G_SET.G_COPY[0].pipe.l0_out !== HOST_SLOTS || g_pipeline.dut.G_SET.G_COPY[0].pipe.sets_out !== 0 || g_pipeline.dut.G_SET.G_COPY[0].pipe.l6_cnt !== g_pipeline.dut.G_SET.G_COPY[0].pipe.ACT_BANKS || !g_pipeline.dut.G_SET.G_COPY[0].pipe.l3_armed ||
           g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.res_cnt !== PER_LANE || !wc_cnt[0] || !wc_cnt[1] || dut_stage !== 0) begin
         failed++;
-        $display("  [FAIL] Not idle after reset: host %0d (%0d), staging %0d (2), granted %0d (%0d), sets %0d (0), act banks %0d (2), results %0d (%0d), regions %0d %0d (1 1), stages %0d",
-                 host_cnt, HOST_SLOTS, g_pipeline.dut.G_SET.G_COPY[0].pipe.l1_cnt, g_pipeline.dut.G_SET.G_COPY[0].pipe.l0_out, HOST_SLOTS, g_pipeline.dut.G_SET.G_COPY[0].pipe.sets_out, g_pipeline.dut.G_SET.G_COPY[0].pipe.l6_cnt, g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.res_cnt, PER_LANE,
+        $display("  [FAIL] Not idle after reset: host %0d (%0d), staging %0d (2), granted %0d (%0d), sets %0d (0), act banks %0d (%0d), results %0d (%0d), regions %0d %0d (1 1), stages %0d",
+                 host_cnt, HOST_SLOTS, g_pipeline.dut.G_SET.G_COPY[0].pipe.l1_cnt, g_pipeline.dut.G_SET.G_COPY[0].pipe.l0_out, HOST_SLOTS, g_pipeline.dut.G_SET.G_COPY[0].pipe.sets_out, g_pipeline.dut.G_SET.G_COPY[0].pipe.l6_cnt, g_pipeline.dut.G_SET.G_COPY[0].pipe.ACT_BANKS, g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.res_cnt, PER_LANE,
                  wc_cnt[0], wc_cnt[1], dut_stage);
       end else if (!lanes_home(why)) begin
         failed++;
@@ -1828,11 +1828,11 @@ module TB_sienna #(
         end
       end
       // Credits: one set of beats and one bank spent; drained, every link holds all its slots again.
-      if (acc_beats !== PER_LANE || acc_banks !== 1 || g_pipeline.dut.G_SET.G_COPY[0].pipe.l6_cnt !== 2 || !g_pipeline.dut.G_SET.G_COPY[0].pipe.l3_armed ||
+      if (acc_beats !== PER_LANE || acc_banks !== 1 || g_pipeline.dut.G_SET.G_COPY[0].pipe.l6_cnt !== g_pipeline.dut.G_SET.G_COPY[0].pipe.ACT_BANKS || !g_pipeline.dut.G_SET.G_COPY[0].pipe.l3_armed ||
           g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.res_cnt !== PER_LANE || g_pipeline.dut.G_SET.G_COPY[0].pipe.l1_cnt !== 2 || host_cnt !== HOST_SLOTS) begin
         failed++;
-        $display("  [FAIL] Accumulate pass credits: beats %0d (%0d), banks %0d (1), act banks held %0d (2), results held %0d (%0d), staging %0d (2), host %0d (%0d)",
-                 acc_beats, PER_LANE, acc_banks, g_pipeline.dut.G_SET.G_COPY[0].pipe.l6_cnt, g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.res_cnt, PER_LANE, g_pipeline.dut.G_SET.G_COPY[0].pipe.l1_cnt, host_cnt, HOST_SLOTS);
+        $display("  [FAIL] Accumulate pass credits: beats %0d (%0d), banks %0d (1), act banks held %0d (%0d), results held %0d (%0d), staging %0d (2), host %0d (%0d)",
+                 acc_beats, PER_LANE, acc_banks, g_pipeline.dut.G_SET.G_COPY[0].pipe.l6_cnt, g_pipeline.dut.G_SET.G_COPY[0].pipe.ACT_BANKS, g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.res_cnt, PER_LANE, g_pipeline.dut.G_SET.G_COPY[0].pipe.l1_cnt, host_cnt, HOST_SLOTS);
       end
       $display("  [Accum] %0d sets, %0d with outputs (%0d outputs, %0d exact, %0d mismatches); %0d result beats and %0d activation bank spent",
                acc_bounds.size(), (acc_bounds.size() > 0 && acc_results.size() > 0) ? 1 : 0, acc_results.size(), n_exact, errs, acc_beats,

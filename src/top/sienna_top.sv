@@ -14,7 +14,13 @@ module sienna_top #(
     parameter int COLLAPSE_K        = 1,  // 1: one full-depth mesh tile per output tile, N^2 PEs and no reduce
     parameter int ACC_BANKS         = 4,  // mesh partial-sum banks per PE
     parameter int RESULT_BANKS      = 4,  // mesh result banks
-    parameter int SETS_IN_FLIGHT    = 2 + 2 + ACC_BANKS + RESULT_BANKS + 2 + 1,  // credits per copy: every set the banks can hold
+    // Activation banks: enough that a bank's hold never sets the set interval. A bank is reserved at its set's grant and freed once pooling
+    // has copied it, H = 2 * N^2 / NUM_LANES + REQUANT_LATENCY + 5 cycles (fill, int8's requantize drain, copy, handshakes), while sets come
+    // at best every I = max(N^2 / HOST_WORDS, N^2 / NUM_LANES) + 3 cycles (host rows or result beats): max(2, ceil(H / I)). Floats: 2 at
+    // every N; int8 at REQUANT_LATENCY 11: 2 at N 8 and 16, 3 from N 32 (2 held int8 N 32 ReLU at 40.5 cycles per set against 36).
+    parameter int ACT_BANKS         = ((2 * (N * N / NUM_LANES) + sienna_fmt_pkg::REQUANT_LATENCY + 5 + ((N * N / HOST_WORDS > N * N / NUM_LANES) ? N * N / HOST_WORDS : N * N / NUM_LANES) + 3 - 1) / (((N * N / HOST_WORDS > N * N / NUM_LANES) ? N * N / HOST_WORDS : N * N / NUM_LANES) + 3) > 2)
+                                      ? (2 * (N * N / NUM_LANES) + sienna_fmt_pkg::REQUANT_LATENCY + 5 + ((N * N / HOST_WORDS > N * N / NUM_LANES) ? N * N / HOST_WORDS : N * N / NUM_LANES) + 3 - 1) / (((N * N / HOST_WORDS > N * N / NUM_LANES) ? N * N / HOST_WORDS : N * N / NUM_LANES) + 3) : 2,
+    parameter int SETS_IN_FLIGHT    = 2 + 2 + ACC_BANKS + RESULT_BANKS + ACT_BANKS + 1,  // credits per copy: every set the banks can hold
     parameter int ID_W              = $clog2(SETS_IN_FLIGHT + 1),  // set id width; ids count accepted starts
     parameter int WC_TILES          = 128,  // weight cache tiles per copy; every copy holds the same weights
     parameter int WCTW              = $clog2(WC_TILES),
@@ -212,6 +218,7 @@ module sienna_top #(
         .COLLAPSE_K       (COLLAPSE_K),
         .ACC_BANKS        (ACC_BANKS),
         .RESULT_BANKS     (RESULT_BANKS),
+        .ACT_BANKS        (ACT_BANKS),
         .SETS_IN_FLIGHT   (SETS_IN_FLIGHT),
         .ID_W             (ID_W),
         .WC_TILES         (WC_TILES),
@@ -328,6 +335,7 @@ module sienna_top #(
           .COLLAPSE_K       (COLLAPSE_K),
           .ACC_BANKS        (ACC_BANKS),
           .RESULT_BANKS     (RESULT_BANKS),
+          .ACT_BANKS        (ACT_BANKS),
           .SETS_IN_FLIGHT   (SETS_IN_FLIGHT),
           .ID_W             (ID_W),
           .WC_TILES         (WC_TILES),

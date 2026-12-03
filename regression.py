@@ -2977,6 +2977,15 @@ def clog2(x: int) -> int:
     return max(0, (x - 1).bit_length())
 
 
+def act_banks(n: int, lanes: int, host_words: int, rq_lat: int) -> tuple:
+    """sienna_top's ACT_BANKS default and the cycles a bank is held: max(2, ceil(H / I)), H = 2 N^2/lanes + rq_lat + 5 (fill, int8's
+    requantize drain, pooling's copy, handshakes), I = max(N^2/host_words, N^2/lanes) + 3 (the fastest set interval)."""
+    per_lane = n * n // lanes
+    hold = 2 * per_lane + rq_lat + 5
+    interval = max(n * n // host_words, per_lane) + 3
+    return max(2, -(-hold // interval)), hold
+
+
 def model(cfg: dict, collapse: bool = True, P: dict = None, words: int = None) -> dict:
     """Cycles each stage should take per set, from the RTL's structure; P and words (matrix_west_0's) default to the generated test's."""
     P = P or pkg()
@@ -2997,6 +3006,7 @@ def model(cfg: dict, collapse: bool = True, P: dict = None, words: int = None) -
         # final_o, the array's registered bank flag, the start decision, the reducers' registered start since round H), then T^2 reads and the tree.
         mesh_lat=(T + 2) + 2 + 2 * (T - 1) + (K - 1) + MUL_LAT + ADD_LAT + 4 + T * T + LAT,
         per_lane=per_lane, LAT=LAT)
+    m["act_banks"], m["bank_hold"] = act_banks(N, lanes, P["HOST_WORDS"], REQ_LAT if FMT == "int8" else 0)
     m["mesh_lat"] += (cfg.get("accum_passes", 1) - 1) * m["host"]  # each further depth pass launches one host interval later (TB_sienna (pipeline) is host-bound)
     act = cfg.get("act")
     windows = ((P["IN_ROWS"] + 2 * P["PADDING"] - P["POOL_H"]) // P["STRIDE_ROWS"] + 1) * \
@@ -3221,6 +3231,8 @@ def one_config(name: str, args) -> tuple:
           + (f", over its {P} depth passes" if P > 1 else "") + "), "
           + f"activation {mdl.get('act', '-')} (measured {stage['activation']})"
           + f", pooling dispatch {mdl['pool_dispatch']} of the measured {stage['pooling']}"
+          + f", activation banks {mdl['act_banks']} (each held about {mdl['bank_hold']} cycles: a set per "
+          + f"{-(-mdl['bank_hold'] // mdl['act_banks'])} at most)"
           + (f", hold set {mdl['hold']} (measured {med(a['hold'])})" if res and "hold" in mdl else ""),
           f"  Matmul rate  : {flop} {op} per set -> {flop / steady:.1f} {op}/cycle, {rate_s(steady)}"
           f" at an ASSUMED {args.clock_mhz:.0f} MHz, {100 * flop / 2 / steady / args.n ** 2:.1f}% of the mesh's"
@@ -5998,6 +6010,13 @@ def test_link_bytes():
 def test_rtl_lat():
     assert pa.UNIT_LAT == {"fp32": (11, 8), "bf16": (5, 8), "int8": (4, 1)}  # sienna_fmt_pkg's MUL_LATENCY, ADD_LATENCY per define, through fmt_pkg.py (the floats' ADD 7 -> 8 at 749ace8)
     assert (pa.FX_LAT, pa.REQ_LAT, pa.QADD_LAT, pa.GROUP_K, pa.TAIL_CTX) == (5, 11, 11, 32, 8)  # fixedPointMultiplyAdd, REQUANT_LATENCY, QUANT_ADD_LATENCY, gpnae's K, TAIL_CONTEXTS (9 / 10 before ArithmeticLibrary's intMulPipe STAGES 4 requantize and the adder's 11)
+
+
+@perf_selftest
+def test_act_banks():  # sienna_top's ACT_BANKS default over N 8-128 (32 lanes, a row per host write): 2 banks held int8 N 32 ReLU at 40.5 cycles per set
+    assert [act_banks(n, 32, n, 0)[0] for n in (8, 16, 32, 64, 128)] == [2, 2, 2, 2, 2]  # floats: fill, copy and handshakes fit two intervals
+    assert [act_banks(n, 32, n, pa.REQ_LAT)[0] for n in (8, 16, 32, 64, 128)] == [2, 2, 3, 3, 3]  # int8: the requantize drain adds a bank from N 32
+    assert act_banks(32, 32, 32, pa.REQ_LAT)[1] == 80  # measured at 792fade: grant to pooling's release 80 cycles
 
 
 @perf_selftest

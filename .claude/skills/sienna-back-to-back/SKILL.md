@@ -240,7 +240,7 @@ Entry admission is still `SETS_IN_FLIGHT` (15), but it now lives inside L0: the 
 | L3 | SystolicMesh -> activation stage | the mesh pushes a result as PER_LANE wide beats `{packed, last, first, one word per lane}`; the stage grants a set's PER_LANE beats at once from G_IDLE | PER_LANE beats (8 at N 16, 32 lanes) | yes |
 | L4 | activation stage -> GPNAE lane (per lane) | one word per put, `last` rides the set's final put | 32 (the lane's `lane_fifo`) | yes |
 | L5 | GPNAE lane -> collector (per lane) | one result per put; a lane starts a barrel group of K only with K credits | 16 (`LANE_OUT_SLOTS`), credit the cycle after the bank write | yes |
-| L6 | activation stage -> pooling stage (inside `sienna_top`) | put on `bank_done`, `data` = the bank; credit on `p_release` | 2 activation banks | yes |
+| L6 | activation stage -> pooling stage (inside `sienna_top`) | put on `bank_done`, `data` = the bank; credit on `p_release` | `ACT_BANKS` activation banks | yes |
 | L7 | dispatcher -> FIFO2 (`fwft`, per lane) | one word per put; overwrite-on-full removed | 16 | yes |
 | L8 | FIFO2 -> `Maxpool_2D` -> `dropout` (per lane) | maxpool grants a window's 4 element credits at once, only with an output credit reserved; dropout passes the output credits through | one window per reserved output credit, up to 2 ahead | yes |
 | L9 | `sienna_top` -> downstream (per lane) | one word per put | advertised by the downstream consumer (TBs: `+out_slots`, default 64) | yes: a consumer can now stall SIENNA |

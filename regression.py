@@ -1715,7 +1715,7 @@ RESIDUAL_CROSS_UNREACHABLE = {  # cross (RESIDUAL_CROSSES) -> {point: ruling tex
                                          "unreachable, checked every cycle by sienna_top's a_hold_done_no_bank (fires under m_t26_hdb_force): "
                                          "hold_done is a hold beat leaving requantize, which is then no rq_out beat; no add_lanes beat is in flight "
                                          "(the hold set's grant waited on rq_room, so add_lanes' busy_o was low); and a lane set's g_done needs its own beats "
-                                         "through requantize after the hold's last (a_rq_one_set)")},
+                                         "through requantize after the hold's last (requantize keeps beat order)")},
 }
 RTL_TOP = os.path.join(ROOT, "src", "pipeline", "sienna_pipe.sv")  # the pipeline, where the stage assertions live
 

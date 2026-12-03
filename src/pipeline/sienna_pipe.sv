@@ -1133,7 +1133,6 @@ module sienna_pipe #(
   if (sienna_fmt_pkg::HAS_REQUANT_EPILOGUE) begin : G_REQ
     localparam int RQL = sienna_fmt_pkg::REQUANT_LATENCY;
     localparam int ATW = 3 + FCNT_W;  // add_lanes' tag: {bypass, bank, packed, element index}
-    localparam int RQ_HOLD = (RQL > 2) ? RQL - 2 : 0;  // beats granted now arrive 2 or more cycles later
     logic rq_v;  // requantize's output beat
     logic [NUM_LANES-1:0][DATA_WIDTH-1:0] rq_d;
     // Each beat's destination rides beside int8Requantizer, which takes its own scale, zero point and clamp at stage 1.
@@ -1267,11 +1266,11 @@ module sienna_pipe #(
     assign fill_add = add_v;
     assign {f_byp, f_bank, f_pack, f_idx} = add_v ? add_tag : {tg_byp[RQL-1], tg_bank[RQL-1], tg_pack[RQL-1], tg_idx[RQL-1]};
     assign rq_drain = |tg_v || add_busy;
-    // Beats granted now arrive 2 or more cycles later; after an add set, grant only once no add beat is in requantize or add_lanes.
-    always_comb begin
-      rq_room = !(|(tg_v & tg_add)) && !add_busy;
-      for (int i = 0; i < RQ_HOLD; i++) if (tg_v[i]) rq_room = 1'b0;
-    end
+    // The next set's beats may enter while a ReLU, linear or hold set's beats drain: each beat carries its own bank, index and kind, and
+    // int8Requantizer takes its parameters at stage 1. After an add set, grant only once no add beat is in requantize or add_lanes, so
+    // add_lanes' beats and requantize's never reach the fill in the same cycle. (The grant also waited for requantize's first RQL - 2
+    // stages to empty: free at REQUANT_LATENCY 4, it held every int8 ReLU set 9 cycles at 11, 44 cycles per set at N32 against 36.)
+    assign rq_room = !(|(tg_v & tg_add)) && !add_busy;
     assign lane_v     = fill_v && !f_byp;
     assign byp_wr     = fill_v && f_byp;
     assign byp_bank   = f_bank;
@@ -1290,8 +1289,8 @@ module sienna_pipe #(
       else $error("sienna_top: a drained ReLU or linear set and a lane set completed banks in the same cycle");
     a_rq_bank_empty: assert property (@(posedge clk_i) disable iff (!rstn_i) bank_done |-> !act_full[bank_sel])
       else $error("sienna_top: a set completed into a full activation bank");
-    a_rq_one_set: assert property (@(posedge clk_i) disable iff (!rstn_i) (wide_rd_valid && rq_in == '0) |-> !rq_drain)
-      else $error("sienna_top: a set's first beat entered the requantize pipeline while an earlier beat was still in it");
+    a_rq_add_alone: assert property (@(posedge clk_i) disable iff (!rstn_i) (wide_rd_valid && rq_in == '0) |-> (!(|(tg_v & tg_add)) && !add_busy))
+      else $error("sienna_top: a set's first beat entered requantize while an add set's beats were still in requantize or add_lanes");
     a_fill_one_source: assert property (@(posedge clk_i) disable iff (!rstn_i) !(rq_out && add_v))
       else $error("sienna_top: a_fill_one_source: a requantized beat and an add beat reached the fill in the same cycle");
 `endif
@@ -1486,7 +1485,9 @@ module sienna_pipe #(
   end
 
   assign systolic_busy_o = (mesh_sets != 0) || ((g_state != G_IDLE) && !g_fed);  // a set not yet pushed to the activation stage
-  assign gpnae_busy_o = (g_state != G_IDLE) && g_fed;  // the stage takes its set before the result: busy once a beat is in
+  // Busy once a beat is in (the stage takes its set before the result), and while beats still drain through int8's requantize after the
+  // stage let its set go.
+  assign gpnae_busy_o = ((g_state != G_IDLE) && g_fed) || rq_drain;
 
   always_comb begin
     any_mp_active = 1'b0;

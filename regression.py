@@ -5893,8 +5893,8 @@ def test_residual_hold_add_pairs():
     a = pa.analyse(ev, 18, 1, [0x56, 0x58] * 9)  # add_<k>.mem's flags: hold sets and add sets in turn, ReLU, bias on the hold set
     assert a["hold"] == [3] * 9 and [x["act"] for x in a["sets"][1::2]] == [3] * 9  # G 115-118 (hold), 126-129 (add), off the trace by hand
     assert all(x["act"] is None and x["latency"] is None and x["mesh"] >= 31 for x in a["sets"][0::2]) and a["sets"][0]["mesh"] == 31  # a hold set outputs nothing; mesh 29 before the int8 mesh multiply went 2 -> 4, 28 before round H, 26 before rounds D-G (the result read register), later holds wait on the stage
-    assert a["first_latency"] == 78 and a["sets"][1]["add"]  # the hold set's host start to the add set's completion (76 before the int8 mesh multiply went 2 -> 4, 69 before round H, 61 before rounds D-G)
-    assert a["steady"] and all(g == 18.0 for g in a["steady"])  # 36 cycles per hold/add pair at N 8 (29 before round H: REQUANT 7 -> 9 on both sets, QUANT_ADD 7 -> 10): activation-bound since rounds D-G (the requantize's stages and grant hold, the bank write register); 22 and host-bound before
+    assert a["first_latency"] == 83 and a["sets"][1]["add"]  # the hold set's host start to the add set's completion (78 before REQUANT 9 -> 11 and QUANT_ADD 10 -> 11 at 78fd6b9, 76 before the int8 mesh multiply went 2 -> 4, 69 before round H, 61 before rounds D-G)
+    assert a["steady"] and all(g == 20.5 for g in a["steady"])  # 41 cycles per hold/add pair at N 8 (36 before REQUANT 9 -> 11 on both sets and QUANT_ADD 10 -> 11 at 78fd6b9, 29 before round H: REQUANT 7 -> 9 on both sets, QUANT_ADD 7 -> 10): activation-bound since rounds D-G (the requantize's stages and grant hold, the bank write register); 22 and host-bound before
 
 
 PERF_P8 = dict(N=8, TILE_SIZE=2, NUM_LANES=32, HOST_WORDS=8, SRAM_DEPTH=64, IN_ROWS=8, IN_COLS=8, POOL_H=1, POOL_W=1, STRIDE_ROWS=1,

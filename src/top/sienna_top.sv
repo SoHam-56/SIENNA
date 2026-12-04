@@ -17,9 +17,16 @@ module sienna_top #(
     // Activation banks: enough that a bank's hold never sets the set interval. A bank is reserved at its set's grant and freed once pooling
     // has copied it, H = 2 * N^2 / NUM_LANES + REQUANT_LATENCY + 5 cycles (fill, int8's requantize drain, copy, handshakes), while sets come
     // at best every I = max(N^2 / HOST_WORDS, N^2 / NUM_LANES) + 3 cycles (host rows or result beats): max(2, ceil(H / I)). Floats: 2 at
-    // every N; int8 at REQUANT_LATENCY 11: 2 at N 8 and 16, 3 from N 32 (2 held int8 N 32 ReLU at 40.5 cycles per set against 36).
-    parameter int ACT_BANKS         = ((2 * (N * N / NUM_LANES) + sienna_fmt_pkg::REQUANT_LATENCY + 5 + ((N * N / HOST_WORDS > N * N / NUM_LANES) ? N * N / HOST_WORDS : N * N / NUM_LANES) + 3 - 1) / (((N * N / HOST_WORDS > N * N / NUM_LANES) ? N * N / HOST_WORDS : N * N / NUM_LANES) + 3) > 2)
+    // every N; int8 at REQUANT_LATENCY 11: 2 at N 8 and 16, 3 from N 32 (2 held int8 N 32 ReLU at 40.5 cycles per set against 36). Derived.
+    parameter int ACT_HOLD_BANKS    = ((2 * (N * N / NUM_LANES) + sienna_fmt_pkg::REQUANT_LATENCY + 5 + ((N * N / HOST_WORDS > N * N / NUM_LANES) ? N * N / HOST_WORDS : N * N / NUM_LANES) + 3 - 1) / (((N * N / HOST_WORDS > N * N / NUM_LANES) ? N * N / HOST_WORDS : N * N / NUM_LANES) + 3) > 2)
                                       ? (2 * (N * N / NUM_LANES) + sienna_fmt_pkg::REQUANT_LATENCY + 5 + ((N * N / HOST_WORDS > N * N / NUM_LANES) ? N * N / HOST_WORDS : N * N / NUM_LANES) + 3 - 1) / (((N * N / HOST_WORDS > N * N / NUM_LANES) ? N * N / HOST_WORDS : N * N / NUM_LANES) + 3) : 2,
+    // Lane sets per barrel group (sienna_pipe's JOIN, gpnae_pkg::lane_join): ceil((HORNER_STEP_LATENCY + 1) / n) for n = N^2 / NUM_LANES words
+    // a lane, capped at the lane's K / n and FIFO / n (both 32 words), 1 from n = 32. Derived: not for overriding.
+    parameter int LANE_JOIN         = (N * N / NUM_LANES >= 32) ? 1
+                                      : ((sienna_fmt_pkg::HORNER_STEP_LATENCY + N * N / NUM_LANES) / (N * N / NUM_LANES) > 32 / (N * N / NUM_LANES))
+                                      ? 32 / (N * N / NUM_LANES) : (sienna_fmt_pkg::HORNER_STEP_LATENCY + N * N / NUM_LANES) / (N * N / NUM_LANES),
+    // ... and at least LANE_JOIN + 2: the sets waiting to fill a group hold a bank each, one more is being fed, one is with pooling.
+    parameter int ACT_BANKS         = (LANE_JOIN + 2 > ACT_HOLD_BANKS) ? LANE_JOIN + 2 : ACT_HOLD_BANKS,
     parameter int SETS_IN_FLIGHT    = 2 + 2 + ACC_BANKS + RESULT_BANKS + ACT_BANKS + 1,  // credits per copy: every set the banks can hold
     parameter int ID_W              = $clog2(SETS_IN_FLIGHT + 1),  // set id width; ids count accepted starts
     parameter int WC_TILES          = 128,  // weight cache tiles per copy; every copy holds the same weights

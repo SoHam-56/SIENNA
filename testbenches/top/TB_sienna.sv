@@ -783,17 +783,17 @@ module TB_sienna #(
           print_status("at timeout");
           // Which stage is stuck is the whole diagnosis; sys_busy alone does not say.
           $display("  stage states {g,p} = %0d", dut_stage);
-          $display("  filled_total=%0d  total_elements=%0d  all_collected=%0b", g_pipeline.dut.G_SET.G_COPY[0].pipe.filled_total,
-                   g_pipeline.dut.G_SET.G_COPY[0].pipe.total_elements, g_pipeline.dut.G_SET.G_COPY[0].pipe.all_collected);
+          $display("  lane sets queued (collector)=%b  rd=%0d wr=%0d  lanes_clear=%0b lane_flush=%0b", g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_v,
+                   g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_rd, g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_wr, g_pipeline.dut.G_SET.G_COPY[0].pipe.lanes_clear, g_pipeline.dut.G_SET.G_COPY[0].pipe.lane_flush);
           $display("  res_ready=%0b  result beat=%0b  l3_armed=%0b  disp_done=%0b",
                    res_ready, g_pipeline.dut.G_SET.G_COPY[0].pipe.wide_rd_valid, g_pipeline.dut.G_SET.G_COPY[0].pipe.l3_armed, g_pipeline.dut.G_SET.G_COPY[0].pipe.disp_done);
           // The host side of L0 and the mesh's staging side of L1.
           $display("  host credits=%0d sets_out=%0d granted=%0d staging=%0d north_queue_empty=%0b west_queue_empty=%0b",
                    host_cnt, g_pipeline.dut.G_SET.G_COPY[0].pipe.sets_out, g_pipeline.dut.G_SET.G_COPY[0].pipe.l0_out, g_pipeline.dut.G_SET.G_COPY[0].pipe.l1_cnt, g_pipeline.dut.G_SET.G_COPY[0].pipe.north_queue_empty, g_pipeline.dut.G_SET.G_COPY[0].pipe.west_queue_empty);
           for (int i = 0; i < 4; i++)
-            $display("  lane %0d: fill_count=%0d done_count=%0d load_finalized=%0b collected=%0b",
-                     i, g_pipeline.dut.G_SET.G_COPY[0].pipe.fill_count[i], g_pipeline.dut.G_SET.G_COPY[0].pipe.done_count[i], g_pipeline.dut.G_SET.G_COPY[0].pipe.load_finalized[i],
-                     g_pipeline.dut.G_SET.G_COPY[0].pipe.lane_collected[i]);
+            $display("  lane %0d: fill_count=%0d collector entry=%0d index=%0d load_finalized=%0b result due=%0b",
+                     i, g_pipeline.dut.G_SET.G_COPY[0].pipe.fill_count[i], g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_hp[i], g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_d[i], g_pipeline.dut.G_SET.G_COPY[0].pipe.load_finalized[i],
+                     g_pipeline.dut.G_SET.G_COPY[0].pipe.l5_want[i]);
           if (lane_fd) $fclose(lane_fd);
           $finish;
         end
@@ -1061,14 +1061,14 @@ module TB_sienna #(
     task automatic print_lane_status(input string reason);
       if (!lane_fd) return;
       $fdisplay(lane_fd,
-                "---- %0t  (%s)  current_state=%0d  all_collected=%0b  streaming_complete=%0b ----",
-                $time, reason, dut_stage, g_pipeline.dut.G_SET.G_COPY[0].pipe.all_collected, g_pipeline.dut.G_SET.G_COPY[0].pipe.streaming_complete);
+                "---- %0t  (%s)  current_state=%0d  lane sets queued=%b  streaming_complete=%0b ----",
+                $time, reason, dut_stage, g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_v, g_pipeline.dut.G_SET.G_COPY[0].pipe.streaming_complete);
       for (int lane = 0; lane < NUM_LANES; lane++) begin
         $fdisplay(
             lane_fd,
-            "  lane=%0d fill_count=%0d done_count=%0d load_finalized=%0b lane_collected=%0b | L4 %0d L5 %0d pool-in %0d | maxpool out %0d of %0d | dropout_out_count=%0d",
-            lane, g_pipeline.dut.G_SET.G_COPY[0].pipe.fill_count[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.done_count[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.load_finalized[lane],
-            g_pipeline.dut.G_SET.G_COPY[0].pipe.lane_collected[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.l4_cnt[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.l5_out[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.pin_cnt[lane],
+            "  lane=%0d fill_count=%0d collector entry=%0d index=%0d load_finalized=%0b result due=%0b | L4 %0d L5 %0d pool-in %0d | maxpool out %0d of %0d | dropout_out_count=%0d",
+            lane, g_pipeline.dut.G_SET.G_COPY[0].pipe.fill_count[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_hp[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_d[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.load_finalized[lane],
+            g_pipeline.dut.G_SET.G_COPY[0].pipe.l5_want[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.l4_cnt[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.l5_out[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.pin_cnt[lane],
             g_pipeline.dut.G_SET.G_COPY[0].pipe.mp_out_count[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.lane_windows_total[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.dropout_out_count[lane]);
       end
     endtask
@@ -1874,7 +1874,7 @@ module TB_sienna #(
         if (int'(dut.G_SET.G_COPY[0].pipe.wide_rd_valid) != perf_mread) $display("PERF %0d MREAD %0d", c, dut.G_SET.G_COPY[0].pipe.wide_rd_valid);
         if (pipeline_complete_o) $display("PERF %0d DONE %0d", c, done_set_id_o);
         if (g_eff == 3) begin
-          for (int i = 0; i < NUM_LANES; i++) if (dut.G_SET.G_COPY[0].pipe.load_finalized[i] && !dut.G_SET.G_COPY[0].pipe.lane_collected[i]) busy++;
+          for (int i = 0; i < NUM_LANES; i++) if (dut.G_SET.G_COPY[0].pipe.lane_outst[i] != 0) busy++;  // a lane holds words whose results are not back
           perf_lane_busy += busy;
           perf_round_cyc++;
         end

@@ -2977,13 +2977,23 @@ def clog2(x: int) -> int:
     return max(0, (x - 1).bit_length())
 
 
-def act_banks(n: int, lanes: int, host_words: int, rq_lat: int) -> tuple:
-    """sienna_top's ACT_BANKS default and the cycles a bank is held: max(2, ceil(H / I)), H = 2 N^2/lanes + rq_lat + 5 (fill, int8's
-    requantize drain, pooling's copy, handshakes), I = max(N^2/host_words, N^2/lanes) + 3 (the fastest set interval)."""
+def lane_join(per_lane: int, loop: int, k: int = 32, fifo: int = 32) -> int:
+    """gpnae_pkg::lane_join (sienna_pipe's JOIN, sienna_top's LANE_JOIN): lane sets one barrel group runs, ceil((loop + 1) / n) capped at
+    k / n and fifo / n; 1 where a set fills a group."""
+    if per_lane <= 0 or per_lane >= k:
+        return 1
+    return max(1, min((loop + per_lane) // per_lane, k // per_lane, fifo // per_lane))
+
+
+def act_banks(n: int, lanes: int, host_words: int, rq_lat: int, loop: int = None) -> tuple:
+    """sienna_top's ACT_BANKS default and the cycles a bank is held: the larger of max(2, ceil(H / I)), H = 2 N^2/lanes + rq_lat + 5 (fill,
+    int8's requantize drain, pooling's copy, handshakes), I = max(N^2/host_words, N^2/lanes) + 3 (the fastest set interval), and
+    lane_join + 2 (the sets waiting to fill a barrel group, one being fed, one with pooling); loop is the lane's Horner step latency (None:
+    the hold term alone)."""
     per_lane = n * n // lanes
     hold = 2 * per_lane + rq_lat + 5
     interval = max(n * n // host_words, per_lane) + 3
-    return max(2, -(-hold // interval)), hold
+    return max(2, -(-hold // interval), 0 if loop is None else lane_join(per_lane, loop) + 2), hold
 
 
 def model(cfg: dict, collapse: bool = True, P: dict = None, words: int = None) -> dict:
@@ -3006,7 +3016,8 @@ def model(cfg: dict, collapse: bool = True, P: dict = None, words: int = None) -
         # final_o, the array's registered bank flag, the start decision, the reducers' registered start since round H), then T^2 reads and the tree.
         mesh_lat=(T + 2) + 2 + 2 * (T - 1) + (K - 1) + MUL_LAT + ADD_LAT + 4 + T * T + LAT,
         per_lane=per_lane, LAT=LAT)
-    m["act_banks"], m["bank_hold"] = act_banks(N, lanes, P["HOST_WORDS"], REQ_LAT if FMT == "int8" else 0)
+    m["act_banks"], m["bank_hold"] = act_banks(N, lanes, P["HOST_WORDS"], REQ_LAT if FMT == "int8" else 0, lane_lat(FMT)["LOOP"])
+    m["join"] = lane_join(N * N // lanes, lane_lat(FMT)["LOOP"])
     m["mesh_lat"] += (cfg.get("accum_passes", 1) - 1) * m["host"]  # each further depth pass launches one host interval later (TB_sienna (pipeline) is host-bound)
     act = cfg.get("act")
     windows = ((P["IN_ROWS"] + 2 * P["PADDING"] - P["POOL_H"]) // P["STRIDE_ROWS"] + 1) * \
@@ -6014,9 +6025,15 @@ def test_rtl_lat():
 
 @perf_selftest
 def test_act_banks():  # sienna_top's ACT_BANKS default over N 8-128 (32 lanes, a row per host write): 2 banks held int8 N 32 ReLU at 40.5 cycles per set
-    assert [act_banks(n, 32, n, 0)[0] for n in (8, 16, 32, 64, 128)] == [2, 2, 2, 2, 2]  # floats: fill, copy and handshakes fit two intervals
+    assert [act_banks(n, 32, n, 0)[0] for n in (8, 16, 32, 64, 128)] == [2, 2, 2, 2, 2]  # the hold term alone: fill, copy and handshakes fit two intervals
     assert [act_banks(n, 32, n, pa.REQ_LAT)[0] for n in (8, 16, 32, 64, 128)] == [2, 2, 3, 3, 3]  # int8: the requantize drain adds a bank from N 32
     assert act_banks(32, 32, 32, pa.REQ_LAT)[1] == 80  # measured at 792fade: grant to pooling's release 80 cycles
+    loops = {f: fmt_pkg.get(f, "HORNER_STEP_LATENCY") for f in ("fp32", "bf16", "int8")}
+    assert [lane_join(n * n // 32, loops["fp32"]) for n in (8, 16, 32, 64)] == [9, 3, 1, 1]  # LOOP 17: a round of 18 slots
+    assert [lane_join(n * n // 32, loops["bf16"]) for n in (8, 16, 32, 64)] == [6, 2, 1, 1]  # LOOP 11
+    assert [lane_join(n * n // 32, loops["int8"]) for n in (8, 16, 32, 64)] == [4, 1, 1, 1]  # LOOP 6
+    banks = lambda f: [act_banks(n, 32, n, pa.REQ_LAT if f == "int8" else 0, loops[f])[0] for n in (8, 16, 32, 64, 128)]
+    assert (banks("fp32"), banks("bf16"), banks("int8")) == ([11, 5, 3, 3, 3], [8, 4, 3, 3, 3], [6, 3, 3, 3, 3])  # JOIN + 2 from N 8 to 128
 
 
 @perf_selftest

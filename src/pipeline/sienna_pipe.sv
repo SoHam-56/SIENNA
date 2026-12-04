@@ -242,7 +242,9 @@ module sienna_pipe #(
   logic [PEW-1:0] lane_ent[NUM_LANES];  // the entry each lane uses for that set
   logic [PEW-1:0] p_lane_ent[NUM_LANES];  // and each pooling lane for the pooled set
   logic [CONTROL_WIDTH-1:0] lane_act[NUM_LANES];
-  logic act_bypass;  // every lane's code is ReLU or linear
+  logic act_bypass;  // every lane's code is ReLU or linear: the set's set_byp, taken at g_accept with g_ents
+  logic set_byp[NUM_IDS];  // each set's bypass flag, found as the set arrives, so no cycle of the stage runs the lanes' AND
+  logic side_byp;  // the arriving set's: every lane's entry code is ReLU or linear
   logic [CRW-1:0] gp_sets;  // sets past the activation stage and not yet complete; pooling takes them in id order
   logic g_null_done;  // a partial set, summed in the PEs, passes with no result and no activation bank
   logic complete_q;
@@ -812,13 +814,23 @@ module sienna_pipe #(
   end
 
   // ReLU and linear need no polynomial: when every lane's code is one of them, each beat goes straight into its bank and the lanes stay idle.
+  // The flag is a register: the AND over every lane's code, read from g_ents, was the int8 top's LANE path (g_ents -> each lane's fn_q, 1.021 ns
+  // at 398414f N8 T4) and grows with NUM_LANES. It is found once per set from the put's sideband, where it has a cycle to itself.
+  always_comb
+    for (int k = 0; k < NUM_LANES; k++) lane_act[k] = g_ents[lane_ent[k]];
   always_comb begin
-    act_bypass = 1'b1;
-    for (int k = 0; k < NUM_LANES; k++) begin
-      lane_act[k] = g_ents[lane_ent[k]];
-      act_bypass &= is_byp_code(lane_act[k]);
-    end
+    side_byp = 1'b1;
+    for (int k = 0; k < NUM_LANES; k++) side_byp &= is_byp_code(side.act[ent_of(side.pack_map, side.pack_shift, k % N)]);
   end
+`ifndef SYNTHESIS
+  logic lanes_byp;  // the AND the flag stands for, read from the stage's own copies
+  always_comb begin
+    lanes_byp = 1'b1;
+    for (int k = 0; k < NUM_LANES; k++) lanes_byp &= is_byp_code(lane_act[k]);
+  end
+  a_act_bypass_set: assert property (@(posedge clk_i) disable iff (!rstn_i) act_bypass == lanes_byp)
+    else $error("sienna_top: a_act_bypass_set: act_bypass %0b is not the AND of the lanes' codes (%0b)", act_bypass, lanes_byp);
+`endif
 
   // =========================================================================
   // GPNAE TO CENTRAL BUFFER WRITE LOGIC
@@ -972,6 +984,7 @@ module sienna_pipe #(
       host_next_id <= '0;
       g_pack    <= 1'b0;
       g_ents    <= '0;
+      act_bypass <= 1'b0;  // as the AND of the reset entries (code 0) was
       g_tier    <= '0;
       g_hold    <= 1'b0;
       g_add     <= 1'b0;
@@ -982,6 +995,7 @@ module sienna_pipe #(
         set_pack[k]  <= '0;
         set_map[k]   <= '0;
         set_ents[k]  <= '0;
+        set_byp[k]   <= 1'b0;
         set_tier[k]  <= '0;
         set_hold[k]  <= 1'b0;
         set_add[k]   <= 1'b0;
@@ -997,6 +1011,7 @@ module sienna_pipe #(
         set_pack[host_next_id] <= side.pack_shift;
         set_map[host_next_id]  <= side.pack_map;
         set_ents[host_next_id] <= side.act;
+        set_byp[host_next_id]  <= side_byp;
         set_tier[host_next_id] <= side.tier;
         set_train[host_next_id] <= side.train;
         set_seed[host_next_id]  <= side.seed;
@@ -1037,6 +1052,7 @@ module sienna_pipe #(
       if (g_accept) begin
         g_pack <= (set_pack[g_next_id] != '0);
         g_ents <= set_ents[g_next_id];
+        act_bypass <= set_byp[g_next_id];
         g_tier <= set_tier[g_next_id];
         g_hold <= set_hold[g_next_id];
         g_add  <= set_add[g_next_id];

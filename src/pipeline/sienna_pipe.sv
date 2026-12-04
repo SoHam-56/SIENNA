@@ -224,6 +224,9 @@ module sienna_pipe #(
   logic entry_full;  // SETS_IN_FLIGHT sets are in flight or granted: the entry withholds credits
   logic [CRW-1:0] mesh_sets;  // accepted sets the activation stage has not taken yet
   logic [ID_W-1:0] g_next_id, g_set_id, p_next_id, p_set_id, host_next_id;
+  logic [ID_W-1:0] g_next_id1;  // g_next_id + 1
+  logic g_nx_accum;  // set_accum[g_next_id], kept as a register: the id's mux into g_accept / g_null_done -> gp_sets was int8's plain-clock
+                     // path (g_next_id -> gp_sets, 0.958 ns at 398414f N8 T4), and it widens with NUM_IDS
   // Dropout mode and seed travel with each set, indexed by its id, so sets in flight keep their own.
   logic                  set_train[NUM_IDS];
   logic                  p_train;  // set_train[p_set_id] as a register, loaded with p_set_id: dropout's mode in every lane (the select by
@@ -492,7 +495,7 @@ module sienna_pipe #(
 
   // L3: the stage grants a set's PER_LANE beats while idle with a bank reserved; it takes the next result set when its beats are granted.
   // Not while a partial set waits to pass: the next result's beats could then arrive before the stage takes its set.
-  assign l3_grant = live && (g_state == G_IDLE) && !l3_armed && l6_room && rq_room && l4_room && !(mesh_sets != 0 && set_accum[g_next_id]);
+  assign l3_grant = live && (g_state == G_IDLE) && !l3_armed && l6_room && rq_room && l4_room && !(mesh_sets != 0 && g_nx_accum);
   assign l3c.credit = l3_grant ? L3_CRW'(PER_LANE) : '0;
   assign wide_rd_valid = l3c.put;
   assign wide_rd_data = l3c.data[NUM_LANES*RESULT_DATA_WIDTH-1:0];
@@ -951,9 +954,10 @@ module sienna_pipe #(
   // STAGE CONTROLLERS: the mesh, activation (G) and pooling (P) each hold one set
   // =========================================================================
   // The stage takes the next real set once its beats are granted; the beats follow when the mesh has the result.
-  assign g_accept = (g_state == G_IDLE) && l3_armed && (mesh_sets != 0) && !set_accum[g_next_id];
+  assign g_next_id1 = g_next_id + 1'b1;
+  assign g_accept = (g_state == G_IDLE) && l3_armed && (mesh_sets != 0) && !g_nx_accum;
   assign g_done = (g_state == G_ROUND) && (act_bypass ? byp_all_in : all_collected);
-  assign g_null_done = (g_state == G_IDLE) && (mesh_sets != 0) && set_accum[g_next_id] && !rq_drain;
+  assign g_null_done = (g_state == G_IDLE) && (mesh_sets != 0) && g_nx_accum && !rq_drain;
   // Pooling completes sets in id order: a partial in one cycle, never right after another completion, so pulses stay one cycle.
   assign p_null = (p_state == P_IDLE) && (gp_sets != 0) && (set_accum[p_next_id] || set_hold[p_next_id]) && !complete_q;
   assign p_accept = (p_state == P_IDLE) && (gp_sets != 0) && !set_accum[p_next_id] && !set_hold[p_next_id] && act_full[act_rd];
@@ -977,6 +981,7 @@ module sienna_pipe #(
       g_fed     <= 1'b0;
       mesh_sets <= '0;
       g_next_id <= '0;
+      g_nx_accum <= 1'b0;  // set_accum's reset value
       g_set_id  <= '0;
       p_next_id <= '0;
       p_set_id  <= '0;
@@ -1060,7 +1065,10 @@ module sienna_pipe #(
       end
       if (p_accept)
         for (int k = 0; k < NUM_LANES; k++) p_lane_ent[k] <= ent_of(set_map[p_next_id], set_pack[p_next_id], k % N);
-      if (g_accept || g_null_done) g_next_id <= g_next_id + 1'b1;
+      if (g_accept || g_null_done) g_next_id <= g_next_id1;
+      // g_nx_accum follows g_next_id, and the put that writes the entry it reads (that id's previous set has left: ids are unique in flight)
+      if (g_accept || g_null_done) g_nx_accum <= (host_accept && host_next_id == g_next_id1) ? side.accumulate : set_accum[g_next_id1];
+      else if (host_accept && host_next_id == g_next_id) g_nx_accum <= side.accumulate;
       if (p_accept || p_null) begin
         p_set_id  <= p_next_id;
         p_train   <= set_train[p_next_id];
@@ -1627,6 +1635,8 @@ module sienna_pipe #(
   a_real_has_bank: assert property (@(posedge clk_i) disable iff (!rstn_i)
                                     ((p_state == P_IDLE) && (gp_sets != 0) && !set_accum[p_next_id] && !set_hold[p_next_id]) |-> act_full[act_rd])
     else $error("sienna_top: pooling's next set is a real result with no activation bank holding it");
+  a_nx_accum: assert property (@(posedge clk_i) disable iff (!rstn_i) g_nx_accum == set_accum[g_next_id])
+    else $error("sienna_top: a_nx_accum: g_nx_accum %0b is not set_accum[%0d] %0b", g_nx_accum, g_next_id, set_accum[g_next_id]);
   a_null_no_result: assert property (@(posedge clk_i) disable iff (!rstn_i) g_null_done |-> !g_accept)
     else $error("sienna_top: a partial set and a mesh result were taken in the same cycle");
   a_complete_pulse: assert property (@(posedge clk_i) disable iff (!rstn_i) set_complete |=> !set_complete)

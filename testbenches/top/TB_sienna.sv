@@ -1873,6 +1873,9 @@ module TB_sienna #(
         if (entry_free != perf_cred) $display("PERF %0d CREDITS %0d", c, entry_free);
         if (int'(dut.G_SET.G_COPY[0].pipe.wide_rd_valid) != perf_mread) $display("PERF %0d MREAD %0d", c, dut.G_SET.G_COPY[0].pipe.wide_rd_valid);
         if (pipeline_complete_o) $display("PERF %0d DONE %0d", c, done_set_id_o);
+        // A bank completes: 1 for a lane set (the collector's oldest entry has every lane's results), 0 for a bypass set. Lane sets leave
+        // the activation stage once fed (#3a-1), so their lanes' time shows only here.
+        if (dut.G_SET.G_COPY[0].pipe.bank_done) $display("PERF %0d BANK %0d", c, int'(dut.G_SET.G_COPY[0].pipe.cq_fire));
         if (g_eff == 3) begin
           for (int i = 0; i < NUM_LANES; i++) if (dut.G_SET.G_COPY[0].pipe.lane_outst[i] != 0) busy++;  // a lane holds words whose results are not back
           perf_lane_busy += busy;

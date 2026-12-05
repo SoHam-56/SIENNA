@@ -67,7 +67,7 @@ clamp, before the ADD rescales it. The ADD therefore cannot be folded into the i
 **D3, placement: option (b).** A new ADD stage sits between `requant_lanes` and the lane feed / bypass write: `add_lanes.sv`,
 with one ArithmeticLibrary `tfliteAdd` per lane. Rejected alternatives:
 - (a) A mode inside `requant_lanes` / `tfliteRequant`. It changes a G1-verified unit on every int8 set's path, and
-  `req_lat()` feeds the drain-overlap chain, which has 0 margin (`a_rq_one_set`).
+  `req_lat()` feeds the drain-overlap chain, which had 0 margin (`a_rq_one_set`, retired 2026-12-03, see `sienna-int8`).
 - (c) The host. It needs no RTL, but ResNet-8 would no longer run end to end on SIENNA, and every ADD layer's output would
   make a round trip through the host. This stays the fallback if area forces it.
 
@@ -90,8 +90,8 @@ Rejected alternatives:
 **D5, latency: only add-set beats take the ADD path.** Every other beat keeps `req_lat()`, so the cycles and words of
 every non-ADD int8 set stay unchanged. The set after an add set gets its L3 grant only once `add_lanes` has drained
 (`rq_room` and `rq_drain` widened), so the two paths never present a beat in the same cycle. Rejected: a uniform
-`req_lat() + add_lat()` for all int8 sets. It costs about 6 cycles on every activation-bound int8 set and breaks
-`a_rq_one_set`.
+`req_lat() + add_lat()` for all int8 sets. It costs about 6 cycles on every activation-bound int8 set and broke
+`a_rq_one_set` (since retired; `a_rq_add_alone` keeps the add guard).
 
 **D6, ADD constants come in the add set's own sideband,** stored per set id like `s_zp`. zp_1 is carried explicitly
 (sienna_layer sets it to `cfg_req_zp_i`). It is not read from the hold set's id, because that id can be reused once the
@@ -172,7 +172,9 @@ G_POST cycle, k moves into a 5-bit buffer written beside `x_buf`, still at no cy
 - `sienna_top.sv`:
   - Adds `hold_mem[PER_LANE][NUM_LANES]` x 8 bits (N^2 bytes; a register array or a 1R1W SRAM). Hold beats write it in
     beat order as they leave requantize, and add beats read it in the same order. Hold beat j always precedes add beat j,
-    because the two sets have consecutive ids and `a_rq_one_set` orders them.
+    because the two sets have consecutive ids and requantize keeps beat order (since 2026-12-03 the add set may enter while
+    the hold set drains; an add beat whose early read meets its hold beat's write takes the `hold_q` bypass;
+    `a_hold_push_empty` / `a_add_pop_full` check it every cycle).
   - A hold set does no bypass write, no `bank_done` and no `act_wr` toggle. It releases its L6 reservation once its last
     beat is in `hold_mem` (`l6_rsv`, line 803), adds to `gp_sets` then, and pooling passes it as a null (`p_null`,
     line 748, on `set_accum || set_hold`). It completes like a partial set.
@@ -261,8 +263,9 @@ Latency:
 3. The hold set is a new kind of set in a credit-verified stage, the coincidence-invariant bug class. TB_sienna (pipeline)
    targets the same-cycle cases: a hold done with a lane set's `bank_done`, the L6 release with an `l3_grant`, and an add
    set's last beat with the next accept.
-4. `hold_mem`'s ordering rests on `a_rq_one_set`, which has 0 margin. If that invariant is relaxed later, `hold_mem` needs
-   per-beat set tags.
+4. `hold_mem`'s ordering rested on `a_rq_one_set`. Relaxed 2026-12-03 (the RQ_HOLD guard cost 9 cycles per int8 ReLU set
+   at REQUANT_LATENCY 11): per-beat tags were not needed, since only an add set reads `hold_mem`, it follows its hold set
+   in beat order, and `rq_room` still holds the next hold set until no add beat is in requantize or `add_lanes`.
 5. Sigmoid outputs change, so 172 of the 1,280 gated outputs and the report's TFLite logistic agreement move. The goldens
    regenerate from the model.
 6. Quota: G0b's vectors (about 4 x 10^7 outputs) are kept compressed, after a quota check.

@@ -1715,7 +1715,7 @@ RESIDUAL_CROSS_UNREACHABLE = {  # cross (RESIDUAL_CROSSES) -> {point: ruling tex
                                          "unreachable, checked every cycle by sienna_top's a_hold_done_no_bank (fires under m_t26_hdb_force): "
                                          "hold_done is a hold beat leaving requantize, which is then no rq_out beat; no add_lanes beat is in flight "
                                          "(the hold set's grant waited on rq_room, so add_lanes' busy_o was low); and a lane set's g_done needs its own beats "
-                                         "through requantize after the hold's last (a_rq_one_set)")},
+                                         "through requantize after the hold's last (requantize keeps beat order)")},
 }
 RTL_TOP = os.path.join(ROOT, "src", "pipeline", "sienna_pipe.sv")  # the pipeline, where the stage assertions live
 
@@ -2884,6 +2884,49 @@ def leaves(ev: dict, kind: str, idle: int) -> tuple:
     return up, down
 
 
+def lane_service(ev: dict, g_up: list) -> list:
+    """The lanes' own cycles per lane set (#3a-1: a lane set leaves the activation stage once fed, its results come back later): set k's
+    collector completion (BANK 1) less the later of its feed start and set k - 1's completion, so time the lanes wait for a set is not
+    counted. None unless every set the stage took was a lane set (the k-th completion is then the k-th set's)."""
+    done = [c for c, a, _ in ev.get("BANK", []) if a == 1]
+    if not done or len(done) != len(g_up) or any(a != 1 for _, a, _ in ev.get("BANK", [])):
+        return None
+    return [d - max(u, done[k - 1] if k else u) for k, (u, d) in enumerate(zip(g_up, done))]
+
+
+STAGES = ("host", "mesh", "activation", "lanes", "pooling")  # upstream to downstream
+
+
+def stage_limit(stage: dict, tie: float = 0.97) -> str:
+    """The limiting stage: the largest own cost per set; a stage within tie of it further downstream wins, since back-pressure
+    makes every stage upstream of the limit look as slow as it. None costs (a stage that never had a set waiting) are not candidates."""
+    c = {k: v for k, v in stage.items() if v is not None}
+    top = max(c.values())
+    return [k for k in STAGES if k in c and c[k] >= tie * top][-1]
+
+
+def stage_costs(a: dict, passes: int = 1) -> dict:
+    """Each stage's own cost per set over the steady half of the sets. host: its smallest start interval. mesh: its median launch
+    interval over the sets that waited to launch (None if none did: the mesh was starved, never the limit). activation and pooling:
+    their median occupancy. lanes: the mean of lane_service (None without lane sets). Activation, lanes and pooling run once per output."""
+    n = a["n"]
+    h = max(1, n // 2)
+    host_w = a["host_gaps"][h - 1:] or a["host_gaps"] or [0]
+    out = {"host": min(host_w)}
+    if a.get("launch") and a.get("start"):
+        d0 = min(l - s for l, s in zip(a["launch"], a["start"]))
+        waited = [a["launch"][k] - a["launch"][k - 1] for k in range(h, n) if a["launch"][k] - a["start"][k] > d0 + 1]
+        out["mesh"] = med(waited) if 2 * len(waited) >= n - h else None
+    else:  # residual tests: no per-set wait record
+        out["mesh"] = min(a["launch_gaps"] or [0])
+    acts = [x["act"] for x in a["sets"] if x["act"] is not None]
+    out["activation"] = round(med(acts[len(acts) // 2:] or acts) / passes)
+    sv = a.get("lane_svc")
+    out["lanes"] = round(statistics.mean(sv[len(sv) // 2:]) / passes, 1) if sv else None
+    out["pooling"] = round(med(a["pool"][len(a["pool"]) // 2:] or a["pool"]) / passes)
+    return out
+
+
 def analyse(ev: dict, k_sets: int, passes: int = 1, flags: list = None) -> dict:
     """Per-set stage times; with passes > 1 only every passes-th set outputs (the others are partial sums); with flags, analyse_res."""
     load, start = [c for c, _, _ in ev["HOST_LOAD"]], [c for c, _, _ in ev["HOST_START"]]
@@ -2914,7 +2957,8 @@ def analyse(ev: dict, k_sets: int, passes: int = 1, flags: list = None) -> dict:
     steady = [g / passes for g in per_out[len(per_out) // 2:]]  # cycles per set: an output's interval over its passes
     lanes = [a / (GEOM["lanes"] * b) for _, a, b in ev.get("LANES", []) if b]
     pool = [d - u for u, d in zip(p_up, p_dn)]  # sets that output; partial sums skip pooling
-    return dict(sets=sets, gaps=gaps, steady=steady, n=n, launch_gaps=gap(launch), host_gaps=gap(start),
+    return dict(sets=sets, gaps=gaps, steady=steady, n=n, launch_gaps=gap(launch), host_gaps=gap(start), launch=launch[:n], start=start[:n],
+                lane_svc=lane_service(ev, g_up),
                 first_latency=next((x["latency"] for x in sets if x["latency"] is not None), 0),
                 act_gaps=gap(g_up), pool=pool, lanes=lanes, reduce_to_written=[w - r for r, w in zip(reduce, written)])
 
@@ -2977,6 +3021,25 @@ def clog2(x: int) -> int:
     return max(0, (x - 1).bit_length())
 
 
+def lane_join(per_lane: int, loop: int, k: int = 32, fifo: int = 32) -> int:
+    """gpnae_pkg::lane_join (sienna_pipe's JOIN, sienna_top's LANE_JOIN): lane sets one barrel group runs, ceil((loop + 1) / n) capped at
+    k / n and fifo / n; 1 where a set fills a group."""
+    if per_lane <= 0 or per_lane >= k:
+        return 1
+    return max(1, min((loop + per_lane) // per_lane, k // per_lane, fifo // per_lane))
+
+
+def act_banks(n: int, lanes: int, host_words: int, rq_lat: int, loop: int = None) -> tuple:
+    """sienna_top's ACT_BANKS default and the cycles a bank is held: the larger of max(2, ceil(H / I)), H = 2 N^2/lanes + rq_lat + 5 (fill,
+    int8's requantize drain, pooling's copy, handshakes), I = max(N^2/host_words, N^2/lanes) + 3 (the fastest set interval), and
+    lane_join + 2 (the sets waiting to fill a barrel group, one being fed, one with pooling); loop is the lane's Horner step latency (None:
+    the hold term alone)."""
+    per_lane = n * n // lanes
+    hold = 2 * per_lane + rq_lat + 5
+    interval = max(n * n // host_words, per_lane) + 3
+    return max(2, -(-hold // interval), 0 if loop is None else lane_join(per_lane, loop) + 2), hold
+
+
 def model(cfg: dict, collapse: bool = True, P: dict = None, words: int = None) -> dict:
     """Cycles each stage should take per set, from the RTL's structure; P and words (matrix_west_0's) default to the generated test's."""
     P = P or pkg()
@@ -2997,11 +3060,11 @@ def model(cfg: dict, collapse: bool = True, P: dict = None, words: int = None) -
         # final_o, the array's registered bank flag, the start decision, the reducers' registered start since round H), then T^2 reads and the tree.
         mesh_lat=(T + 2) + 2 + 2 * (T - 1) + (K - 1) + MUL_LAT + ADD_LAT + 4 + T * T + LAT,
         per_lane=per_lane, LAT=LAT)
+    m["act_banks"], m["bank_hold"] = act_banks(N, lanes, P["HOST_WORDS"], REQ_LAT if FMT == "int8" else 0, lane_lat(FMT)["LOOP"])
+    m["join"] = lane_join(N * N // lanes, lane_lat(FMT)["LOOP"])
     m["mesh_lat"] += (cfg.get("accum_passes", 1) - 1) * m["host"]  # each further depth pass launches one host interval later (TB_sienna (pipeline) is host-bound)
     act = cfg.get("act")
-    windows = ((P["IN_ROWS"] + 2 * P["PADDING"] - P["POOL_H"]) // P["STRIDE_ROWS"] + 1) * \
-              ((P["IN_COLS"] + 2 * P["PADDING"] - P["POOL_W"]) // P["STRIDE_COLS"] + 1)
-    m["pool_dispatch"] = -(-windows // lanes) * P["POOL_H"] * P["POOL_W"]  # every lane takes a window element per cycle
+    m["pool_dispatch"] = pool_dispatch(P)
     if cfg.get("packed"):  # each lane runs its own column's pack entry
         m["act"] = packed_stage(P, collapse)
     elif (cfg.get("residual") or cfg.get("residual_every")) and not cfg.get("mixed_acts"):  # the add set's stage
@@ -3011,7 +3074,8 @@ def model(cfg: dict, collapse: bool = True, P: dict = None, words: int = None) -
     elif act in ("relu", "linear") and not cfg.get("mixed_acts") and cfg.get("accum_passes", 1) == 1:
         m["act"] = per_lane + 1  # from the first beat (TB g_eff): per_lane wide reads, g_done at byp_all_in, idle; FEED/LATCH precede or overlap the reads (per_lane >= 2)
     elif act in LANE_ACTS and not cfg.get("mixed_acts") and cfg.get("accum_passes", 1) == 1:
-        m["act"] = lane_stage(act, P, collapse)
+        m["act"] = per_lane + 1  # #3a-1: a lane set leaves the stage once fed, as a ReLU set does
+        m["lanes"], m["lane_group"] = lane_set_stage(act, P, collapse)
     return m
 
 
@@ -3062,21 +3126,23 @@ def lane_kinds(xs: list, act: str) -> tuple:
 
 def tail_ops(tier: int = 0) -> int:
     """gpnae_tail's cycles for one element alone, start to T_DONE: each fp32 step is request, its register, issue, unit, update (latency + 3;
-    the request registered since 2026-11-26, Soham's +1 a tail operation)."""
+    the request registered since 2026-11-26, Soham's +1 a tail operation); a multiply's result is read two registers later (mul_res_qq, beside
+    k's split), so + 5; T_SC's scale is a cycle. 206 at bf16 tier 0: the probe's tail_start -> tail_done 208 less start and done (2026-12-05)."""
     ts = gpnae_model.default_mem("bf16").tail[tier]
-    cm, ca = fmt_pkg.get("fp32", "LANE_MUL_LATENCY") + 3, fmt_pkg.get("fp32", "LANE_ADD_LATENCY") + 3  # the tail's units are the lane kind (the mesh's fp32 multiply is MUL_LATENCY)
-    return cm + (ts.deg + 1) * (cm + ca) + 2 * ca + ts.newton * (cm + ca + cm) + cm  # k; Horner; D and y0; Newton; E y
+    cm, ca = fmt_pkg.get("fp32", "LANE_MUL_LATENCY") + 5, fmt_pkg.get("fp32", "LANE_ADD_LATENCY") + 3  # the tail's units are the lane kind (the mesh's fp32 multiply is MUL_LATENCY)
+    return cm + (ts.deg + 1) * (cm + ca) + 2 * ca + 1 + ts.newton * (cm + ca + cm) + cm  # k; Horner; D and y0 (and T_SC); Newton; E y
 
 
-def lane_cycles(xs: list, act: str, s: int) -> int:
-    """Cycle of a lane's last result put, its first G_CAP at s: groups of GROUP_K run capture (each into the input stage), the MAC, the post
-    issues and emit in turn; per group the MAC runs its highest element's rounds."""
+def lane_cycles(xs: list, act: str, s: int, group: int = None) -> int:
+    """Cycle of a lane's last result put, its first G_CAP at s: groups of group words (default GROUP_K) run capture (each into the input
+    stage), the MAC, the post issues and emit in turn; per group the MAC runs its highest element's rounds."""
     L = lane_lat(FMT)
     kinds, rounds = lane_kinds(xs, act)
     K = gpnae_model
-    for g in range(0, len(xs), GROUP_K):
-        kd, rd = kinds[g:g + GROUP_K], rounds[g:g + GROUP_K]
-        n, R = len(kd), max(rounds[g:g + GROUP_K])
+    G = group or GROUP_K
+    for g in range(0, len(xs), G):
+        kd, rd = kinds[g:g + G], rounds[g:g + G]
+        n, R = len(kd), max(rounds[g:g + G])
         t0 = s + n + 2 + L["ACT_IN"]  # the last capture's input-stage result loads with the start
         d = t0 + R * max(n, L["LOOP"] + 1) + L["LOOP"] + 3 + n  # RUN rounds, DRAIN LOOP + 2, EMIT n: barrel_mac's done
         exp = any(k == K.K_EXP for k in kd)
@@ -3123,7 +3189,50 @@ def lane_stage(act: str, P: dict, collapse: bool = True) -> int:
     return med(out)  # done_o, lane_collected, g_done, back in G_IDLE
 
 
-LANE_TARGETS = (("fp32", "sigmoid", 8, 149), ("bf16", "sigmoid", 8, 210), ("int8", "selu", 32, 344), ("int8", "tanh", 32, 344))  # cycles per set at T = 2, measured with F1 to F3 (activation_perf_regression.log 4); the floats re-set 2026-11-23 for the 0.8 ns Horner loop (Soham: up to +2 loop cycles; fp32 lane multiply 8 -> 10, bf16 multiply 3 -> 4 and add 6 -> 7, the bf16 tail's multiply 8 -> 10): 135 -> 149, 175 -> 194; bf16 194 -> 210 on 2026-11-26 for the tail's registered requests (Soham: +1 cycle a tail operation); int8 + 5 for the pipelined input stage (ACT_IN_LATENCY 5) and the requantize (REQUANT_LATENCY 5)
+def pool_dispatch(P: dict) -> int:
+    """Pooling's dispatch cycles per set: every lane takes a window element per cycle."""
+    windows = ((P["IN_ROWS"] + 2 * P["PADDING"] - P["POOL_H"]) // P["STRIDE_ROWS"] + 1) * \
+              ((P["IN_COLS"] + 2 * P["PADDING"] - P["POOL_W"]) // P["STRIDE_COLS"] + 1)
+    return -(-windows // P["NUM_LANES"]) * P["POOL_H"] * P["POOL_W"]
+
+
+def lane_group_sets(P: dict) -> int:
+    """Lane sets one barrel group takes with the lanes backlogged (#3a-1, lane_link's set mode): every lane set holds an activation bank
+    from its grant to pooling, so at most ACT_BANKS - 2 queue for a group (one bank pooling, one feeding), and at most K / n fit; 1 unless
+    every streamed set may join the one before (the same pack entries, so the same functions, int8 params and packing). bf16 N8: 6 sets
+    of 2 words a group, the probe's 12 words (2026-12-05)."""
+    n, knobs = P["SRAM_DEPTH"] // P["NUM_LANES"], _tb_knobs()
+    if n >= GROUP_K:
+        return 1
+    key = lambda w: (repr(w["ents"]), w["col_ent"].tolist(), w["sh"])
+    k0 = key(_set_words(0, knobs, P["N"], FMT))
+    if not all(key(_set_words(k, knobs, P["N"], FMT)) == k0 for k in range(1, P["NUM_SETS"])):
+        return 1
+    banks = act_banks(P["N"], P["NUM_LANES"], P["HOST_WORDS"], REQ_LAT if FMT == "int8" else 0, lane_lat(FMT)["LOOP"])[0]
+    return max(1, min(GROUP_K // n, banks - 2))
+
+
+def lane_set_stage(act: str, P: dict, collapse: bool = True) -> tuple:
+    """(cycles per set, sets per group): the lanes' own steady cost of a lane set when sets queue for them (#3a-1): each group of
+    lane_group_sets() sets costs its slowest lane (the lanes run a group in step: a set's bank frees only when every lane has its
+    results), then the lane's G_NEXT (2). The time the lanes then wait for the next group's sets (pooling freeing banks, the entry's
+    credits, the host and the mesh refilling) is not modelled: the report shows it as measured lanes less this. Probed 2026-12-05 at N8:
+    bf16 sigmoid groups of 6 sets, slowest lane 233 cycles (model 231), then 32 waiting for banks; fp32 9 sets, 199 (model 199), then
+    111 waiting for credits (the host held at 0 credits through the group)."""
+    n, lanes, S = P["SRAM_DEPTH"] // P["NUM_LANES"], P["NUM_LANES"], P["NUM_SETS"]
+    g = lane_group_sets(P)
+    words = g * n if n < GROUP_K else GROUP_K
+    gap = 2
+    if FMT == "int8":  # data-free (lane_kinds): every group the same
+        return round((lane_cycles([0.0] * (g * n), act, 0, words) + gap) / g, 1), g
+    ins = [lane_inputs(k, P, collapse) for k in range(S)]
+    per = []
+    for c in range(0, S - g + 1, g):  # whole groups
+        per.append(max(lane_cycles([x for k in range(c, c + g) for x in ins[k][L * n:(L + 1) * n]], act, 0, words) for L in range(lanes)) + gap)
+    return round(statistics.mean(per) / g, 1), g
+
+
+LANE_TARGETS = (("fp32", "sigmoid", 8, 149), ("bf16", "sigmoid", 8, 229), ("int8", "selu", 32, 344), ("int8", "tanh", 32, 344))  # cycles per set at T = 2, measured with F1 to F3 (activation_perf_regression.log 4); the floats re-set 2026-11-23 for the 0.8 ns Horner loop (Soham: up to +2 loop cycles; fp32 lane multiply 8 -> 10, bf16 multiply 3 -> 4 and add 6 -> 7, the bf16 tail's multiply 8 -> 10): 135 -> 149, 175 -> 194; bf16 194 -> 210 on 2026-11-26 for the tail's registered requests (Soham: +1 cycle a tail operation); int8 + 5 for the pipelined input stage (ACT_IN_LATENCY 5) and the requantize (REQUANT_LATENCY 5); bf16 210 -> 229 on 2026-12-05: tail_ops now counts the multiply's two result registers and T_SC (the pre-#3a sweep measured 228 a set at N8 T2)
 
 
 def lane_target_cycles(fmt: str, act: str, n: int) -> int:
@@ -3185,7 +3294,6 @@ def one_config(name: str, args) -> tuple:
     else:
         raw = run(name, sets, args.build_dir)
     flags = [int(_tb_words(f"add_{k}.mem")[0]) for k in range(_tb_knobs()["num_sets"])] if res else None  # files past num_sets may be an earlier test's
-    mdl = model(cfg, not args.slices)
     if "RESULT: PASSED" not in raw or mr.FIRED.search(raw.replace("[FAIL]", "")):
         return [f"--- {name}: SIMULATION DID NOT PASS; numbers omitted", ""], [name] + ["-"] * 11 + ["FAIL"]
     a = analyse(events(raw), len(flags) if res else args.sets, cfg.get("accum_passes", 1), flags)
@@ -3193,34 +3301,42 @@ def one_config(name: str, args) -> tuple:
     P = cfg.get("accum_passes", 1)
     first = next(x for x in s if x["mesh"] is not None)  # the first output's last set
     steady = statistics.mean(a["steady"]) if a["steady"] else 0
-    # Each stage's own cost per set: the host's start interval; activation runs one set at a time; the mesh is
-    # pipelined, so its cost is its tightest launch interval, not the time a set spends inside it. Activation and
-    # pooling run once per output, so an accumulate config spreads them over its P sets.
-    stage = {"host": min(a["host_gaps"] or [0]), "mesh": min(a["launch_gaps"] or [0]),
-             "activation": round(med([x["act"] for x in s if x["act"] is not None]) / P), "pooling": round(med(a["pool"]) / P)}
+    # Each stage's own cost per set over the steady half (stage_costs); the limit is the largest, ties downstream (stage_limit).
+    stage = stage_costs(a, P)
+    mdl = model(cfg, not args.slices)
     if res:  # the add sets' own stage, which the model gives, not spread over the group's passes
         stage["activation"] = med([x["act"] for x in s if x.get("add")])
-    lim = max(stage, key=stage.get)
+    lim = stage_limit(stage)
     L = [f"--- {name}", ""]
     dash = lambda v: "-" if v is None else v  # a partial-sum set has no output of its own
     L += fmt_table([[k, x["load"], x["wait_mesh"], x["mesh"], x["wait_act"], x["act"], dash(x["out"]), dash(x["latency"])]
                     for k, x in enumerate(s)],
                    ["set", "load", "wait", "mesh", "wait", "activ", "pool+out", "latency"])
     L += ["",
-          f"  Stage cost per set: host load {stage['host']}, mesh launch interval min {stage['mesh']} median "
-          f"{med(a['launch_gaps'])}, activation {stage['activation']}, pooling {stage['pooling']} (cycles)",
+          f"  Stage cost per set (steady half): host load {stage['host']}, mesh launch interval "
+          + ("- (starved: no set waited to launch)" if stage["mesh"] is None else f"{stage['mesh']} over the sets that waited")
+          + f" (all sets: min {min(a['launch_gaps'] or [0])} median {med(a['launch_gaps'])}), activation feed {stage['activation']}"
+          + ("" if stage["lanes"] is None else f", lanes {stage['lanes']}") + f", pooling {stage['pooling']} (cycles)",
           f"  Mesh inside  : reduce start to result written {med(a['reduce_to_written'])} cycles (median)"
           + (f"; GPNAE lanes busy {100 * statistics.median(a['lanes']):.0f}% of a round" if a["lanes"] else ""),
           f"  Completion gaps: {a['gaps']}",
           f"  Steady state : {steady:.1f} cycles per set (mean of the last {len(a['steady'])} output intervals"
           + (f", each over its {cfg['accum_passes']} depth passes" if cfg.get("accum_passes", 1) > 1 else "")
           + f"); first-output latency {a['first_latency']} cycles",
-          f"  Limit        : {lim} ({stage[lim]} cycles per set)",
-          f"  Design model : host {mdl['host']} (measured {stage['host']}), mesh interval {mdl['mesh']} (measured min "
-          f"{stage['mesh']}, host-bound), mesh latency {mdl['mesh_lat']} (measured {first['mesh']} on the first output"
+          *([f"  WARNING      : {sets} sets are {sets / mdl['lane_group']:.1f} lane groups of {mdl['lane_group']}: the steady state needs 4 or more "
+             f"(--sets {8 * mdl['lane_group']}); this one is optimistic"] if mdl.get("lane_group") and sets < 4 * mdl["lane_group"] else []),
+          f"  Limit        : {lim} ({stage[lim]} cycles per set" + (f", {100 * stage[lim] / steady:.0f}% of the steady state)" if steady else ")"),
+          f"  Design model : host {mdl['host']} (measured {stage['host']}), mesh interval {mdl['mesh']} (measured "
+          f"{'- (starved)' if stage['mesh'] is None else stage['mesh']}), mesh latency {mdl['mesh_lat']} (measured {first['mesh']} on the first output"
           + (f", over its {P} depth passes" if P > 1 else "") + "), "
-          + f"activation {mdl.get('act', '-')} (measured {stage['activation']})"
+          + f"activation feed {mdl.get('act', '-')} (measured {stage['activation']})"
+          + (f", lanes compute {mdl['lanes']} ({mdl['lane_group']} sets a group; measured lanes {stage['lanes']}"
+             + (f", of which {stage['lanes'] - mdl['lanes']:.1f} waiting for the next group's sets: banks, credits, refill)"
+                if stage["lanes"] is not None and stage["lanes"] > mdl["lanes"] else ")")
+             if mdl.get("lanes") is not None and stage.get("lanes") is not None else "")
           + f", pooling dispatch {mdl['pool_dispatch']} of the measured {stage['pooling']}"
+          + f", activation banks {mdl['act_banks']} (each held about {mdl['bank_hold']} cycles: a set per "
+          + f"{-(-mdl['bank_hold'] // mdl['act_banks'])} at most)"
           + (f", hold set {mdl['hold']} (measured {med(a['hold'])})" if res and "hold" in mdl else ""),
           f"  Matmul rate  : {flop} {op} per set -> {flop / steady:.1f} {op}/cycle, {rate_s(steady)}"
           f" at an ASSUMED {args.clock_mhz:.0f} MHz, {100 * flop / 2 / steady / args.n ** 2:.1f}% of the mesh's"
@@ -6001,6 +6117,40 @@ def test_rtl_lat():
 
 
 @perf_selftest
+def test_perf_stage_limit():  # the limit is the largest steady-state own cost; ties go downstream; a starved mesh is no candidate
+    lim = pa.stage_limit
+    assert lim({"host": 11, "mesh": None, "activation": 3, "lanes": 19.6, "pooling": 8}) == "lanes"  # fp32 N8 sigmoid at #3a-1: host was named
+    assert lim({"host": 257, "mesh": 257, "activation": 33, "lanes": None, "pooling": 16}) == "mesh"  # N32 T16 ReLU: the host waits on the mesh
+    assert lim({"host": 11, "mesh": None, "activation": 3, "lanes": None, "pooling": 4}) == "host"  # N8 ReLU: host-bound
+    assert lim({"host": 40, "mesh": 40, "activation": 39, "lanes": None, "pooling": 8}) == "activation"  # within 3%: downstream
+    assert lim({"host": 40, "mesh": 40, "activation": 30, "lanes": None, "pooling": 8}) == "mesh"
+    ev = {"BANK": [(30, 1, None), (31, 1, None), (60, 1, None)]}  # two sets joined into one group, then a third set fed at 40
+    assert pa.lane_service(ev, [10, 12, 40]) == [20, 1, 20]
+    assert pa.lane_service({"BANK": [(30, 1, None), (31, 0, None)]}, [10, 12]) is None  # a bypass set among them: no per-set pairing
+    a = dict(n=8, host_gaps=[11] * 7, launch=[20 + 11 * k for k in range(8)], start=[11 * k for k in range(8)], launch_gaps=[11] * 7,
+             sets=[{"act": 3}] * 8, pool=[8] * 8, lane_svc=[20, 1, 20, 1, 20, 1, 20, 1])
+    c = pa.stage_costs(a)
+    assert c["mesh"] is None and c["lanes"] == 10.5 and c["host"] == 11, c  # launches never wait on the host's start: starved
+    a["launch"] = [20 + 30 * k for k in range(8)]
+    assert pa.stage_costs(a)["mesh"] == 30  # the sets queue for the mesh: its interval counts
+    xs = [0.5] * 40
+    assert pa.lane_cycles(xs, "sigmoid", 7) == pa.lane_cycles(xs, "sigmoid", 7, pa.GROUP_K)  # the default group is K
+
+
+@perf_selftest
+def test_act_banks():  # sienna_top's ACT_BANKS default over N 8-128 (32 lanes, a row per host write): 2 banks held int8 N 32 ReLU at 40.5 cycles per set
+    assert [act_banks(n, 32, n, 0)[0] for n in (8, 16, 32, 64, 128)] == [2, 2, 2, 2, 2]  # the hold term alone: fill, copy and handshakes fit two intervals
+    assert [act_banks(n, 32, n, pa.REQ_LAT)[0] for n in (8, 16, 32, 64, 128)] == [2, 2, 3, 3, 3]  # int8: the requantize drain adds a bank from N 32
+    assert act_banks(32, 32, 32, pa.REQ_LAT)[1] == 80  # measured at 792fade: grant to pooling's release 80 cycles
+    loops = {f: fmt_pkg.get(f, "HORNER_STEP_LATENCY") for f in ("fp32", "bf16", "int8")}
+    assert [lane_join(n * n // 32, loops["fp32"]) for n in (8, 16, 32, 64)] == [9, 3, 1, 1]  # LOOP 17: a round of 18 slots
+    assert [lane_join(n * n // 32, loops["bf16"]) for n in (8, 16, 32, 64)] == [6, 2, 1, 1]  # LOOP 11
+    assert [lane_join(n * n // 32, loops["int8"]) for n in (8, 16, 32, 64)] == [4, 1, 1, 1]  # LOOP 6
+    banks = lambda f: [act_banks(n, 32, n, pa.REQ_LAT if f == "int8" else 0, loops[f])[0] for n in (8, 16, 32, 64, 128)]
+    assert (banks("fp32"), banks("bf16"), banks("int8")) == ([11, 5, 3, 3, 3], [8, 4, 3, 3, 3], [6, 3, 3, 3, 3])  # JOIN + 2 from N 8 to 128
+
+
+@perf_selftest
 def test_lane_stage_int8():
     with perf_fmt("int8"):  # no tail path, so the stage is data-free; F3's image, as its prototype measured at N = 8 and 16 (activation_perf_regression.log 4),
         stage = lambda act, n: pa.lane_stage(act, {"SRAM_DEPTH": n * n, "NUM_LANES": 32})  # plus the three stages of the pipelined input stage (ACT_IN_LATENCY 5) and the requantize's fifth (REQUANT_LATENCY 5)
@@ -6024,7 +6174,7 @@ def test_lane_group_float():
         assert pa.lane_cycles([-3.0] * 8, "sigmoid", 12) == 171 and pa.lane_cycles([0.0] * 32, "tanh", 36) == 232  # 157 / 261 before the lane multiply 8 -> 10 and K 16 -> 32 (2026-11-23; K alone gives 228); round H: the fp32 input stage +1 (the exp split's second register)  # sigmoid: F2's 5 rounds
     with perf_fmt("bf16"):  # the same against rs3_b2_perf_bf16_n8; -3.0 runs on the fp32 tail
         assert pa.lane_cycles([0.0] * 8, "selu", 12) == 79 and pa.lane_cycles([0.0] * 32, "tanh", 36) == 219  # 74 / 237 before the multiply 3 -> 4, add 6 -> 7 and K 16 -> 32 (2026-11-23; K alone gives 216); rounds D-F: the input stage +1, the Horner add +1 a round
-        assert pa.lane_cycles([-3.0] * 8, "sigmoid", 12) == 220 and pa.lane_cycles([-3.0] + [0.5] * 7, "sigmoid", 12) == 220  # 204 before the tail's registered requests (2026-11-26), 185 before the bf16 loop +2 and the tail multiply 8 -> 10 (2026-11-23); F1's 34-cycle shorter tail, on fp32Adder's 7 stages
+        assert pa.lane_cycles([-3.0] * 8, "sigmoid", 12) == 239 and pa.lane_cycles([-3.0] + [0.5] * 7, "sigmoid", 12) == 239  # 220 before tail_ops counted the multiply's result registers and T_SC (2026-12-05), 204 before the tail's registered requests (2026-11-26), 185 before the bf16 loop +2 and the tail multiply 8 -> 10 (2026-11-23); F1's 34-cycle shorter tail, on fp32Adder's 7 stages
 
 
 @perf_selftest
@@ -6041,7 +6191,7 @@ def test_lane_kinds():
 @perf_selftest
 def test_tail_ops_bf16():
     with perf_fmt("bf16"):  # fp32 units, multiply 10 + 3 and add 7 + 3 per step: k, Horner (deg + 1 rounds), D and y0, Newton (mul, add, mul), E y
-        assert [pa.tail_ops(t) for t in range(3)] == [13 + 3 * 23 + 20 + 2 * 36 + 13, 13 + 3 * 23 + 20 + 36 + 13, 13 + 3 * 23 + 20 + 13] == [187, 151, 115]  # F1: tier 0 degree 2; fp32Adder 7 stages since round G; [153, 124, 95] before the tail multiply 8 -> 10 (2026-11-23), [171, 138, 105] before its registered requests (+1 a step, 2026-11-26)
+        assert [pa.tail_ops(t) for t in range(3)] == [15 + 3 * 25 + 21 + 2 * 40 + 15, 15 + 3 * 25 + 21 + 40 + 15, 15 + 3 * 25 + 21 + 15] == [206, 166, 126]  # F1: tier 0 degree 2; fp32Adder 7 stages since round G; [153, 124, 95] before the tail multiply 8 -> 10 (2026-11-23), [171, 138, 105] before its registered requests (+1 a step, 2026-11-26); [187, 151, 115] before the multiply's two result registers (mul_res_qq, + 2 a multiply) and T_SC's cycle were counted (2026-12-05: the probe's tail_start -> tail_done 208 = 206 + start and done)
 
 
 # ── tool: the int8 layer references (was test_tflite_ref.py) ──

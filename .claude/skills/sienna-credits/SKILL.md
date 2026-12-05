@@ -69,7 +69,7 @@ repo gets them; AriL pushes first):
 | L3 | results | SystolicMesh → activation stage | wide beat | `PER_LANE` beats per set the stage can take (lane FIFO space and a free activation bank) | `collection_complete_o`, wide read, `result_release_i` |
 | L4 | lane in | activation stage → GPNAE lane (×`NUM_LANES`) | word | 32 (lane FIFO) | `wr_en_i`, `last_i`, unread `full_o` |
 | L5 | lane out | GPNAE lane → activation collector (×lanes) | word | 16 (one barrel group; the collector writes the bank at once) | `done_o` / `final_result_o` |
-| L6 | activation bank | activation stage → pooling stage | set | 2 activation banks (credit on `p_release`) | `act_full` / `g_accept` / `p_accept` |
+| L6 | activation bank | activation stage → pooling stage | set | `ACT_BANKS` activation banks (credit on `p_release`) | `act_full` / `g_accept` / `p_accept` |
 | L7 | pool in | dispatcher → pooling lane FIFO (×lanes) | word | 16 (`fwft` FIFO2) | `disp_can_write` threshold, overwrite on full |
 | L8 | pool lane | FIFO2 → `Maxpool_2D` → `dropout` | word | a window enters maxpool only with an L9 credit reserved for its result | `start`/`done`, `valid_in` → `valid_out` |
 | L9 | output | `sienna_top` → downstream (×lanes) | word | advertised by the downstream consumer | `final_result_o` / `result_valid_o` |
@@ -144,7 +144,7 @@ Notes per link:
 | L3 | SystolicMesh → activation stage (`result`) | wide beat; `{packed, last, first, one word per lane}` | PER_LANE beats (8 at N 16, 32 lanes), granted at once | `$clog2(PER_LANE+1)` | yes |
 | L4 | activation stage → GPNAE lane (per lane) | word; `{last, word}` | 32 (`lane_fifo`) | 1 | no |
 | L5 | GPNAE lane → collector (per lane) | word | 16 (`LANE_OUT_SLOTS`) | 1 | no |
-| L6 | activation stage → pooling stage (inside `sienna_top`) | set; the bank | 2 activation banks, credit on `p_release` | 1 | no |
+| L6 | activation stage → pooling stage (inside `sienna_top`) | set; the bank | `ACT_BANKS` activation banks (2 or more, derived in `sienna_top`), credit on `p_release` | 1 | no |
 | L7 | dispatcher → FIFO2 (`fwft`, per lane) | word | 16 | 1 | no |
 | L8 | FIFO2 → `Maxpool_2D` → `dropout` (per lane) | word | a window's 4 elements at once, only with an output credit reserved, up to 2 windows ahead | 3 into maxpool | no |
 | L9 | `sienna_top` → downstream (`out[NUM_LANES]`) | word | the downstream consumer's advertisement (`OUT_MAX` 64) | 1 (`OUT_CRW`) | yes |
@@ -165,7 +165,7 @@ Notes per link:
 - Datapath flops are not reset (D-8): `credit_reg`'s data registers and the data of `sienna_top`'s 2*LINK_STAGES write-bus delay line; put, credit and the bus enables and resets are.
 - `credit` is compared as `int` everywhere, never truncated to CRW: a `CRW'(2)` at `SETS_IN_FLIGHT` 1 read 0 and deadlocked (found in Task 5a review, fixed in c6d28b9).
 - No credit leaves during reset: a `live` flop (one cycle after reset) gates every advertisement in the mesh, `sienna_top`, `sienna_layer` and `sienna_multi`.
-- int8 residual (sienna-int8-residual): `hold_mem` is internal to the activation stage and has no credit link; its occupancy is fixed by set order (`a_rq_one_set`: one set in the requantize at a time; a hold set's beats are read by the next add set before another hold set writes), and a hold set takes an L3 grant and an L6 reservation it returns at `hold_done` without filling a bank.
+- int8 residual (sienna-int8-residual): `hold_mem` is internal to the activation stage and has no credit link; its occupancy is fixed by set order (requantize keeps beat order and `rq_room` holds the set after an add set; a hold set's beats are read by the next add set before another hold set writes), and a hold set takes an L3 grant and an L6 reservation it returns at `hold_done` without filling a bank.
 
 ### Where the build differs from the design above
 

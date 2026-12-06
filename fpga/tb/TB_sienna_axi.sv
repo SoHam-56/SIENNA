@@ -169,7 +169,9 @@ module TB_sienna #(
 
     // int8 per-stage dump, TB_sienna's, with each set's number mapped back to the whole layer's (instance g ran blocks g, g+K, ...).
     localparam int PER_LANE = N * N / NUM_LANES;
-    localparam int TR_IDS = 1 << $clog2(SETS_IN_FLIGHT + 1);
+    // sienna_top's set ids are ID_W = clog2(its SETS_IN_FLIGHT + 1) bits, from its own derived default here (the wrapper does not pass the
+    // package's SETS_IN_FLIGHT, which TB_sienna does): the dump's fields are wide enough for any of them and take each id zero-extended.
+    localparam int TR_IDS = 256;
     localparam int SDW = $clog2(TR_IDS);
     function automatic int tr_elem(input int k, input int i, input bit pk);
       return pk ? ((k / N) * PER_LANE + i) * N + (k % N) : k * PER_LANE + i;
@@ -189,10 +191,14 @@ module TB_sienna #(
             {ax.dut.G_LAYER.pipe.host_accept, ax.dut.G_LAYER.pipe.g_accept, ax.dut.G_LAYER.pipe.wide_rd_valid, ax.dut.G_LAYER.pipe.g_hold,
              ax.dut.G_LAYER.pipe.g_pack, ax.dut.G_LAYER.pipe.hold_wr_s, ax.dut.G_LAYER.pipe.fill_v, ax.dut.G_LAYER.pipe.fill_add,
              ax.dut.G_LAYER.pipe.add_in_s};
-        {sd_hid, sd_gnid, sd_gsid} <= {ax.dut.G_LAYER.pipe.host_next_id, ax.dut.G_LAYER.pipe.g_next_id, ax.dut.G_LAYER.pipe.g_set_id};
+        sd_hid <= SDW'(ax.dut.G_LAYER.pipe.host_next_id);  // one at a time: a concatenation of ids narrower than SDW slid them into each other
+        sd_gnid <= SDW'(ax.dut.G_LAYER.pipe.g_next_id);
+        sd_gsid <= SDW'(ax.dut.G_LAYER.pipe.g_set_id);
         for (int k = 0; k < NUM_LANES; k++) sd_fd[k] <= ax.dut.G_LAYER.pipe.fill_d[k][7:0];
         {sd_hd, sd_q1, sd_q2} <= {ax.dut.G_LAYER.pipe.hold_d_s, ax.dut.G_LAYER.pipe.add_q1_s, ax.dut.G_LAYER.pipe.add_q2_s};
       end
+      initial if ($bits(ax.dut.G_LAYER.pipe.host_next_id) > SDW)
+        $fatal(1, "TB_sienna (AXI): sienna_top's set id is %0d bits, wider than the stage dump's %0d", $bits(ax.dut.G_LAYER.pipe.host_next_id), SDW);
       initial begin : stage_dump
         int tr_k[TR_IDS];
         int beat[TR_IDS];

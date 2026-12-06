@@ -621,9 +621,13 @@ module sienna_pipe #(
     for (int i = 0; i < NUM_IDS; i++) sa_src[i] = (set_accum[i] || set_hold[i]) ? ID_W'(unsigned'(i + 1)) : ID_W'(unsigned'(i));  // unsigned: a size cast of the int keeps its sign, and ids 8-15 read X in 4-state
   assign seed_ra[0] = sa_src[p_next_id];
   assign seed_ra[1] = sa_src[ID_W'(p_next_id + 1'b1)];
-  mem_array #(.DEPTH(NUM_IDS), .WIDTH(NUM_LANES * LFSR_WIDTH), .NW(1), .NR(2), .SYNC_READ(1'b1)) seed_tab (
-      .clk_i(clk_i), .we_i(sw_v[SW_LAT-1]), .waddr_i(sw_id[SW_LAT-1]), .wmask_i(1'b1), .wdata_i(seed_wd), .re_i(2'b11), .raddr_i(seed_ra),
-      .rdata_o(seed_rd));  // no reset: a row is read at a reseed only after its id's write
+  // Two copies written together, one per read port: each a one-write, one-read array (an FPGA RAM or an OpenRAM macro). No reset: a row
+  // is read at a reseed only after its id's write.
+  for (genvar sr = 0; sr < 2; sr++) begin : G_SEED_TAB
+    mem_array #(.DEPTH(NUM_IDS), .WIDTH(NUM_LANES * LFSR_WIDTH), .NW(1), .NR(1), .SYNC_READ(1'b1)) seed_tab (
+        .clk_i(clk_i), .we_i(sw_v[SW_LAT-1]), .waddr_i(sw_id[SW_LAT-1]), .wmask_i(1'b1), .wdata_i(seed_wd), .re_i(1'b1), .raddr_i(seed_ra[sr]),
+        .rdata_o(seed_rd[sr]));
+  end
   always_ff @(posedge clk_i) seed_rsel_q <= p_accept || p_null;
   always_ff @(posedge clk_i or negedge rstn_i)
     if (!rstn_i) sw_v <= '0;
@@ -1334,12 +1338,19 @@ module sienna_pipe #(
       assign add_idx     = HMW'(tg_idx[RQL-1]);  // an add beat reads the hold beat of its own index
       assign add_idx_e   = HMW'(tg_idx[RQL-2]);
       assign hold_done   = hold_wr && (tg_idx[RQL-1] == PER_LANE[FCNT_W-1:0] - 1'b1);
-      // The hold set's requantized beats (N^2 words) in one mem_array: written at the hold beat's own index, read combinationally; no reset,
-      // read only after its own write.
-      mem_array #(.DEPTH(PER_LANE), .WIDTH(NUM_LANES * DATA_WIDTH), .SYNC_READ(1'b0)) hold_mem (
+      // The hold set's requantized beats (N^2 words) in one mem_array: written at the hold beat's own index; a synchronous read (one write,
+      // one read port: an FPGA RAM or an OpenRAM macro) at add_idx_e, a cycle early, so its word is there with the add beat. No reset, read
+      // only after its own write.
+      logic hold_fwd_q;  // the read met a hold beat written at the same edge: an SRAM gives the old word, the add beat needs the new one
+      logic [NUM_LANES-1:0][DATA_WIDTH-1:0] hold_fwd_d;
+      mem_array #(.DEPTH(PER_LANE), .WIDTH(NUM_LANES * DATA_WIDTH), .SYNC_READ(1'b1)) hold_mem (
           .clk_i(clk_i), .we_i(hold_wr), .waddr_i(hold_idx), .wmask_i(1'b1), .wdata_i(rq_d), .re_i(1'b1), .raddr_i(add_idx_e), .rdata_o(hold_rd_e));
-      // What the combinational read at add_idx saw a cycle later: the word, or the hold beat written to it at this edge.
-      always_ff @(posedge clk_i) hold_q <= (hold_wr && hold_idx == add_idx_e) ? rq_d : hold_rd_e;
+      always_ff @(posedge clk_i) begin  // no reset: read only through hold_q, as the beats
+        hold_fwd_q <= hold_wr && hold_idx == add_idx_e;
+        hold_fwd_d <= rq_d;
+      end
+      // What the combinational read at add_idx_e and its register gave a cycle later: the word, or the hold beat written to it at that edge.
+      assign hold_q = hold_fwd_q ? hold_fwd_d : hold_rd_e;
       add_lanes #(.NUM_LANES(NUM_LANES), .TAG_W(ATW)) addl (
           .clk_i(clk_i), .rstn_i(rstn_i), .valid_i(add_in), .q1_i(hold_q), .q2_i(rq_d),
           .tag_i({tg_byp[RQL-1], tg_bank[RQL-1], tg_pack[RQL-1], tg_idx[RQL-1]}), .words_i(g_add_w),

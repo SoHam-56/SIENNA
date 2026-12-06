@@ -87,6 +87,7 @@ SM_FILES = \
 	top/SystolicMesh.sv \
 	top/SystolicArray.sv \
 	mem/MeshOutputSram.sv \
+	mem/MeshOutputBanked.sv \
 	engine/ProcessingElement.sv \
 	engine/AccumulationUnit.sv
 

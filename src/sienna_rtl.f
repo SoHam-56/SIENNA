@@ -29,6 +29,7 @@ SystolicMesh/ArithmeticLibrary/src/multipliers/int24Multiplier.sv
 SystolicMesh/src/engine/ProcessingElement.sv
 SystolicMesh/src/engine/AccumulationUnit.sv
 SystolicMesh/src/mem/MeshOutputSram.sv
+SystolicMesh/src/mem/MeshOutputBanked.sv
 SystolicMesh/src/mem/row_writer.sv
 SystolicMesh/src/top/SystolicArray.sv
 SystolicMesh/src/top/SystolicMesh.sv

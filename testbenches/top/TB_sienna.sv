@@ -52,6 +52,8 @@ module TB_sienna #(
     logic [N-1:0][ACC_DATA_WIDTH-1:0] bias_i;  // int32 in int8, where it carries the folded input zero point; fp32 bits in floats
     logic [N-1:0][ACC_DATA_WIDTH-1:0] bias_want;  // the bias the mesh must see with this set's put: the file's row, widened exactly
     int bias_checked = 0;  // puts whose bias reached the mesh's bias queue and was compared
+    int bias_cut = 0;  // bias checks a reset() cut: the reset clears the queue inside the check's window, so there is nothing to compare
+    int reset_epoch = 0;  // reset()s so far: a bias check started before one and finishing after it is cut
     // int8: the requantize and GPNAE parameters of the set being started (D-2); zero in other formats
     logic [N-1:0][23:0] req_mult_i;
     logic [N-1:0][5:0]  req_shift_i;
@@ -483,32 +485,43 @@ module TB_sienna #(
       if (wc_last_i) wc_open_tb[weight_tile_i[$clog2(WC_TILES)-1]] = 1'b0;
     endtask
 
-    // The bias the mesh captures (bias_push into its bias queue, L0 and L1 stages after the host put) must be want: a zero-extended or flushed bf16 row reads wrong here even where the sums cannot show it.
+    // The bias the mesh captures (bias_push into its bias queue, L0 and L1 stages after the host put, written a cycle later) must be want: a zero-extended or flushed bf16 row reads wrong here even where the sums cannot show it.
     task automatic check_mesh_bias(input logic [N-1:0][ACC_DATA_WIDTH-1:0] want);
       fork
         begin
           automatic int q;
+          automatic int ep = reset_epoch;  // a reset() inside the window clears the push and the queue: that check is cut, not judged
           repeat (2 * LINK_STAGES) @(negedge clk_i);
           #1;  // after the put's combinational paths settle
-          if (!g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.bias_push) begin
+          if (reset_epoch == ep && !g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.bias_push) begin
             failed++;
             $display("  [FAIL] Bias check: the mesh captured no bias %0d cycles after the host put", 2 * LINK_STAGES);
-          end else begin
+          end else if (reset_epoch == ep) begin
+            // The mesh registers the push (bp_v, SystolicMesh ebd8e0f): the entry is written a cycle after the accept, at bq_wr then.
+            @(posedge clk_i);
+            #1;
+            if (reset_epoch == ep && !g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.bp_v) begin
+              failed++;
+              $display("  [FAIL] Bias check: the mesh's registered push did not follow its bias_push");
+            end
             q = int'(g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.bq_wr);  // the queue entry this capture writes
             @(posedge clk_i);
             #1;  // the registered entry
-            bias_checked++;
-            if (!g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.bias_qv[q]) begin
-              failed++;
-              $display("  [FAIL] Bias check: bias queue entry %0d was captured without its bias_valid", q);
-            end
-            for (int c = 0; c < N; c++)
-              if (g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.bias_q[q][c] !== want[c]) begin
+            if (reset_epoch == ep) begin
+              bias_checked++;
+              if (!g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.bias_qv[q]) begin
                 failed++;
-                $display("  [FAIL] Bias check: the mesh's bias queue entry %0d column %0d is %h, the bias row widened is %h", q, c,
-                         g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.bias_q[q][c], want[c]);
+                $display("  [FAIL] Bias check: bias queue entry %0d was captured without its bias_valid", q);
               end
+              for (int c = 0; c < N; c++)
+                if (g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.bias_q[q][c] !== want[c]) begin
+                  failed++;
+                  $display("  [FAIL] Bias check: the mesh's bias queue entry %0d column %0d is %h, the bias row widened is %h", q, c,
+                           g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.bias_q[q][c], want[c]);
+                end
+            end
           end
+          if (reset_epoch != ep) bias_cut++;
         end
       join_none
     endtask
@@ -653,6 +666,7 @@ module TB_sienna #(
     // ── Reset ─────────────────────────────────────────────────────────────
     task automatic reset();
       $display("\n[STAGE] Reset");
+      reset_epoch++;
       rstn_i = 0;
       put_seq = 0;
       out_cr = '0;  // the downstream consumer drops its L9 credits with the reset, as it does every other link signal
@@ -769,17 +783,17 @@ module TB_sienna #(
           print_status("at timeout");
           // Which stage is stuck is the whole diagnosis; sys_busy alone does not say.
           $display("  stage states {g,p} = %0d", dut_stage);
-          $display("  filled_total=%0d  total_elements=%0d  all_collected=%0b", g_pipeline.dut.G_SET.G_COPY[0].pipe.filled_total,
-                   g_pipeline.dut.G_SET.G_COPY[0].pipe.total_elements, g_pipeline.dut.G_SET.G_COPY[0].pipe.all_collected);
+          $display("  lane sets queued (collector)=%b  rd=%0d wr=%0d  lanes_clear=%0b lane_flush=%0b", g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_v,
+                   g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_rd, g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_wr, g_pipeline.dut.G_SET.G_COPY[0].pipe.lanes_clear, g_pipeline.dut.G_SET.G_COPY[0].pipe.lane_flush);
           $display("  res_ready=%0b  result beat=%0b  l3_armed=%0b  disp_done=%0b",
                    res_ready, g_pipeline.dut.G_SET.G_COPY[0].pipe.wide_rd_valid, g_pipeline.dut.G_SET.G_COPY[0].pipe.l3_armed, g_pipeline.dut.G_SET.G_COPY[0].pipe.disp_done);
           // The host side of L0 and the mesh's staging side of L1.
           $display("  host credits=%0d sets_out=%0d granted=%0d staging=%0d north_queue_empty=%0b west_queue_empty=%0b",
                    host_cnt, g_pipeline.dut.G_SET.G_COPY[0].pipe.sets_out, g_pipeline.dut.G_SET.G_COPY[0].pipe.l0_out, g_pipeline.dut.G_SET.G_COPY[0].pipe.l1_cnt, g_pipeline.dut.G_SET.G_COPY[0].pipe.north_queue_empty, g_pipeline.dut.G_SET.G_COPY[0].pipe.west_queue_empty);
           for (int i = 0; i < 4; i++)
-            $display("  lane %0d: fill_count=%0d done_count=%0d load_finalized=%0b collected=%0b",
-                     i, g_pipeline.dut.G_SET.G_COPY[0].pipe.fill_count[i], g_pipeline.dut.G_SET.G_COPY[0].pipe.done_count[i], g_pipeline.dut.G_SET.G_COPY[0].pipe.load_finalized[i],
-                     g_pipeline.dut.G_SET.G_COPY[0].pipe.lane_collected[i]);
+            $display("  lane %0d: fill_count=%0d collector entry=%0d index=%0d load_finalized=%0b result due=%0b",
+                     i, g_pipeline.dut.G_SET.G_COPY[0].pipe.fill_count[i], g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_hp[i], g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_d[i], g_pipeline.dut.G_SET.G_COPY[0].pipe.load_finalized[i],
+                     g_pipeline.dut.G_SET.G_COPY[0].pipe.l5_want[i]);
           if (lane_fd) $fclose(lane_fd);
           $finish;
         end
@@ -1047,14 +1061,14 @@ module TB_sienna #(
     task automatic print_lane_status(input string reason);
       if (!lane_fd) return;
       $fdisplay(lane_fd,
-                "---- %0t  (%s)  current_state=%0d  all_collected=%0b  streaming_complete=%0b ----",
-                $time, reason, dut_stage, g_pipeline.dut.G_SET.G_COPY[0].pipe.all_collected, g_pipeline.dut.G_SET.G_COPY[0].pipe.streaming_complete);
+                "---- %0t  (%s)  current_state=%0d  lane sets queued=%b  streaming_complete=%0b ----",
+                $time, reason, dut_stage, g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_v, g_pipeline.dut.G_SET.G_COPY[0].pipe.streaming_complete);
       for (int lane = 0; lane < NUM_LANES; lane++) begin
         $fdisplay(
             lane_fd,
-            "  lane=%0d fill_count=%0d done_count=%0d load_finalized=%0b lane_collected=%0b | L4 %0d L5 %0d pool-in %0d | maxpool out %0d of %0d | dropout_out_count=%0d",
-            lane, g_pipeline.dut.G_SET.G_COPY[0].pipe.fill_count[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.done_count[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.load_finalized[lane],
-            g_pipeline.dut.G_SET.G_COPY[0].pipe.lane_collected[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.l4_cnt[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.l5_out[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.pin_cnt[lane],
+            "  lane=%0d fill_count=%0d collector entry=%0d index=%0d load_finalized=%0b result due=%0b | L4 %0d L5 %0d pool-in %0d | maxpool out %0d of %0d | dropout_out_count=%0d",
+            lane, g_pipeline.dut.G_SET.G_COPY[0].pipe.fill_count[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_hp[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_d[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.load_finalized[lane],
+            g_pipeline.dut.G_SET.G_COPY[0].pipe.l5_want[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.l4_cnt[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.l5_out[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.pin_cnt[lane],
             g_pipeline.dut.G_SET.G_COPY[0].pipe.mp_out_count[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.lane_windows_total[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.dropout_out_count[lane]);
       end
     endtask
@@ -1235,7 +1249,7 @@ module TB_sienna #(
         if (maxpool_busy_tb && res_ready && !dut.G_SET.G_COPY[0].pipe.wide_rd_valid && int'(dut.G_SET.G_COPY[0].pipe.g_state) == 0 && !dut.G_SET.G_COPY[0].pipe.l3_armed) pool_with_result++;
         if (mesh_blocked) bp_mesh++;  // a finished set waits because no result bank is free
         if (int'(dut.G_SET.G_COPY[0].pipe.g_state) == 0 && res_ready && dut.G_SET.G_COPY[0].pipe.act_full[dut.G_SET.G_COPY[0].pipe.act_wr])
-          bp_act++;  // a mesh result waits because both activation banks are full
+          bp_act++;  // a mesh result waits because every activation bank is full (the banks fill in turn)
         if (n_started - stream_bounds.size() > max_in_flight)
           max_in_flight = n_started - stream_bounds.size();
       end
@@ -1267,13 +1281,13 @@ module TB_sienna #(
             end
             // A ReLU or linear set's beats are all in, the next result is ready with a free bank, yet no beats granted: the drain holds it.
             else if (rq_add[0] == 0 && rq_byp[0] != 0 && int'(dut.G_SET.G_COPY[0].pipe.g_state) == 0 && !dut.G_SET.G_COPY[0].pipe.l3_armed && !dut.G_SET.G_COPY[0].pipe.l3_grant && next_ready &&
-                     !dut.G_SET.G_COPY[0].pipe.act_full[rq_bank[0] == 0])
+                     !dut.G_SET.G_COPY[0].pipe.act_full[(rq_bank[0] + 1) % dut.G_SET.G_COPY[0].pipe.ACT_BANKS])
               rq_wait++;
-            else if (rq_add[0] != 0 && int'(dut.G_SET.G_COPY[0].pipe.g_state) == 0 && !dut.G_SET.G_COPY[0].pipe.l3_armed && !dut.G_SET.G_COPY[0].pipe.l3_grant && next_ready && !dut.G_SET.G_COPY[0].pipe.act_full[rq_bank[0] == 0])
+            else if (rq_add[0] != 0 && int'(dut.G_SET.G_COPY[0].pipe.g_state) == 0 && !dut.G_SET.G_COPY[0].pipe.l3_armed && !dut.G_SET.G_COPY[0].pipe.l3_grant && next_ready && !dut.G_SET.G_COPY[0].pipe.act_full[(rq_bank[0] + 1) % dut.G_SET.G_COPY[0].pipe.ACT_BANKS])
               add_drain_hold++;  // an add drain holds the next grant by design
             // The draining ReLU or linear set still holds the stage, not leaving this cycle, though the next set could start.
             if (rq_add[0] == 0 && int'(dut.G_SET.G_COPY[0].pipe.g_state) != 0 && rq_id[0] == int'(dut.G_SET.G_COPY[0].pipe.g_set_id) && rq_byp[0] != 0 && dut.G_SET.G_COPY[0].pipe.act_bypass &&
-                rd_in == SRAM_DEPTH / NUM_LANES && !dut.G_SET.G_COPY[0].pipe.g_done && next_ready && !dut.G_SET.G_COPY[0].pipe.act_full[!dut.G_SET.G_COPY[0].pipe.act_wr])
+                rd_in == SRAM_DEPTH / NUM_LANES && !dut.G_SET.G_COPY[0].pipe.g_done && next_ready && !dut.G_SET.G_COPY[0].pipe.act_full[(int'(dut.G_SET.G_COPY[0].pipe.act_wr) + 1) % dut.G_SET.G_COPY[0].pipe.ACT_BANKS])
               rq_hold++;
             // A partial set that could pass the stage but for the drain, and one that passed during it.
             if (int'(dut.G_SET.G_COPY[0].pipe.g_state) == 0 && dut.G_SET.G_COPY[0].pipe.mesh_sets != 0 && dut.G_SET.G_COPY[0].pipe.set_accum[dut.G_SET.G_COPY[0].pipe.g_next_id]) rq_null_wait++;
@@ -1681,11 +1695,11 @@ module TB_sienna #(
         $display("  [FAIL] %0d cycles of output after reset with nothing started", stray);
       end
       // Review Focus 1: every consumer advertised its slots again and every producer counted them from 0.
-      if (host_cnt !== HOST_SLOTS || g_pipeline.dut.G_SET.G_COPY[0].pipe.l1_cnt !== 2 || g_pipeline.dut.G_SET.G_COPY[0].pipe.l0_out !== HOST_SLOTS || g_pipeline.dut.G_SET.G_COPY[0].pipe.sets_out !== 0 || g_pipeline.dut.G_SET.G_COPY[0].pipe.l6_cnt !== 2 || !g_pipeline.dut.G_SET.G_COPY[0].pipe.l3_armed ||
+      if (host_cnt !== HOST_SLOTS || g_pipeline.dut.G_SET.G_COPY[0].pipe.l1_cnt !== 2 || g_pipeline.dut.G_SET.G_COPY[0].pipe.l0_out !== HOST_SLOTS || g_pipeline.dut.G_SET.G_COPY[0].pipe.sets_out !== 0 || g_pipeline.dut.G_SET.G_COPY[0].pipe.l6_cnt !== g_pipeline.dut.G_SET.G_COPY[0].pipe.ACT_BANKS || !g_pipeline.dut.G_SET.G_COPY[0].pipe.l3_armed ||
           g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.res_cnt !== PER_LANE || !wc_cnt[0] || !wc_cnt[1] || dut_stage !== 0) begin
         failed++;
-        $display("  [FAIL] Not idle after reset: host %0d (%0d), staging %0d (2), granted %0d (%0d), sets %0d (0), act banks %0d (2), results %0d (%0d), regions %0d %0d (1 1), stages %0d",
-                 host_cnt, HOST_SLOTS, g_pipeline.dut.G_SET.G_COPY[0].pipe.l1_cnt, g_pipeline.dut.G_SET.G_COPY[0].pipe.l0_out, HOST_SLOTS, g_pipeline.dut.G_SET.G_COPY[0].pipe.sets_out, g_pipeline.dut.G_SET.G_COPY[0].pipe.l6_cnt, g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.res_cnt, PER_LANE,
+        $display("  [FAIL] Not idle after reset: host %0d (%0d), staging %0d (2), granted %0d (%0d), sets %0d (0), act banks %0d (%0d), results %0d (%0d), regions %0d %0d (1 1), stages %0d",
+                 host_cnt, HOST_SLOTS, g_pipeline.dut.G_SET.G_COPY[0].pipe.l1_cnt, g_pipeline.dut.G_SET.G_COPY[0].pipe.l0_out, HOST_SLOTS, g_pipeline.dut.G_SET.G_COPY[0].pipe.sets_out, g_pipeline.dut.G_SET.G_COPY[0].pipe.l6_cnt, g_pipeline.dut.G_SET.G_COPY[0].pipe.ACT_BANKS, g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.res_cnt, PER_LANE,
                  wc_cnt[0], wc_cnt[1], dut_stage);
       end else if (!lanes_home(why)) begin
         failed++;
@@ -1814,11 +1828,11 @@ module TB_sienna #(
         end
       end
       // Credits: one set of beats and one bank spent; drained, every link holds all its slots again.
-      if (acc_beats !== PER_LANE || acc_banks !== 1 || g_pipeline.dut.G_SET.G_COPY[0].pipe.l6_cnt !== 2 || !g_pipeline.dut.G_SET.G_COPY[0].pipe.l3_armed ||
+      if (acc_beats !== PER_LANE || acc_banks !== 1 || g_pipeline.dut.G_SET.G_COPY[0].pipe.l6_cnt !== g_pipeline.dut.G_SET.G_COPY[0].pipe.ACT_BANKS || !g_pipeline.dut.G_SET.G_COPY[0].pipe.l3_armed ||
           g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.res_cnt !== PER_LANE || g_pipeline.dut.G_SET.G_COPY[0].pipe.l1_cnt !== 2 || host_cnt !== HOST_SLOTS) begin
         failed++;
-        $display("  [FAIL] Accumulate pass credits: beats %0d (%0d), banks %0d (1), act banks held %0d (2), results held %0d (%0d), staging %0d (2), host %0d (%0d)",
-                 acc_beats, PER_LANE, acc_banks, g_pipeline.dut.G_SET.G_COPY[0].pipe.l6_cnt, g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.res_cnt, PER_LANE, g_pipeline.dut.G_SET.G_COPY[0].pipe.l1_cnt, host_cnt, HOST_SLOTS);
+        $display("  [FAIL] Accumulate pass credits: beats %0d (%0d), banks %0d (1), act banks held %0d (%0d), results held %0d (%0d), staging %0d (2), host %0d (%0d)",
+                 acc_beats, PER_LANE, acc_banks, g_pipeline.dut.G_SET.G_COPY[0].pipe.l6_cnt, g_pipeline.dut.G_SET.G_COPY[0].pipe.ACT_BANKS, g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.res_cnt, PER_LANE, g_pipeline.dut.G_SET.G_COPY[0].pipe.l1_cnt, host_cnt, HOST_SLOTS);
       end
       $display("  [Accum] %0d sets, %0d with outputs (%0d outputs, %0d exact, %0d mismatches); %0d result beats and %0d activation bank spent",
                acc_bounds.size(), (acc_bounds.size() > 0 && acc_results.size() > 0) ? 1 : 0, acc_results.size(), n_exact, errs, acc_beats,
@@ -1859,8 +1873,11 @@ module TB_sienna #(
         if (entry_free != perf_cred) $display("PERF %0d CREDITS %0d", c, entry_free);
         if (int'(dut.G_SET.G_COPY[0].pipe.wide_rd_valid) != perf_mread) $display("PERF %0d MREAD %0d", c, dut.G_SET.G_COPY[0].pipe.wide_rd_valid);
         if (pipeline_complete_o) $display("PERF %0d DONE %0d", c, done_set_id_o);
+        // A bank completes: 1 for a lane set (the collector's oldest entry has every lane's results), 0 for a bypass set. Lane sets leave
+        // the activation stage once fed (#3a-1), so their lanes' time shows only here.
+        if (dut.G_SET.G_COPY[0].pipe.bank_done) $display("PERF %0d BANK %0d", c, int'(dut.G_SET.G_COPY[0].pipe.cq_fire));
         if (g_eff == 3) begin
-          for (int i = 0; i < NUM_LANES; i++) if (dut.G_SET.G_COPY[0].pipe.load_finalized[i] && !dut.G_SET.G_COPY[0].pipe.lane_collected[i]) busy++;
+          for (int i = 0; i < NUM_LANES; i++) if (dut.G_SET.G_COPY[0].pipe.lane_outst[i] != 0) busy++;  // a lane holds words whose results are not back
           perf_lane_busy += busy;
           perf_round_cyc++;
         end
@@ -2013,7 +2030,8 @@ module TB_sienna #(
       if (k_has_bias != 0 && bias_checked == 0) begin
         failed++;
         $display("  [FAIL] Bias check: a bias test compared no set's bias in the mesh's bias queue");
-      end else $display("  [Bias] %0d puts: the mesh's bias queue entry was compared with the bias row widened", bias_checked);
+      end else $display("  [Bias] %0d puts: the mesh's bias queue entry was compared with the bias row widened (%0d cut by a reset)",
+                        bias_checked, bias_cut);
 
       $display("\n==============================================");
       $display(" RESULT SUMMARY");
@@ -2521,7 +2539,8 @@ module TB_sienna #(
       $fclose(fc);
       $display("[LAYER] coef: %0d load-path writes from %s", nw, cf);
       if (FAULT == 5) $display("  [FAULT 5] write 5 of %s driven with bit 0 flipped", cf);
-      repeat (2) @(posedge clk_i);  // a taken write lands in the lane's table one edge after it was taken
+      repeat (2) @(posedge clk_i);  // a taken write lands in the lane's table two edges after it was taken (coef_we_q, then the table's decode)
+      #1;  // the last write lands at this edge: read the tables after it, as the model mode does
       cc_image({cf, ".img"});  // the image the host packed into cf
       cc_check({"load ", cf});
     endtask
@@ -3178,7 +3197,7 @@ module TB_sienna #(
       coef_wr = 1'b0;
       $fclose(fc);
       $display("[MODEL] coef: %0d load-path writes from %s", n, cf);
-      repeat (2) @(posedge clk_i);  // a taken write lands in the lane's table one edge after it was taken
+      repeat (2) @(posedge clk_i);  // a taken write lands in the lane's table two edges after it was taken (coef_we_q, then the table's decode)
       #1;
       cc_image({cf, ".img"});  // the image the host packed into cf
       cc_check({"load ", cf});

@@ -181,6 +181,12 @@ and bf16 reruns keep snapshotting a clean tree (`snap_launch_tree.sh` with `TREE
   carries its own sideband, so two sets' beats could share the pipeline safely. It holds at `req_lat()` = 4 by
   construction with 0 margin, from the fixed 5-cycle chain (last read t, `g_done` t+1, G_IDLE t+2, G_FEED t+3, read
   enable t+4, `wide_valid` t+5); its firing at 5 marks where the invariant stops, not where the design breaks.
+- Requantize overlap (2026-12-03): timing raised REQUANT_LATENCY 4 -> 11, and the grant guard that kept `a_rq_one_set`
+  (`RQ_HOLD` = RQL - 2 stages empty) then held every int8 ReLU set 9 cycles: N = 32 44 cycles per set against fp32's 36.
+  The guard and `a_rq_one_set` are gone; `rq_room` now waits only for add beats (`a_rq_add_alone`: a set's first beat
+  never enters while an add set's beats are in requantize or `add_lanes`), so sets' beats share requantize, each with its
+  own tags, at any `req_lat()`. `gpnae_busy_o` now includes `rq_drain`, so TB_sienna's overlap check sees a draining
+  set as activation busy.
 - Activation model (5b, 2026-10-01): `lane_stage` (regression.py's perf section, was `perf_analysis.lane_stage`) walks the lane FSMs per group of 16 (capture, load,
   barrel_mac's rounds, drain and emit, the post stage, emit, G_NEXT) and, in fp32 and bf16, gpnae_tail's op chain per
   tail element on its 4 contexts, on the bit-exact mesh model's inputs. Against the g8p and ov_5a runs (N = 8-64, every

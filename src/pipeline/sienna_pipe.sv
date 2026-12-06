@@ -10,7 +10,8 @@ module sienna_pipe #(
     parameter int    COLLAPSE_K        = 1,  // 1: one full-depth mesh tile per output tile, N^2 PEs and no reduce
     parameter int    ACC_BANKS         = 4,  // mesh partial-sum banks per PE
     parameter int    RESULT_BANKS      = 4,  // mesh result banks
-    parameter int    SETS_IN_FLIGHT    = 2 + 2 + ACC_BANKS + RESULT_BANKS + 2 + 1,  // credits: every set the banks can hold (staging, operand, partial-sum, result, activation, pooling)
+    parameter int    ACT_BANKS         = 2,  // activation banks, at least 2; sienna_top derives it from N, the lanes and the requantize latency
+    parameter int    SETS_IN_FLIGHT    = 2 + 2 + ACC_BANKS + RESULT_BANKS + ACT_BANKS + 1,  // credits: every set the banks can hold (staging, operand, partial-sum, result, activation, pooling)
     parameter int    ID_W              = $clog2(SETS_IN_FLIGHT + 1),  // set id width; ids count accepted starts
     parameter int    WC_TILES          = 128,  // weight cache tiles in the mesh
     parameter int    WCTW              = $clog2(WC_TILES),
@@ -89,7 +90,18 @@ module sienna_pipe #(
   localparam int MP_WIN = POOL_H * POOL_W;  // a maxpool window's elements, granted at once on L8
   localparam int MP_CRW = $clog2(MP_WIN + 1);
   localparam int MP_AHEAD = 2;  // windows maxpool grants ahead, so FIFO2 streams one element a cycle
-  localparam int LANE_K = 32;  // gpnae's K: a lane starts a group only with this many L5 credits
+  localparam int LANE_K = 32;
+  // gpnae_pkg::lane_join (which this file is compiled ahead of): sets per barrel group, ceil((LOOP + 1) / n) capped at K / n and the FIFO's.
+  function automatic int join_of(input int n, input int k, input int fifo, input int loop);
+    int j;
+    if (n <= 0 || n >= k) return 1;
+    j = (loop + n) / n;
+    if (j > k / n) j = k / n;
+    if (j > fifo / n) j = fifo / n;
+    if (j < 1) j = 1;
+    return j;
+  endfunction
+  localparam int JOIN = join_of(PER_LANE, LANE_K, GPNAE_FIFO_DEPTH, sienna_fmt_pkg::HORNER_STEP_LATENCY);  // gpnae's K: a lane starts a group only with this many L5 credits
 
   localparam int POOL_OUT_ROWS = (IN_ROWS + 2 * PADDING - POOL_H) / STRIDE_ROWS + 1;
   localparam int POOL_OUT_COLS = (IN_COLS + 2 * PADDING - POOL_W) / STRIDE_COLS + 1;
@@ -99,7 +111,9 @@ module sienna_pipe #(
   localparam int CRW = $clog2(SETS_IN_FLIGHT + 1);
   localparam int PEW = $clog2(PACK_ENTRIES);
   localparam int LGN = $clog2(N);
-  localparam int AM_AW = $clog2(2 * SRAM_DEPTH);  // the activation banks' word address
+  localparam int AM_AW = $clog2(ACT_BANKS * SRAM_DEPTH);  // the activation banks' word address
+  localparam int ABW = (ACT_BANKS > 2) ? $clog2(ACT_BANKS) : 1;  // an activation bank's number
+  localparam int L6W = $clog2(ACT_BANKS + 1);  // the L6 counters: up to ACT_BANKS banks
   localparam int STG_W  = WCTW + 7;  // the mesh's staging sideband
   localparam int L3_W   = NUM_LANES * RESULT_DATA_WIDTH + 3;  // a result beat: {packed, last, first, one word per lane}
   localparam int L3_CRW = $clog2(PER_LANE + 1);  // a set's beats granted in one cycle
@@ -191,8 +205,12 @@ module sienna_pipe #(
     return (c == CONTROL_WIDTH'(3'b100)) || (c == CONTROL_WIDTH'(3'b101));
   endfunction
   // Lane k's element i goes to this entry of the activation bank: k * PER_LANE + i along a row, or for a packed set element i down column k % N.
-  function automatic logic [AM_AW-1:0] am_entry(input logic bank, input int k, input int i, input logic pk);
-    return AM_AW'((bank ? SRAM_DEPTH : 0) + (pk ? ((k / N) * PER_LANE + i) * N + k % N : k * PER_LANE + i));
+  function automatic logic [AM_AW-1:0] am_entry(input logic [ABW-1:0] bank, input int k, input int i, input logic pk);
+    return AM_AW'(int'(bank) * SRAM_DEPTH + (pk ? ((k / N) * PER_LANE + i) * N + k % N : k * PER_LANE + i));
+  endfunction
+  // The banks are used in turn: the fill and the dispatcher each step to the next one.
+  function automatic logic [ABW-1:0] next_bank(input logic [ABW-1:0] b);
+    return (int'(b) == ACT_BANKS - 1) ? '0 : b + 1'b1;
   endfunction
 
   // ── The stages' state and the set bookkeeping ──
@@ -200,23 +218,30 @@ module sienna_pipe #(
   p_state_t p_state;
   logic host_accept, g_accept, g_done, p_accept, p_release, pool_done;
   // g_done: the stage may take the next set; bank_done: bank bank_sel holds a whole set (later than g_done for an int8 ReLU or linear set).
-  logic bank_done, bank_sel, byp_all_in, rq_drain;
+  logic bank_done, byp_all_in, rq_drain;
+  logic [ABW-1:0] bank_sel;
   logic lane_v;  // a beat for the fill counters and the lanes
-  logic byp_wr, byp_bank;  // int8: a ReLU or linear beat to write, and its bank
+  logic byp_wr;  // int8: a ReLU or linear beat to write
+  logic [ABW-1:0] byp_bank;  // and its bank
   logic byp_pack;  // int8: the draining beat's set was packed
   logic [FCNT_W-1:0] byp_idx;  // its element within each lane's block
   logic hold_done;  // int8: a hold set's last beat is in hold_mem: its L6 reservation goes back, pooling may pass it
   logic fill_add;  // int8: the fill beat this cycle came through add_lanes
-  logic [1:0] act_full;  // per activation bank: a finished activation not yet dispatched
-  logic act_wr, act_rd;  // bank the lanes write, bank the dispatcher reads
+  logic [ACT_BANKS-1:0] act_full;  // per activation bank: a finished activation not yet dispatched
+  logic [ABW-1:0] act_wr, act_rd;  // bank the lanes write, bank the dispatcher reads
   int act_wr_base, act_rd_base;
   logic [CRW-1:0] sets_out;  // sets put and not yet complete
   logic [CRW-1:0] l0_out;  // host credits granted and not yet put
   logic entry_full;  // SETS_IN_FLIGHT sets are in flight or granted: the entry withholds credits
   logic [CRW-1:0] mesh_sets;  // accepted sets the activation stage has not taken yet
   logic [ID_W-1:0] g_next_id, g_set_id, p_next_id, p_set_id, host_next_id;
+  logic [ID_W-1:0] g_next_id1;  // g_next_id + 1
+  logic g_nx_accum;  // set_accum[g_next_id], kept as a register: the id's mux into g_accept / g_null_done -> gp_sets was int8's plain-clock
+                     // path (g_next_id -> gp_sets, 0.958 ns at 398414f N8 T4), and it widens with NUM_IDS
   // Dropout mode and seed travel with each set, indexed by its id, so sets in flight keep their own.
   logic                  set_train[NUM_IDS];
+  logic                  p_train;  // set_train[p_set_id] as a register, loaded with p_set_id: dropout's mode in every lane (the select by
+                                   // p_set_id into each lane's scale enable and output mux was the fp32 top's DROPOUT, 0.94 ns at ee4faf2)
   logic [LFSR_WIDTH-1:0] set_seed [NUM_IDS];
   logic                  set_accum[NUM_IDS];  // the set is a partial sum: accumulate it, output nothing
   logic set_hold[NUM_IDS], set_add[NUM_IDS];  // int8 residual: a hold set, an add set
@@ -231,7 +256,41 @@ module sienna_pipe #(
   logic [PEW-1:0] lane_ent[NUM_LANES];  // the entry each lane uses for that set
   logic [PEW-1:0] p_lane_ent[NUM_LANES];  // and each pooling lane for the pooled set
   logic [CONTROL_WIDTH-1:0] lane_act[NUM_LANES];
-  logic act_bypass;  // every lane's code is ReLU or linear
+  logic act_bypass;  // every lane's code is ReLU or linear: the set's set_byp, taken at g_accept with g_ents
+  logic set_byp[NUM_IDS];  // each set's bypass flag, found as the set arrives, so no cycle of the stage runs the lanes' AND
+  logic side_byp;  // the arriving set's: every lane's entry code is ReLU or linear
+  // ── Lane sets overlap (#3a-1): a lane's barrel group may run several sets ──
+  // gpnae's set mode: a lane set puts PER_LANE words per lane, the last flagged, and a group takes up to LANE_K / PER_LANE whole sets; it
+  // starts with JOIN of them (enough to fill the barrel's round of LOOP + 1 slots, which a set of a few words left mostly empty), or fewer
+  // when no such set is coming (lane_flush). A group's sets share one control word, tier and parameter word: a set joins the lane set put
+  // before it only where those are equal (set_join), and one that does not is granted only once every lane has taken all its words
+  // (lanes_clear). The lanes' control is registered (ln_*) and loads only while the stage holds a lane set, so ReLU, linear, hold and partial
+  // sets pass meanwhile. A lane set leaves the stage once its words are in; the collector queue (cq_*: one entry per lane set, each with its
+  // reserved bank) writes each lane's results into its set's bank and completes the banks in order.
+  logic set_lane[NUM_IDS], set_join[NUM_IDS];  // per id: the set runs the lanes; it may share their groups with the set put before it
+  logic side_lane, side_join;  // the arriving set's
+  logic pv_lane, pv_resid;  // the previous put: a lane set; a hold or add set
+  logic [PACK_ENTRIES-1:0][CONTROL_WIDTH-1:0] pv_act;
+  logic [N/2-1:0][PEW-1:0] pv_map;
+  logic [2:0] pv_shift;
+  logic [1:0] pv_tier;
+  sienna_fmt_pkg::lane_entry_t [PACK_ENTRIES-1:0] pv_entry;
+  logic g_nx_lane, g_nx_join;  // set_lane / set_join[g_next_id], kept as registers as g_nx_accum is
+  logic lanes_clear;  // every lane has taken every word put to it, and none is on its way
+  logic lane_flush;  // no lane set that may join the lanes' queued sets is coming: they start their groups with what they hold
+  logic rq_lane_pend;  // int8: a lane beat is still in requantize or add_lanes
+  logic ln_load;  // the stage holds a lane set: the lanes' control registers take its words
+  logic [NUM_LANES-1:0][GPNAE_CTRL_WIDTH-1:0] ln_ctrl;  // the lanes' control word and tier, registered
+  logic [1:0] ln_tier;
+  logic lane_put;  // a beat into the lanes (L4)
+  logic [FCNT_W-1:0] lf_cnt;  // the lane words of the set being put: L4's last flag at PER_LANE
+  logic [ABW-1:0] cq_bank[ACT_BANKS];  // the collector queue: each lane set's bank and packing, from its accept
+  logic [ACT_BANKS-1:0] cq_pack, cq_v;
+  logic [NUM_LANES-1:0] cq_ld[ACT_BANKS];  // the lanes that returned all of the entry's results
+  logic [ABW-1:0] cq_wr, cq_rd;
+  logic [ABW-1:0] cq_hp[NUM_LANES];  // per lane: the entry its next result belongs to
+  logic [FCNT_W-1:0] cq_d[NUM_LANES];  // and its index there
+  logic cq_push, cq_fire, byp_done;  // a lane set accepted; the oldest lane set's results all in; a ReLU, linear (or float bypass) bank full
   logic [CRW-1:0] gp_sets;  // sets past the activation stage and not yet complete; pooling takes them in id order
   logic g_null_done;  // a partial set, summed in the PEs, passes with no result and no activation bank
   logic complete_q;
@@ -258,7 +317,8 @@ module sienna_pipe #(
   logic [2*NUM_LANES-1:0] am_we, am_we_q;  // the write ports, and their register ahead of the banks (the fill's code mux and ReLU into the 64-port write mux was the bf16 top's path)
   logic [2*NUM_LANES-1:0][AM_AW-1:0] am_waddr, am_waddr_q;
   logic [2*NUM_LANES-1:0][DATA_WIDTH-1:0] am_wdata, am_wdata_q;
-  logic bank_done_q, bank_sel_q;  // bank_done a cycle on, when its last word is in the bank
+  logic bank_done_q;  // bank_done a cycle on, when its last word is in the bank
+  logic [ABW-1:0] bank_sel_q;
   logic [NUM_LANES-1:0][AM_AW-1:0] am_raddr;  // the current position's addresses (checked against the word read)
   logic [NUM_LANES-1:0][AM_AW-1:0] am_raddr_n;  // next cycle's: the synchronous read's
   logic                            am_re_n;  // the dispatcher reads next cycle
@@ -284,9 +344,9 @@ module sienna_pipe #(
   logic l4_room;  // every lane holds a whole set's words of L4 credits
   logic l3_first, l3_last, l3_pk;
   logic g_fed;  // a beat of the stage's set has arrived
-  logic [1:0] l6_cnt;  // banks the activation stage may fill
-  logic [1:0] l6_rsv;  // of those, reserved by a grant whose set has not filled its bank yet
-  logic [1:0] l6_owed;  // pooling's advertisement still to send
+  logic [L6W-1:0] l6_cnt;  // banks the activation stage may fill
+  logic [L6W-1:0] l6_rsv;  // of those, reserved by a grant whose set has not filled its bank yet
+  logic [L6W-1:0] l6_owed;  // pooling's advertisement still to send
   logic l6_credit;
   // ── The backend lanes: L4 in, L5 out, the fill and collect counters ──
   logic [      DATA_WIDTH-1:0] gpnae_signal_i     [NUM_LANES];  // L4: the word put to lane k
@@ -307,29 +367,19 @@ module sienna_pipe #(
   logic [      DATA_WIDTH-1:0] dropout_data_in    [NUM_LANES];
   logic                        dropout_valid_out  [NUM_LANES];
   logic [          FCNT_W-1:0] fill_count         [NUM_LANES];
-  logic [          FCNT_W-1:0] done_count         [NUM_LANES];
   logic                        load_finalized     [NUM_LANES];
-  logic                        lane_collected     [NUM_LANES];
-  logic                        lane_collected_n   [NUM_LANES];
-  logic [           TOT_W-1:0] total_elements;
-  logic [           TOT_W-1:0] filled_total;
   logic [          FCNT_W-1:0] fill_count_n       [NUM_LANES];
-  logic [          FCNT_W-1:0] done_count_n       [NUM_LANES];
   logic                        load_finalized_n   [NUM_LANES];
   logic                        gpnae_last_n       [NUM_LANES];
   logic                        gpnae_wr_en_n      [NUM_LANES];
   logic [      DATA_WIDTH-1:0] gpnae_signal_n     [NUM_LANES];
-  logic [           TOT_W-1:0] filled_total_n;
   logic [$clog2(FIFO2_DEPTH):0] fifo2_count[NUM_LANES];
-  logic all_collected;  // every lane has returned all its PER_LANE elements
-  logic all_lanes_collected;
   logic [GPNAE_ADDR_LINES:0] l4_cnt[NUM_LANES];  // L4 credits the stage holds per lane
   logic                      l4_cr [NUM_LANES];  // L4 credit, lane to stage
   logic                      l5_cr [NUM_LANES];  // L5 credit, collector to lane
   logic [L5W-1:0]            l5_owed[NUM_LANES];  // the collector's advertisement still to send
   logic [L5W-1:0]            l5_out[NUM_LANES];  // L5 credits the lane holds
   logic [NUM_LANES-1:0][GPNAE_ADDR_LINES:0] lane_outst;  // words put to a lane whose results are not back
-  logic [NUM_LANES-1:0][FCNT_W-1:0] l4_n;  // L4 puts per lane for the stage's set
   logic [NUM_LANES-1:0] l5_want;  // the lane's result is due: the stage holds its set and not all results are in
   logic [NUM_LANES-1:0] lane_idle;  // each lane's idle_o
   // L7 (L9 through dropout with a 1x1 pool): the dispatcher's words into each pooling lane, a credit counter per lane.
@@ -384,6 +434,10 @@ module sienna_pipe #(
   if (SRAM_DEPTH != N * N) begin : G_BAD_SRAM_DEPTH  // L3 grants SRAM_DEPTH/NUM_LANES beats, the mesh pushes N*N/NUM_LANES
     $fatal(1, "sienna_top: SRAM_DEPTH %0d must be N*N (%0d)", SRAM_DEPTH, N * N);
   end
+  if (ACT_BANKS < 2 || ACT_BANKS < JOIN + 1) begin : G_BAD_ACT_BANKS  // a bank filling while pooling copies one; JOIN lane sets waiting for
+    // their group hold a bank each, so one more must be free for the set they wait for
+    $fatal(1, "sienna_top: ACT_BANKS %0d must be at least 2 and above JOIN %0d", ACT_BANKS, JOIN);
+  end
 `ifndef SYNTHESIS  // parameter checks; synthesis tools ignore or reject initial blocks
   // Lanes take contiguous blocks of PER_LANE elements, so the division has to be exact: a remainder would be dropped silently, and PER_LANE
   // must fit a lane's input FIFO.
@@ -398,17 +452,17 @@ module sienna_pipe #(
 `endif
 
 
-  always_ff @(posedge clk_i) g_par_q <= g_par;  // no reset: a lane reads it with an element
-  assign act_wr_base = act_wr ? SRAM_DEPTH : 0;
-  assign act_rd_base = act_rd ? SRAM_DEPTH : 0;
+  always_ff @(posedge clk_i) if (ln_load) g_par_q <= g_par;  // no reset: a lane takes it at a group's start, after a lane set loaded it
+  assign act_wr_base = int'(act_wr) * SRAM_DEPTH;
+  assign act_rd_base = int'(act_rd) * SRAM_DEPTH;
 
   // Intermediate Memory Buffer
-  // The activation banks are one mem_array (act_mem: a module boundary, so synthesis can swap it for a macro): two banks of SRAM_DEPTH words,
+  // The activation banks are one mem_array (act_mem: a module boundary, so synthesis can swap it for a macro): ACT_BANKS banks of SRAM_DEPTH words,
   // a write port per lane for the fill or the requantized bypass beat and one per lane for the L5 collector, a combinational read port per
   // pooling lane.
   // A synchronous read (an SRAM's): the dispatcher presents next cycle's addresses (am_raddr_n), so each word is there the cycle its
   // position is current, as the combinational read gave it (step C of the memory plan: no latency change).
-  mem_array #(.DEPTH(2 * SRAM_DEPTH), .WIDTH(DATA_WIDTH), .NW(2 * NUM_LANES), .NR(NUM_LANES), .SYNC_READ(1'b1)) act_mem (
+  mem_array #(.DEPTH(ACT_BANKS * SRAM_DEPTH), .WIDTH(DATA_WIDTH), .NW(2 * NUM_LANES), .NR(NUM_LANES), .SYNC_READ(1'b1)) act_mem (
       .clk_i(clk_i), .we_i(am_we_q), .waddr_i(am_waddr_q), .wmask_i('1), .wdata_i(am_wdata_q), .re_i({NUM_LANES{am_re_n}}),
       .raddr_i(am_raddr_n), .rdata_o(am_rdata));
   // The write ports a cycle on: a set's bank is done (L6) the cycle its last word lands.
@@ -429,7 +483,7 @@ module sienna_pipe #(
   credit_link_if #(.DATA_W(STG_W), .CRW(1)) l1m ();  // staging, the mesh's side
   credit_link_if #(.DATA_W(L3_W), .CRW(L3_CRW)) l3m ();  // results, the mesh's side
   credit_link_if #(.DATA_W(L3_W), .CRW(L3_CRW)) l3c ();  // results, this side
-  credit_link_if #(.DATA_W(1), .CRW(1)) l6 ();  // activation bank: a put when a bank holds a whole set, data the bank
+  credit_link_if #(.DATA_W(ABW), .CRW(1)) l6 ();  // activation bank: a put when a bank holds a whole set, data the bank
   credit_link_if #(.DATA_W(1), .CRW(1)) wcm[2] ();  // the cache regions, to the mesh
   credit_reg #(.STAGES(LINK_STAGES), .DATA_W(SIDE_W), .CRW(1)) l0_reg (.clk_i(clk_i), .rstn_i(rstn_i), .up(host), .dn(l0));
   credit_reg #(.STAGES(LINK_STAGES), .DATA_W(STG_W), .CRW(1)) l1_reg (.clk_i(clk_i), .rstn_i(rstn_i), .up(l1p), .dn(l1m));
@@ -480,14 +534,16 @@ module sienna_pipe #(
 
   // L3: the stage grants a set's PER_LANE beats while idle with a bank reserved; it takes the next result set when its beats are granted.
   // Not while a partial set waits to pass: the next result's beats could then arrive before the stage takes its set.
-  assign l3_grant = live && (g_state == G_IDLE) && !l3_armed && l6_room && rq_room && l4_room && !(mesh_sets != 0 && set_accum[g_next_id]);
+  // A lane set that cannot join the lanes' groups waits until they have taken every word (lanes_clear); so does any grant ahead of the set.
+  assign l3_grant = live && (g_state == G_IDLE) && !l3_armed && l6_room && rq_room && l4_room && !(mesh_sets != 0 && g_nx_accum) &&
+                    (lanes_clear || (mesh_sets != 0 && (!g_nx_lane || g_nx_join)));
   assign l3c.credit = l3_grant ? L3_CRW'(PER_LANE) : '0;
   assign wide_rd_valid = l3c.put;
   assign wide_rd_data = l3c.data[NUM_LANES*RESULT_DATA_WIDTH-1:0];
   assign {l3_pk, l3_last, l3_first} = l3c.data[L3_W-1-:3];
 
   // L6: activation bank link inside this module; the activation stage spends a credit per bank it fills, pooling returns one per release.
-  credit_counter #(.MAX(2), .CRW(1)) l6_cc (.clk_i(clk_i), .rstn_i(rstn_i), .put_i(l6.put), .credit_i(l6.credit), .has_credit_o(),
+  credit_counter #(.MAX(ACT_BANKS), .CRW(1)) l6_cc (.clk_i(clk_i), .rstn_i(rstn_i), .put_i(l6.put), .credit_i(l6.credit), .has_credit_o(),
                                             .count_o(l6_cnt));
   assign l6_room = l6_cnt > l6_rsv;
   assign l6.put = bank_done_q;
@@ -495,20 +551,6 @@ module sienna_pipe #(
   assign l6_credit = p_release || (live && l6_owed != 0);
   assign l6.credit = l6_credit;
 
-  always_ff @(posedge clk_i or negedge rstn_i) begin
-    if (!rstn_i) begin
-      total_elements <= 0;
-    end else begin
-      if (g_state == G_IDLE) total_elements <= 0;
-      else if (g_state == G_LATCH) total_elements <= SRAM_DEPTH[TOT_W-1:0];
-    end
-  end
-
-  always_comb begin
-    all_lanes_collected = 1'b1;
-    for (int i = 0; i < NUM_LANES; i++) if (!lane_collected[i]) all_lanes_collected = 1'b0;
-  end
-  assign all_collected = (filled_total >= total_elements) && all_lanes_collected && (total_elements > 0);
 
   SystolicMesh #(
       .MATRIX_SIZE(N),
@@ -547,14 +589,13 @@ module sienna_pipe #(
     for (int i = 0; i < NUM_LANES; i++) if (int'(l4_cnt[i]) < PER_LANE) l4_room = 1'b0;
     for (int i = 0; i < NUM_LANES; i++) begin
       l5_cr[i]   = live && (l5_owed[i] != '0);  // the advertisement, then each result's slot the cycle after it is written
-      l5_want[i] = (g_state != G_IDLE) && (done_count[i] < fill_count[i]);
+      l5_want[i] = cq_v[cq_hp[i]] && !cq_ld[cq_hp[i]][i];  // the entry the lane's next result belongs to is queued and not yet complete
     end
   end
 
   always_ff @(posedge clk_i or negedge rstn_i) begin
     if (!rstn_i) begin
       lane_outst <= '0;
-      l4_n       <= '0;
       for (int i = 0; i < NUM_LANES; i++) begin
         l5_owed[i] <= L5W'(LANE_OUT_SLOTS);
         l5_out[i]  <= '0;
@@ -564,8 +605,6 @@ module sienna_pipe #(
         l5_owed[i]    <= l5_owed[i] + L5W'(gpnae_done[i]) - L5W'(l5_cr[i]);
         l5_out[i]     <= l5_out[i] + L5W'(l5_cr[i]) - L5W'(gpnae_done[i]);
         lane_outst[i] <= lane_outst[i] + (GPNAE_ADDR_LINES + 1)'(gpnae_wr_en[i]) - (GPNAE_ADDR_LINES + 1)'(gpnae_done[i]);
-        if (g_state == G_IDLE) l4_n[i] <= '0;
-        else if (gpnae_wr_en[i]) l4_n[i] <= l4_n[i] + 1'b1;
       end
     end
   end
@@ -647,14 +686,17 @@ module sienna_pipe #(
           .ADDR_LINES   (GPNAE_ADDR_LINES),
           .CONTROL_WIDTH(GPNAE_CTRL_WIDTH),
           .OUT_MAX      (L5_MAX),
-          .OUT_CRW      (1)
+          .OUT_CRW      (1),
+          .SET_WORDS    (PER_LANE),
+          .SET_JOIN     (JOIN)
       ) gpnae (
           .clk_i         (clk_i),
           .rstn_i        (rstn_i),
           .in            (l4),
           .out           (l5),
-          .control_word_i(gpnae_ctrl[g]),
-          .tier_i        (g_tier),
+          .control_word_i(ln_ctrl[g]),
+          .flush_i       (lane_flush),
+          .tier_i        (ln_tier),
           .par_i         (g_par_q[g]),
           .coef_wr_i     (coef_wr_i),
           .coef_addr_i   (coef_addr_i),
@@ -762,7 +804,7 @@ module sienna_pipe #(
           .rst_n        (rstn_i),
           .in           (drp),
           .out          (l9p),
-          .training_mode(set_train[p_set_id]),
+          .training_mode(p_train),
           .reseed_i     (p_accept_qq),
           .seed_i       (lane_seed),
           .seed_early_i (lane_d1),  // lane_seed two cycles ahead
@@ -802,13 +844,23 @@ module sienna_pipe #(
   end
 
   // ReLU and linear need no polynomial: when every lane's code is one of them, each beat goes straight into its bank and the lanes stay idle.
+  // The flag is a register: the AND over every lane's code, read from g_ents, was the int8 top's LANE path (g_ents -> each lane's fn_q, 1.021 ns
+  // at 398414f N8 T4) and grows with NUM_LANES. It is found once per set from the put's sideband, where it has a cycle to itself.
+  always_comb
+    for (int k = 0; k < NUM_LANES; k++) lane_act[k] = g_ents[lane_ent[k]];
   always_comb begin
-    act_bypass = 1'b1;
-    for (int k = 0; k < NUM_LANES; k++) begin
-      lane_act[k] = g_ents[lane_ent[k]];
-      act_bypass &= is_byp_code(lane_act[k]);
-    end
+    side_byp = 1'b1;
+    for (int k = 0; k < NUM_LANES; k++) side_byp &= is_byp_code(side.act[ent_of(side.pack_map, side.pack_shift, k % N)]);
   end
+`ifndef SYNTHESIS
+  logic lanes_byp;  // the AND the flag stands for, read from the stage's own copies
+  always_comb begin
+    lanes_byp = 1'b1;
+    for (int k = 0; k < NUM_LANES; k++) lanes_byp &= is_byp_code(lane_act[k]);
+  end
+  a_act_bypass_set: assert property (@(posedge clk_i) disable iff (!rstn_i) act_bypass == lanes_byp)
+    else $error("sienna_top: a_act_bypass_set: act_bypass %0b is not the AND of the lanes' codes (%0b)", act_bypass, lanes_byp);
+`endif
 
   // =========================================================================
   // GPNAE TO CENTRAL BUFFER WRITE LOGIC
@@ -830,8 +882,8 @@ module sienna_pipe #(
         am_waddr[k] = am_entry(act_wr, k, int'(fill_count[k]), g_pack);
         am_wdata[k] = fill_w[k];
       end
-      am_we[NUM_LANES+k]    = gpnae_done[k] && l5_want[k] && int'(done_count[k]) < PER_LANE;
-      am_waddr[NUM_LANES+k] = am_entry(act_wr, k, int'(done_count[k]), g_pack);
+      am_we[NUM_LANES+k]    = gpnae_done[k];  // a_l5_in_set: every result has its set's entry
+      am_waddr[NUM_LANES+k] = am_entry(cq_bank[cq_hp[k]], k, int'(cq_d[k]), cq_pack[cq_hp[k]]);
       am_wdata[NUM_LANES+k] = gpnae_result[k];
     end
 
@@ -852,13 +904,14 @@ module sienna_pipe #(
     end
   // The dispatcher's next position, as its update below makes it (a_disp_next ties the two), and the addresses read there.
   always_comb begin
-    automatic logic adv_n, init_n, act_rd_n;
+    automatic logic adv_n, init_n;
+    automatic logic [ABW-1:0] act_rd_n;  // the bank pooling reads next cycle: act_rd as its update makes it (next_bank on a release)
     automatic logic [$clog2(POOL_H+1)-1:0] pr_n;
     automatic logic [$clog2(POOL_W+1)-1:0] pc_n;
     automatic logic g_step;
     init_n   = (p_state == P_IDLE);
     adv_n    = (p_state == P_DISPATCH) && !disp_done && disp_can_write;
-    act_rd_n = p_release ? ~act_rd : act_rd;
+    act_rd_n = p_release ? next_bank(act_rd) : act_rd;
     pr_n     = disp_pr;
     pc_n     = disp_pc;
     g_step   = 1'b0;
@@ -889,7 +942,7 @@ module sienna_pipe #(
       end
       ir = signed'(r_n * STRIDE_ROWS + int'(pr_n)) - signed'(PADDING);
       ic = signed'(c_n * STRIDE_COLS + int'(pc_n)) - signed'(PADDING);
-      am_raddr_n[L] = ((ir >= 0) && (ir < IN_ROWS) && (ic >= 0) && (ic < IN_COLS)) ? AM_AW'((act_rd_n ? SRAM_DEPTH : 0) + ir * IN_COLS + ic) : '0;
+      am_raddr_n[L] = ((ir >= 0) && (ir < IN_ROWS) && (ic >= 0) && (ic < IN_COLS)) ? AM_AW'(int'(act_rd_n) * SRAM_DEPTH + ir * IN_COLS + ic) : '0;
     end
   end
   always_comb
@@ -978,9 +1031,10 @@ module sienna_pipe #(
   // STAGE CONTROLLERS: the mesh, activation (G) and pooling (P) each hold one set
   // =========================================================================
   // The stage takes the next real set once its beats are granted; the beats follow when the mesh has the result.
-  assign g_accept = (g_state == G_IDLE) && l3_armed && (mesh_sets != 0) && !set_accum[g_next_id];
-  assign g_done = (g_state == G_ROUND) && (act_bypass ? byp_all_in : all_collected);
-  assign g_null_done = (g_state == G_IDLE) && (mesh_sets != 0) && set_accum[g_next_id] && !rq_drain;
+  assign g_next_id1 = g_next_id + 1'b1;
+  assign g_accept = (g_state == G_IDLE) && l3_armed && (mesh_sets != 0) && !g_nx_accum;
+  assign g_done = (g_state == G_ROUND) && byp_all_in;  // every beat is in: a lane set's results come back through the collector queue
+  assign g_null_done = (g_state == G_IDLE) && (mesh_sets != 0) && g_nx_accum && !rq_drain;
   // Pooling completes sets in id order: a partial in one cycle, never right after another completion, so pulses stay one cycle.
   assign p_null = (p_state == P_IDLE) && (gp_sets != 0) && (set_accum[p_next_id] || set_hold[p_next_id]) && !complete_q;
   assign p_accept = (p_state == P_IDLE) && (gp_sets != 0) && !set_accum[p_next_id] && !set_hold[p_next_id] && act_full[act_rd];
@@ -994,22 +1048,27 @@ module sienna_pipe #(
       act_full  <= '0;
       gp_sets   <= '0;
       complete_q <= 1'b0;
-      act_wr    <= 1'b0;
-      act_rd    <= 1'b0;
+      act_wr    <= '0;
+      act_rd    <= '0;
       sets_out  <= '0;
       l0_out    <= '0;
       l3_armed  <= 1'b0;
       l6_rsv    <= '0;
-      l6_owed   <= 2'd2;
+      l6_owed   <= L6W'(ACT_BANKS);
       g_fed     <= 1'b0;
       mesh_sets <= '0;
       g_next_id <= '0;
+      g_nx_accum <= 1'b0;  // set_accum's reset value
+      {g_nx_lane, g_nx_join} <= 2'b00;  // set_lane / set_join's
+      {pv_lane, pv_resid} <= 2'b00;
       g_set_id  <= '0;
       p_next_id <= '0;
       p_set_id  <= '0;
+      p_train   <= 1'b0;
       host_next_id <= '0;
       g_pack    <= 1'b0;
       g_ents    <= '0;
+      act_bypass <= 1'b0;  // as the AND of the reset entries (code 0) was
       g_tier    <= '0;
       g_hold    <= 1'b0;
       g_add     <= 1'b0;
@@ -1020,6 +1079,9 @@ module sienna_pipe #(
         set_pack[k]  <= '0;
         set_map[k]   <= '0;
         set_ents[k]  <= '0;
+        set_byp[k]   <= 1'b0;
+        set_lane[k]  <= 1'b0;
+        set_join[k]  <= 1'b0;
         set_tier[k]  <= '0;
         set_hold[k]  <= 1'b0;
         set_add[k]   <= 1'b0;
@@ -1035,6 +1097,10 @@ module sienna_pipe #(
         set_pack[host_next_id] <= side.pack_shift;
         set_map[host_next_id]  <= side.pack_map;
         set_ents[host_next_id] <= side.act;
+        set_byp[host_next_id]  <= side_byp;
+        set_lane[host_next_id] <= side_lane;
+        set_join[host_next_id] <= side_join;
+        {pv_lane, pv_resid} <= {side_lane, side.res_hold || side.res_add};
         set_tier[host_next_id] <= side.tier;
         set_train[host_next_id] <= side.train;
         set_seed[host_next_id]  <= side.seed;
@@ -1046,8 +1112,8 @@ module sienna_pipe #(
       else if (g_accept) l3_armed <= 1'b0;
       if (g_state == G_IDLE) g_fed <= 1'b0;
       else if (wide_rd_valid) g_fed <= 1'b1;
-      l6_rsv  <= l6_rsv + 2'(l3_grant) - 2'(l6.put) - 2'(hold_done);  // a hold set reserved a bank at its grant and fills none
-      l6_owed <= l6_owed + 2'(p_release) - 2'(l6_credit);
+      l6_rsv  <= l6_rsv + L6W'(l3_grant) - L6W'(l6.put) - L6W'(hold_done);  // a hold set reserved a bank at its grant and fills none
+      l6_owed <= l6_owed + L6W'(p_release) - L6W'(l6_credit);
       case (g_state)
         G_IDLE:     if (g_accept) g_state <= G_FEED;
         G_FEED:     g_state <= G_LATCH;
@@ -1062,10 +1128,10 @@ module sienna_pipe #(
         default:    p_state <= P_IDLE;
       endcase
       if (l6.put) act_full[l6.data] <= 1'b1;  // pooling, the L6 consumer, owns the bank flags
-      if (g_done && !g_hold) act_wr <= ~act_wr;  // a hold set fills no bank
+      if (g_done && !g_hold) act_wr <= next_bank(act_wr);  // a hold set fills no bank
       if (p_release) begin
         act_full[act_rd] <= 1'b0;
-        act_rd <= ~act_rd;
+        act_rd <= next_bank(act_rd);
       end
       gp_sets <= gp_sets + CRW'(bank_done_q) + CRW'(g_null_done) + CRW'(hold_done) - CRW'(set_complete);
       sets_out  <= sets_out + CRW'(host_accept) - CRW'(set_complete);
@@ -1075,6 +1141,7 @@ module sienna_pipe #(
       if (g_accept) begin
         g_pack <= (set_pack[g_next_id] != '0);
         g_ents <= set_ents[g_next_id];
+        act_bypass <= set_byp[g_next_id];
         g_tier <= set_tier[g_next_id];
         g_hold <= set_hold[g_next_id];
         g_add  <= set_add[g_next_id];
@@ -1082,9 +1149,16 @@ module sienna_pipe #(
       end
       if (p_accept)
         for (int k = 0; k < NUM_LANES; k++) p_lane_ent[k] <= ent_of(set_map[p_next_id], set_pack[p_next_id], k % N);
-      if (g_accept || g_null_done) g_next_id <= g_next_id + 1'b1;
+      if (g_accept || g_null_done) g_next_id <= g_next_id1;
+      // g_nx_accum follows g_next_id, and the put that writes the entry it reads (that id's previous set has left: ids are unique in flight)
+      if (g_accept || g_null_done) g_nx_accum <= (host_accept && host_next_id == g_next_id1) ? side.accumulate : set_accum[g_next_id1];
+      else if (host_accept && host_next_id == g_next_id) g_nx_accum <= side.accumulate;
+      if (g_accept || g_null_done)
+        {g_nx_lane, g_nx_join} <= (host_accept && host_next_id == g_next_id1) ? {side_lane, side_join} : {set_lane[g_next_id1], set_join[g_next_id1]};
+      else if (host_accept && host_next_id == g_next_id) {g_nx_lane, g_nx_join} <= {side_lane, side_join};
       if (p_accept || p_null) begin
         p_set_id  <= p_next_id;
+        p_train   <= set_train[p_next_id];
         p_next_id <= p_next_id + 1'b1;
       end
     end
@@ -1182,14 +1256,14 @@ module sienna_pipe #(
   // Requantizing builds: the lanes, the bypass write and every fill counter see requantized beats, REQUANT_LATENCY cycles after the wide read.
   if (sienna_fmt_pkg::HAS_REQUANT_EPILOGUE) begin : G_REQ
     localparam int RQL = sienna_fmt_pkg::REQUANT_LATENCY;
-    localparam int ATW = 3 + FCNT_W;  // add_lanes' tag: {bypass, bank, packed, element index}
-    localparam int RQ_HOLD = (RQL > 2) ? RQL - 2 : 0;  // beats granted now arrive 2 or more cycles later
+    localparam int ATW = 2 + ABW + FCNT_W;  // add_lanes' tag: {bypass, bank, packed, element index}
     logic rq_v;  // requantize's output beat
     logic [NUM_LANES-1:0][DATA_WIDTH-1:0] rq_d;
     // Each beat's destination rides beside int8Requantizer, which takes its own scale, zero point and clamp at stage 1.
     logic [FCNT_W-1:0] rq_in;  // beats of the stage's set that entered the pipeline
     logic [RQL-1:0] tg_v;  // a beat at each pipeline stage
-    logic [RQL-1:0] tg_byp, tg_bank, tg_hold, tg_add;
+    logic [RQL-1:0] tg_byp, tg_hold, tg_add;
+    logic [ABW-1:0] tg_bank[RQL];
     logic [RQL-1:0] tg_pack;
     logic [FCNT_W-1:0] tg_idx[RQL];
     // The residual ADD (HAS_RESIDUAL_ADD): hold beats wait in hold_mem by beat index; add beats meet them there and go through add_lanes.
@@ -1197,7 +1271,8 @@ module sienna_pipe #(
     logic [NUM_LANES-1:0][DATA_WIDTH-1:0] add_d;
     logic [ATW-1:0] add_tag;
     // The fill sees one source a cycle: requantize's non-ADD beats, or add_lanes' beats with their own tags.
-    logic f_byp, f_bank, f_pack;
+    logic f_byp, f_pack;
+    logic [ABW-1:0] f_bank;
     logic [FCNT_W-1:0] f_idx;
     if (RQL < 2) begin : G_BAD_RQL  // the tag line below shifts RQL-1 stages behind a registered first one
       $fatal(1, "sienna_top: REQUANT_LATENCY %0d; the requantize tag line needs at least 2", RQL);
@@ -1230,7 +1305,8 @@ module sienna_pipe #(
     end
     always_ff @(posedge clk_i) begin  // no reset: read only beside tg_v / fill_v
       tg_byp  <= {tg_byp[RQL-2:0], act_bypass};
-      tg_bank <= {tg_bank[RQL-2:0], act_wr};
+      tg_bank[0] <= act_wr;
+      for (int i = 1; i < RQL; i++) tg_bank[i] <= tg_bank[i-1];
       tg_hold <= {tg_hold[RQL-2:0], g_hold};
       tg_add  <= {tg_add[RQL-2:0], g_add};
       tg_pack <= {tg_pack[RQL-2:0], g_pack};
@@ -1250,7 +1326,8 @@ module sienna_pipe #(
 `ifndef SYNTHESIS
       logic [PER_LANE-1:0] hm_v;  // hold_mem's beats written by a hold set and not yet read by its add set
       logic [PER_LANE-1:0] hm_below;  // unread beats below the add beat's read index: an add set reads in beat order
-      logic hold_left_q, act_wr_q;  // a hold set left the stage at the last edge; act_wr before that edge
+      logic hold_left_q;  // a hold set left the stage at the last edge
+      logic [ABW-1:0] act_wr_q;  // act_wr before that edge
       sienna_fmt_pkg::add_params_t g_add_w_q;  // the ADD words before the last edge
 `endif
       assign hold_idx    = HMW'(tg_idx[RQL-1]);
@@ -1317,31 +1394,30 @@ module sienna_pipe #(
     assign fill_add = add_v;
     assign {f_byp, f_bank, f_pack, f_idx} = add_v ? add_tag : {tg_byp[RQL-1], tg_bank[RQL-1], tg_pack[RQL-1], tg_idx[RQL-1]};
     assign rq_drain = |tg_v || add_busy;
-    // Beats granted now arrive 2 or more cycles later; after an add set, grant only once no add beat is in requantize or add_lanes.
-    always_comb begin
-      rq_room = !(|(tg_v & tg_add)) && !add_busy;
-      for (int i = 0; i < RQ_HOLD; i++) if (tg_v[i]) rq_room = 1'b0;
-    end
+    // The next set's beats may enter while a ReLU, linear or hold set's beats drain: each beat carries its own bank, index and kind, and
+    // int8Requantizer takes its parameters at stage 1. After an add set, grant only once no add beat is in requantize or add_lanes, so
+    // add_lanes' beats and requantize's never reach the fill in the same cycle. (The grant also waited for requantize's first RQL - 2
+    // stages to empty: free at REQUANT_LATENCY 4, it held every int8 ReLU set 9 cycles at 11, 44 cycles per set at N32 against 36.)
+    assign rq_room = !(|(tg_v & tg_add)) && !add_busy;
     assign lane_v     = fill_v && !f_byp;
     assign byp_wr     = fill_v && f_byp;
     assign byp_bank   = f_bank;
     assign byp_pack   = f_pack;
     assign byp_idx    = f_idx;
-    // The bank is full when a ReLU or linear set's last beat leaves (from requantize or add_lanes), or when the lanes return a set.
-    assign bank_done  = (byp_wr && (f_idx == PER_LANE[FCNT_W-1:0] - 1'b1)) || (g_done && !act_bypass && !g_hold);
-    assign bank_sel   = byp_wr ? f_bank : act_wr;
+    // A ReLU or linear set's bank is full when its last beat leaves (from requantize or add_lanes); a lane set's when the collector has it.
+    assign byp_done   = byp_wr && (f_idx == PER_LANE[FCNT_W-1:0] - 1'b1);
+    assign bank_sel   = byp_done ? f_bank : cq_bank[cq_rd];
+    assign rq_lane_pend = (|(tg_v & ~tg_byp)) || add_busy;  // add_lanes' beats may be lane beats
 `ifndef SYNTHESIS
     assign {add_in_s, hold_wr_s} = {add_in, hold_wr};
     assign add_q2_s = rq_d;
     assign hold_d_s = rq_d;
     a_rq_tag_aligned: assert property (@(posedge clk_i) disable iff (!rstn_i) rq_v == tg_v[RQL-1])
       else $error("sienna_top: the requantize sideband is out of step with requant_lanes");
-    a_rq_bank_once: assert property (@(posedge clk_i) disable iff (!rstn_i) !(byp_wr && g_done && !act_bypass))
-      else $error("sienna_top: a drained ReLU or linear set and a lane set completed banks in the same cycle");
     a_rq_bank_empty: assert property (@(posedge clk_i) disable iff (!rstn_i) bank_done |-> !act_full[bank_sel])
       else $error("sienna_top: a set completed into a full activation bank");
-    a_rq_one_set: assert property (@(posedge clk_i) disable iff (!rstn_i) (wide_rd_valid && rq_in == '0) |-> !rq_drain)
-      else $error("sienna_top: a set's first beat entered the requantize pipeline while an earlier beat was still in it");
+    a_rq_add_alone: assert property (@(posedge clk_i) disable iff (!rstn_i) (wide_rd_valid && rq_in == '0) |-> (!(|(tg_v & tg_add)) && !add_busy))
+      else $error("sienna_top: a set's first beat entered requantize while an add set's beats were still in requantize or add_lanes");
     a_fill_one_source: assert property (@(posedge clk_i) disable iff (!rstn_i) !(rq_out && add_v))
       else $error("sienna_top: a_fill_one_source: a requantized beat and an add beat reached the fill in the same cycle");
 `endif
@@ -1364,7 +1440,7 @@ module sienna_pipe #(
     );
     assign lane_v     = fill_v;
     assign byp_wr     = 1'b0;
-    assign byp_bank   = 1'b0;
+    assign byp_bank   = '0;
     assign byp_pack   = 1'b0;
     assign byp_idx    = '0;
     assign hold_done  = 1'b0;
@@ -1372,8 +1448,9 @@ module sienna_pipe #(
     assign byp_all_in = (fill_count[0] == PER_LANE[FCNT_W-1:0]);
     assign rq_drain   = 1'b0;
     assign rq_room    = 1'b1;
-    assign bank_done  = g_done;
-    assign bank_sel   = act_wr;
+    assign rq_lane_pend = 1'b0;
+    assign byp_done   = g_done && act_bypass;  // a float ReLU or linear set fills its bank in the stage
+    assign bank_sel   = byp_done ? act_wr : cq_bank[cq_rd];
 `ifndef SYNTHESIS
     assign {add_in_s, hold_wr_s} = '0;
     assign add_q1_s = '0;
@@ -1383,73 +1460,121 @@ module sienna_pipe #(
 `endif
   end
 
+  // The lane fill: a lane beat goes to every lane as it arrives, the stage's set or one still draining from requantize (each beat's own kind
+  // says which: int8 tags; a float set fills while the stage holds it), last on every PER_LANE-th. fill_count counts the stage's beats.
+  assign lane_put = lane_v && (sienna_fmt_pkg::HAS_REQUANT_EPILOGUE || !act_bypass);
   always_comb begin
-    filled_total_n = filled_total;
     for (int i = 0; i < NUM_LANES; i++) begin
       fill_count_n[i]     = fill_count[i];
-      done_count_n[i]     = done_count[i];
       load_finalized_n[i] = load_finalized[i];
       gpnae_last_n[i]     = 1'b0;
       gpnae_wr_en_n[i]    = 1'b0;
       gpnae_signal_n[i]   = gpnae_signal_i[i];
-      lane_collected_n[i] = lane_collected[i];
+      if (lane_put) begin
+        gpnae_signal_n[i] = fill_d[i];
+        gpnae_wr_en_n[i]  = 1'b1;
+        gpnae_last_n[i]   = (lf_cnt == PER_LANE[FCNT_W-1:0] - 1'b1);  // L4: last rides each set's final put
+      end
     end
-
     if (g_state == G_IDLE) begin
-      filled_total_n = '0;
       for (int i = 0; i < NUM_LANES; i++) begin
         fill_count_n[i]     = '0;
-        done_count_n[i]     = '0;
         load_finalized_n[i] = 1'b0;
-        lane_collected_n[i] = 1'b0;
       end
     end else begin
-      if (lane_v) begin
-        filled_total_n = filled_total + NUM_LANES[TOT_W-1:0];
-        for (int i = 0; i < NUM_LANES; i++) begin
-          gpnae_signal_n[i] = fill_d[i];
-          gpnae_wr_en_n[i]  = !act_bypass;
-          gpnae_last_n[i]   = (fill_count[i] + 1'b1) == PER_LANE[FCNT_W-1:0];  // L4: last rides the set's final put
-          fill_count_n[i]   = fill_count[i] + 1'b1;
-        end
-      end
-      // Every lane holds its whole set from the cycle after its last word is put.
+      if (lane_v && !sienna_fmt_pkg::HAS_REQUANT_EPILOGUE)  // int8 counts its beats in rq_in, and its lane beats may trail the stage
+        for (int i = 0; i < NUM_LANES; i++) fill_count_n[i] = fill_count[i] + 1'b1;
+      // Every lane holds its whole set from the cycle after its last word is put (TB_sienna's PERF lane count).
       for (int i = 0; i < NUM_LANES; i++)
         if ((fill_count[i] == PER_LANE[FCNT_W-1:0]) && !load_finalized[i] && !act_bypass) load_finalized_n[i] = 1'b1;
-      for (int i = 0; i < NUM_LANES; i++) begin
-        if (gpnae_done[i] && l5_want[i]) begin
-          done_count_n[i] = done_count[i] + 1'b1;
-          if ((done_count[i] + 1'b1) == fill_count[i]) lane_collected_n[i] = 1'b1;
-        end
-      end
     end
   end
 
   always_ff @(posedge clk_i or negedge rstn_i) begin
     if (!rstn_i) begin
-      filled_total <= '0;
+      lf_cnt <= '0;
       for (int i = 0; i < NUM_LANES; i++) begin
         fill_count[i]     <= '0;
-        done_count[i]     <= '0;
         load_finalized[i] <= 1'b0;
         gpnae_wr_en[i]    <= 1'b0;
         gpnae_last[i]     <= 1'b0;
         gpnae_signal_i[i] <= '0;
-        lane_collected[i] <= 1'b0;
       end
     end else begin
-      filled_total <= filled_total_n;
+      if (lane_put) lf_cnt <= (lf_cnt == PER_LANE[FCNT_W-1:0] - 1'b1) ? '0 : lf_cnt + 1'b1;
       for (int i = 0; i < NUM_LANES; i++) begin
         fill_count[i]     <= fill_count_n[i];
-        done_count[i]     <= done_count_n[i];
         load_finalized[i] <= load_finalized_n[i];
         gpnae_wr_en[i]    <= gpnae_wr_en_n[i];
         gpnae_last[i]     <= gpnae_last_n[i];
         gpnae_signal_i[i] <= gpnae_signal_n[i];
-        lane_collected[i] <= lane_collected_n[i];
       end
     end
   end
+
+  // ── Lane sets overlap: the join flags, the lanes' control, the grant's hold-back, the flush and the collector queue ──
+  assign side_lane = !side_byp && !side.accumulate;  // a hold set's codes are ReLU or linear (a_hold_no_lane)
+  assign side_join = side_lane && pv_lane && !pv_resid && !side.res_hold && !side.res_add && (side.act == pv_act) && (side.pack_map == pv_map) &&
+                     (side.pack_shift == pv_shift) && (side.tier == pv_tier) && (side.entry == pv_entry);
+  always_ff @(posedge clk_i)  // no reset: read only where pv_lane (reset) is set
+    if (host_accept) {pv_act, pv_map, pv_shift, pv_tier, pv_entry} <= {side.act, side.pack_map, side.pack_shift, side.tier, side.entry};
+
+  assign ln_load = (g_state != G_IDLE) && !act_bypass;
+  always_ff @(posedge clk_i or negedge rstn_i)
+    if (!rstn_i) begin
+      ln_ctrl <= '0;
+      ln_tier <= '0;
+    end else if (ln_load) begin
+      for (int k = 0; k < NUM_LANES; k++) ln_ctrl[k] <= gpnae_ctrl[k];
+      ln_tier <= g_tier;
+    end
+
+  always_comb begin
+    lanes_clear = !rq_lane_pend && !lane_v && !gpnae_wr_en[0];  // every lane is put to at once
+    for (int i = 0; i < NUM_LANES; i++) if (int'(l4_cnt[i]) != GPNAE_FIFO_DEPTH) lanes_clear = 1'b0;
+  end
+  // Registered: a stale cycle only starts a group with fewer sets, as the sets it takes are whole and of one segment either way.
+  always_ff @(posedge clk_i or negedge rstn_i)
+    if (!rstn_i) lane_flush <= 1'b1;
+    else lane_flush <= !(((g_state != G_IDLE) && !act_bypass) || rq_lane_pend || lane_v || (mesh_sets != 0 && g_nx_lane && g_nx_join));
+
+  assign cq_push = g_accept && g_nx_lane;
+  assign cq_fire = cq_v[cq_rd] && (&cq_ld[cq_rd]) && !byp_done && !hold_done;  // one bank completes a cycle; a lane set's waits a cycle
+  assign bank_done = byp_done || cq_fire;
+  always_ff @(posedge clk_i or negedge rstn_i)
+    if (!rstn_i) begin
+      cq_v  <= '0;
+      cq_wr <= '0;
+      cq_rd <= '0;
+      for (int k = 0; k < ACT_BANKS; k++) cq_ld[k] <= '0;
+      for (int k = 0; k < NUM_LANES; k++) begin
+        cq_hp[k] <= '0;
+        cq_d[k]  <= '0;
+      end
+    end else begin
+      for (int k = 0; k < NUM_LANES; k++)
+        if (gpnae_done[k]) begin
+          if (cq_d[k] == PER_LANE[FCNT_W-1:0] - 1'b1) begin
+            cq_d[k]  <= '0;
+            cq_hp[k] <= next_bank(cq_hp[k]);
+            cq_ld[cq_hp[k]][k] <= 1'b1;
+          end else cq_d[k] <= cq_d[k] + 1'b1;
+        end
+      if (cq_fire) begin
+        cq_v[cq_rd] <= 1'b0;
+        cq_rd <= next_bank(cq_rd);
+      end
+      if (cq_push) begin  // a free entry (a_cq_push_free): no lane result is due to it
+        cq_v[cq_wr]  <= 1'b1;
+        cq_ld[cq_wr] <= '0;
+        cq_wr <= next_bank(cq_wr);
+      end
+    end
+  always_ff @(posedge clk_i)  // no reset: read only where cq_v is set
+    if (cq_push) begin
+      cq_bank[cq_wr] <= act_wr;  // the bank this set fills, as a ReLU set's beats carry it
+      cq_pack[cq_wr] <= (set_pack[g_next_id] != '0);
+    end
 
   // =========================================================================
   // POOLING LANES: FIFO2 -> maxpool -> dropout on credit links (L8); each lane counts its set's windows out of maxpool and dropout
@@ -1487,12 +1612,33 @@ module sienna_pipe #(
     end
   end
 
+  // streaming_complete as a register, decided a cycle ahead from the counts' next values: each lane's next count is its total when it
+  // is the total and holds, or one under and counts (two compares against constants, no increment in front). The compare of the counts
+  // into pool_done -> set_complete -> gp_sets was the tops' plain-clock group (dropout_out_count -> gp_sets, 0.98 ns at ee4faf2).
+  logic sc_next;
   always_comb begin
-    streaming_complete = 1'b1;
+    sc_next = 1'b1;
     for (int i = 0; i < NUM_LANES; i++) begin
-      if (dropout_out_count[i] != lane_windows_total[i]) streaming_complete = 1'b0;
+      if (p_state == P_IDLE) begin
+        if (lane_windows_total[i] != '0) sc_next = 1'b0;  // the counts clear
+      end else if (dropout_valid_out[i] ? (dropout_out_count[i] != lane_windows_total[i] - 1'b1)
+                                        : (dropout_out_count[i] != lane_windows_total[i])) sc_next = 1'b0;
     end
   end
+  always_ff @(posedge clk_i or negedge rstn_i)
+    if (!rstn_i) streaming_complete <= (MAXPOOL_OUT_COUNT == 0);  // the counts reset to 0
+    else streaming_complete <= sc_next;
+`ifndef SYNTHESIS
+  logic sc_comb;  // the compare it replaces
+  always_comb begin
+    sc_comb = 1'b1;
+    for (int i = 0; i < NUM_LANES; i++) if (dropout_out_count[i] != lane_windows_total[i]) sc_comb = 1'b0;
+  end
+  a_p_train: assert property (@(posedge clk_i) disable iff (!rstn_i) p_state != P_IDLE |-> p_train == set_train[p_set_id])
+    else $error("sienna_pipe: a_p_train: p_train %b is not set %0d's train bit %b", p_train, p_set_id, set_train[p_set_id]);
+  a_streaming_complete: assert property (@(posedge clk_i) disable iff (!rstn_i) streaming_complete == sc_comb)
+    else $error("sienna_pipe: a_streaming_complete: the registered %b differs from the counts' compare %b", streaming_complete, sc_comb);
+`endif
 
   // One cycle per set, in issue order, with the put of its last word on L9; a partial set completes with no outputs as it passes pooling.
   assign set_complete = pool_done || p_null;
@@ -1515,7 +1661,9 @@ module sienna_pipe #(
   end
 
   assign systolic_busy_o = (mesh_sets != 0) || ((g_state != G_IDLE) && !g_fed);  // a set not yet pushed to the activation stage
-  assign gpnae_busy_o = (g_state != G_IDLE) && g_fed;  // the stage takes its set before the result: busy once a beat is in
+  // Busy once a beat is in (the stage takes its set before the result), and while beats still drain through int8's requantize after the
+  // stage let its set go.
+  assign gpnae_busy_o = ((g_state != G_IDLE) && g_fed) || rq_drain || (cq_v != '0);
 
   always_comb begin
     any_mp_active = 1'b0;
@@ -1542,7 +1690,6 @@ module sienna_pipe #(
   int quiet_n;  // cycles the pipeline has been empty
   int drain_n;  // drain rises since reset; testbenches print it and require drained after their last set
   logic drained_q;
-  logic l4_count_ok;  // every lane got PER_LANE words of a lane set, none of a ReLU or linear one
   logic [NUM_LANES-1:0] l5_put_v, l5_starved;
   always_ff @(posedge clk_i or negedge rstn_i)
     if (!rstn_i) {acc_q, acc_accum_q, acc_shift_q, acc_prev_accum_q, last_accum, acc_credit_q, acc_mready_q, acc_hold_q, acc_add_q} <= '0;
@@ -1592,22 +1739,23 @@ module sienna_pipe #(
     end
   credit_link_checker #(.SLOTS(2)) l1_chk (.clk_i(clk_i), .rstn_i(rstn_i), .drained_i(drained), .lnk(l1m));
   credit_link_checker #(.SLOTS(PER_LANE)) l3_chk (.clk_i(clk_i), .rstn_i(rstn_i), .drained_i(drained), .lnk(l3m));
-  credit_link_checker #(.SLOTS(2)) l6_chk (.clk_i(clk_i), .rstn_i(rstn_i), .drained_i(drained), .lnk(l6));
+  credit_link_checker #(.SLOTS(ACT_BANKS)) l6_chk (.clk_i(clk_i), .rstn_i(rstn_i), .drained_i(drained), .lnk(l6));
   // L4, L5 (Task 2 carries, Review Focus 5): a lane's words and results, checked on registered terms.
   always_comb begin
-    l4_count_ok = 1'b1;
     for (int i = 0; i < NUM_LANES; i++) begin
-      if (int'(l4_n[i]) != (act_bypass ? 0 : PER_LANE)) l4_count_ok = 1'b0;
       l5_put_v[i]   = gpnae_done[i];
       l5_starved[i] = (lane_outst[i] != '0) && (int'(l5_out[i]) == LANE_OUT_SLOTS) && (LANE_OUT_SLOTS < LANE_K);
     end
   end
-  a_l4_count: assert property (@(posedge clk_i) disable iff (!rstn_i) g_done |-> l4_count_ok)
-    else $error("sienna_top: a_l4_count: a lane's L4 puts for the set (lane 0: %0d) are not %0d, or not 0 for a ReLU or linear set (bypass %0b)",
-                l4_n[0], PER_LANE, act_bypass);
-  a_lane_hold: assert property (@(posedge clk_i) disable iff (!rstn_i) g_accept |-> lane_outst == '0)
-    else $error("sienna_top: a_lane_hold: the next set's control word and parameters load while a lane still holds words (lane 0: %0d)",
-                lane_outst[0]);
+  // A set's L4 words per lane: lane_link's a_set_words (every PER_LANE-th put flagged last, no other).
+  // The lanes' control changes only with no word of the sets before in a lane: a group never takes words of two controls.
+  a_lane_ctl: assert property (@(posedge clk_i) disable iff (!rstn_i)
+                               (ln_ctrl != $past(ln_ctrl) || ln_tier != $past(ln_tier) || g_par_q != $past(g_par_q)) |-> $past(lanes_clear))
+    else $error("sienna_top: a_lane_ctl: the lanes' control changed while a lane held words of the sets before (lane 0: %0d out)", lane_outst[0]);
+  a_cq_push_free: assert property (@(posedge clk_i) disable iff (!rstn_i) cq_push |-> !cq_v[cq_wr])
+    else $error("sienna_top: a_cq_push_free: a lane set was queued over entry %0d, still in use", cq_wr);
+  a_nx_lane: assert property (@(posedge clk_i) disable iff (!rstn_i) {g_nx_lane, g_nx_join} == {set_lane[g_next_id], set_join[g_next_id]})
+    else $error("sienna_top: a_nx_lane: g_nx_lane / g_nx_join %0b%0b are not set_lane / set_join[%0d]", g_nx_lane, g_nx_join, g_next_id);
   a_l5_in_set: assert property (@(posedge clk_i) disable iff (!rstn_i) (l5_put_v & ~l5_want) == '0)
     else $error("sienna_top: a_l5_in_set: a lane result arrived with none due (results %b, due %b)", l5_put_v, l5_want);
   a_l5_starved: assert property (@(posedge clk_i) disable iff (!rstn_i) l5_starved == '0)
@@ -1619,9 +1767,15 @@ module sienna_pipe #(
     else $error("sienna_top: activation finished into a full bank");
   a_act_bank_full: assert property (@(posedge clk_i) disable iff (!rstn_i) p_release |-> act_full[act_rd])
     else $error("sienna_top: pooling released an empty bank");
+  // gp_sets counts sets out of order since lane sets overlap (#3a-1): a partial or bypass set behind a lane set leaves the stage while the lane
+  // set's results are still in the collector. Pooling then waits on act_full; the only set it may wait on is the oldest collector entry's, or the
+  // set whose bank is being marked full (bank_done_q: the collector freed its entry a cycle before L6's put lands in act_full).
   a_real_has_bank: assert property (@(posedge clk_i) disable iff (!rstn_i)
-                                    ((p_state == P_IDLE) && (gp_sets != 0) && !set_accum[p_next_id] && !set_hold[p_next_id]) |-> act_full[act_rd])
-    else $error("sienna_top: pooling's next set is a real result with no activation bank holding it");
+                                    ((p_state == P_IDLE) && (gp_sets != 0) && !set_accum[p_next_id] && !set_hold[p_next_id]) |->
+                                    (act_full[act_rd] || (bank_done_q && (bank_sel_q == act_rd)) || (cq_v[cq_rd] && (cq_bank[cq_rd] == act_rd))))
+    else $error("sienna_top: pooling's next set is a real result with no activation bank holding it and none collecting into it");
+  a_nx_accum: assert property (@(posedge clk_i) disable iff (!rstn_i) g_nx_accum == set_accum[g_next_id])
+    else $error("sienna_top: a_nx_accum: g_nx_accum %0b is not set_accum[%0d] %0b", g_nx_accum, g_next_id, set_accum[g_next_id]);
   a_null_no_result: assert property (@(posedge clk_i) disable iff (!rstn_i) g_null_done |-> !g_accept)
     else $error("sienna_top: a partial set and a mesh result were taken in the same cycle");
   a_complete_pulse: assert property (@(posedge clk_i) disable iff (!rstn_i) set_complete |=> !set_complete)

@@ -218,6 +218,8 @@ def board_gates(job, Y, stages, N):
     instead its output against the bit-exact model (PynqLayer(check_exact=True) puts the count of differing codes in last_stages)."""
     if isinstance(stages, dict) and "exact_diff" in stages:
         return [("bit-exact", SimpleNamespace(ok=stages["exact_diff"] == 0))]
+    if stages is None:  # PynqLayer(check_exact=False): no check on the ARM, so no gate (the caller compares results itself)
+        return []
     return _stage_gates(job, Y, stages, N)
 
 

@@ -3,7 +3,7 @@
 Follow these steps in order at the board. Each step says what you should see. If a step shows something else, stop there and send
 back the output: the step number, the command and the full text it printed.
 
-The bundle is `sienna_board_<head>.tar.gz`, made by `fpga/sw/make_board_bundle.sh` (branch `fpga`). It holds:
+The bundle is `sienna_board_<head>.tar.gz`, made by `sienna_jobs/fpga/sw/make_board_bundle.sh`. It holds:
 - the notebook;
 - the driver;
 - SIENNA's Python models;
@@ -36,6 +36,9 @@ The models and the bitstream must come from the same head.
 3. Check: `ssh xilinx@<board>` with password `xilinx` gets you a prompt.
 
 ## 2. Copy and unpack the bundle
+
+**Over RustDesk:** first copy the bundle to the computer next to the board with RustDesk's file transfer (the "Transfer file"
+button, or drag and drop into the session), then run the `scp` below on that computer.
 
 On the laptop:
 ```
@@ -98,8 +101,13 @@ exit
 | 1. Software | the time in ms on the ARM, and the MAC count |
 | 2. SIENNA | `every layer bit-exact against the model: PASS` and `model output identical to software: True` |
 | 3. TFLite | "no TensorFlow / tflite_runtime here" (expected) |
-| 4. Speed | software ms, SIENNA wall ms, SIENNA fabric ms, and the two speedups |
-| 5. Scaling | "one instance in this overlay" for a one-instance overlay; a table with every row `True` for a 2- or 4-instance one |
+| 4. Speed | software ms, SIENNA wall ms, SIENNA fabric ms, the two speedups, and a bar chart |
+| 4. Batch of 40 clips | software and SIENNA times for all 40 clips at once, `identical: True`, and the speedup per clip |
+| 5. Live anomaly detection | threshold, `held-out normal clips flagged: 0 of 20`, `faulty clips caught: 40 of 40` (the software model gives exactly this), then `SIENNA scores identical to software on 16 clips: True` and a scatter chart: grey/blue normal clips under the dashed threshold, red faulty ones above |
+| 6. Fault severity | two charts: the score rising from 0 to 12 dB, and the detection rate (0% up to 4 dB, then about 10%, 70%, 100%, 100% at 6 to 12 dB) |
+| 7. Power | a table of power rails (idle, busy, delta) and the energy per clip, or "power rails not available on this board image" (fine) |
+| 8. Summary | one card: the mesh, clock, software and SIENNA times, the batch speedup, bit-exact PASS, the detection result, and the FPGA utilization |
+| 9. Scaling | "one instance in this overlay" for a one-instance overlay; a table with every row `True` for a 2- or 4-instance one |
 
 **To run without the browser** (same result, written to a file):
 ```

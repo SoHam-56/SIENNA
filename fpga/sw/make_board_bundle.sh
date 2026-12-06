@@ -39,6 +39,15 @@ cp "$FPGA/RUN_SHEET.md" "$S/"
 
 if [ -n "$OVL" ]; then
   for f in sienna.bit sienna.hwh; do [ -f "$OVL/$f" ] || { echo "no $OVL/$f" >&2; exit 1; }; cp "$OVL/$f" "$S/overlay/"; done
+  R="$OVL/../rpt"  # build.sh bit's reports: the summary card's utilization, timing and Vivado's power estimate
+  if [ -f "$R/util.rpt" ] && [ -f "$R/timing.rpt" ]; then
+    {
+      awk -F'|' '/^\| (CLB LUTs|CLB Registers|DSPs|Block RAM Tile) / {k=$2; gsub(/ +/, " ", k); if (seen[k]++) next; gsub(/ +/, " "); printf " %-16s %s of %s (%s%%)\n", $2, $3, $6, $7}' "$R/util.rpt"
+      awk '/Design Timing Summary/{f=1} f && /^ *-?[0-9]+\.[0-9]+ +-?[0-9]/{printf " timing           WNS %s ns, WHS %s ns\n", $1, $5; exit}' "$R/timing.rpt"
+      [ -f "$R/power.rpt" ] && awk -F'|' '/Total On-Chip Power \(W\)|Dynamic \(W\)/{gsub(/ +/, " "); printf " %-16s%s W (Vivado estimate)\n", $2, $3}' "$R/power.rpt"
+    } | sed 's/  */ /g; s/^ / /' > "$S/overlay/utilization.txt"
+    cat "$S/overlay/utilization.txt"
+  fi
 fi
 "$PY" -m pip download -q --no-deps --only-binary=:all: -d "$S/wheels" tflite==2.18.0 flatbuffers==25.12.19
 

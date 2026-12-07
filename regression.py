@@ -324,12 +324,13 @@ def _special_bias(b, fmt: str) -> np.ndarray:
     return b
 
 
-def _dropout_bits(P, cfg: dict, drop_seed: int, f) -> np.ndarray:
-    """Dropout of a set's pooled bits as the lanes apply it: scaled by 1/(1-p) where kept, a zero with the input's sign where dropped."""
+def _dropout_bits(P, cfg: dict, drop_seed: int, f, packed: bool = False) -> np.ndarray:
+    """Dropout of a set's pooled bits as the lanes apply it: scaled by 1/(1-p) where kept, a zero with the input's sign where dropped
+    (packed: the set is packed, which sets each window's lane with the identity pool)."""
     if not cfg.get("training", False):
         return P.copy()
     flat = P.flatten()
-    keep = dropout_keep(flat.size, cfg.get("dropout_p", 0.5), drop_seed, cfg.get("lanes", 32), cfg_out_lanes(cfg, flat.size))
+    keep = dropout_keep(flat.size, cfg.get("dropout_p", 0.5), drop_seed, cfg.get("lanes", 32), cfg_out_lanes(cfg, flat.size, packed))
     scale = fpu.from_fp32(int(np.float32(1.0 / (1.0 - cfg.get("dropout_p", 0.5))).view(np.uint32)), f.m)
     prod = fpu.mul(f, flat, np.full_like(flat, scale))[0]
     return np.where(keep, prod, flat & (1 << (f.w - 1))).reshape(P.shape)
@@ -801,7 +802,7 @@ def _packed_float(cfg, k, A, B, bias, sh, col_ent, acts, drop):
     for e in sorted(set(col_ent.tolist())):
         cols = col_ent == e
         Aout[:, cols] = lane.run(C, activation_to_code(acts[e]))[:, cols]
-    F = _dropout_bits(Aout, cfg, drop, f)
+    F = _dropout_bits(Aout, cfg, drop, f, sh != 0)
     write_bits(os.path.join(TB_DIR, f"expected_output_{k}.mem"), F, fmt)
     write_bits(os.path.join(TB_DIR, f"bound_output_{k}.mem"), np.zeros_like(F), fmt)
 

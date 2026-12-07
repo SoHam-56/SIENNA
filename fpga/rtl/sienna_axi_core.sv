@@ -12,8 +12,10 @@
 //                                  w_req_scale_i (int8 builds only; a float bias is an ordinary row, sent with ROWS)
 //                 [31:30] 2, 3:  refused, the beat is dropped and STATUS.w_cmd_bad set
 //               Every row and bias beat is put only against a w_rows credit, so the DMA streams ahead only as far as SIENNA allows.
-//   m_axis_out  the results, NUM_LANES lane links merged in window order: a beat is AXIS_W / DW consecutive lanes' next words
-//               (lane L's j-th word of a set is window j*NUM_LANES + L), so beats come out in the windows' order. tlast on beat
+//   m_axis_out  the results, NUM_LANES lane links merged: a beat is AXIS_W / DW consecutive lanes' next words, so a set's stream position
+//               s = j*NUM_LANES + L holds lane L's j-th word. VERSION 0x53490001 (round-robin RTL): that is window s. VERSION 0x53490002
+//               (SIENNA_LANE_BLOCKS: each pooling lane puts out its own GPNAE lane's block, the identity pool's per-lane banks): window
+//               L*(N*N/NUM_LANES) + j, so the driver transposes each set's N*N words (lanes x words). tlast on beat
 //               OUT_BEATS of the layer (OUT_BEATS = 0: never), for the S2MM transfer's end.
 //
 // Registers (byte offsets; 32 bits):
@@ -30,7 +32,7 @@
 //   0x20 INFO0      R   {format (0 fp32, 1 bf16, 2 int8), N, NUM_LANES, TILE_SIZE}, a byte each from the top
 //   0x24 INFO1      R   {AXIS_W, CFG_WORDS}, 16 bits each
 //   0x28 INFO2      R   {BIAS_BEATS, WC_TILES}, 16 bits each
-//   0x2C VERSION    R   0x53490001
+//   0x2C VERSION    R   0x53490001 (results in window order) or 0x53490002 (each lane's block in turn: see m_axis_out)
 //   0x100 + 4i CFG  RW  the layer configuration, CFG_BITS packed from bit 0 of word 0 in this order (LSB first):
 //                       cfg_m, cfg_kb, cfg_n (DIM_W each), cfg_residual, cfg_bias, cfg_act (3), cfg_tier (2), cfg_train, cfg_seed (32),
 //                       cfg_lane (lane_entry_t), cfg_add (add_params_t), cfg_pack_shift (3), cfg_pack_map (N/2 entries of
@@ -464,7 +466,11 @@ module sienna_axi_core #(
       AXIL_AW'('h20): rd = {FMT_CODE, 8'(N), 8'(NUM_LANES), 8'(TILE_SIZE)};
       AXIL_AW'('h24): rd = {16'(AXIS_W), 16'(CFG_WORDS)};
       AXIL_AW'('h28): rd = {16'(BIAS_BEATS), 16'(WC_TILES)};
+`ifdef SIENNA_LANE_BLOCKS
+      AXIL_AW'('h2C): rd = 32'h5349_0002;
+`else
       AXIL_AW'('h2C): rd = 32'h5349_0001;
+`endif
       default:
         if ((s_axi_ctrl_araddr & ~AXIL_AW'(3)) >= AXIL_AW'('h100) && (s_axi_ctrl_araddr & ~AXIL_AW'(3)) < AXIL_AW'('h100 + 4 * CFG_WORDS))
           rd = cfg_vec[((s_axi_ctrl_araddr & ~AXIL_AW'(3)) - AXIL_AW'('h100)) / 4 * 32 +: 32];

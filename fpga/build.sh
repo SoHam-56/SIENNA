@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SIENNA FPGA build for PYNQ (ZCU104 by default), the MotorFatigueSoC layout: Zynq UltraScale+ PS, AXI DMAs, SIENNA wrapped in AXI.
 #
+#   build.sh syn     out-of-context synthesis of sienna_top only: its utilization, quickly (EXTRA_GENERICS: parameter overrides)
 #   build.sh ooc     out-of-context synthesis of sienna_top alone: utilization and timing at CLK_MHZ, no wrapper or block design
 #   build.sh bd      the block design only (project, PS, DMAs, wrapper), validated; open it in the GUI to look at it if wanted
 #   build.sh bit     block design, synthesis, implementation, bitstream; copies <OUT>/overlay/sienna.bit and sienna.hwh for PYNQ
@@ -12,7 +13,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 STEP=${1:-bit}
-case $STEP in ooc|bd|bit) ;; *) echo "usage: $0 ooc|bd|bit" >&2; exit 2 ;; esac
+case $STEP in syn|ooc|bd|bit) ;; *) echo "usage: $0 syn|ooc|bd|bit" >&2; exit 2 ;; esac
 export FMT=${FMT:-int8} N=${N:-8} TILE=${TILE:-4} LANES=${LANES:-8} CLK_MHZ=${CLK_MHZ:-100} BOARD=${BOARD:-zcu104} JOBS=${JOBS:-4}
 export INSTANCES=${INSTANCES:-1}
 ROOT=$(cd "${ROOT:-$HERE/..}" && pwd)
@@ -28,7 +29,7 @@ printf 'print-design-files:\n\t@echo $(DESIGN_FILES)\n' > "$mk"
 make -s --no-print-directory -C "$ROOT" -f Makefile -f "$mk" print-design-files FMT="$FMT" N="$N" TILE="$TILE" LANES="$LANES" \
   | tr ' ' '\n' | sed '/^$/d' | xargs -n1 realpath > "$OUT/files.f"
 echo "$ROOT/src/top" > "$OUT/incdirs.f"
-if [ "$STEP" != ooc ]; then  # the AXI wrapper: a Verilog-2001 top (a block design module reference can't be SystemVerilog) over an SV core
+if [ "$STEP" != ooc ] && [ "$STEP" != syn ]; then  # the AXI wrapper: a Verilog-2001 top (a block design module reference can't be SystemVerilog) over an SV core
   for f in "$HERE/rtl/sienna_axi_core.sv" "$HERE/rtl/sienna_axi.v"; do
     [ -f "$f" ] || { echo "missing $f: the AXI wrapper is not written yet (build.sh ooc works without it)" >&2; exit 1; }
     echo "$f" >> "$OUT/files.f"

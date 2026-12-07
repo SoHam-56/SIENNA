@@ -28,7 +28,8 @@ import model_runner as mr  # noqa: E402
 # Registers (byte offsets), sienna_axi_core.sv
 R_CTRL, R_STATUS, R_CYCLES, R_OUT_BEATS, R_OUT_SENT = 0x00, 0x04, 0x08, 0x0C, 0x10
 R_COEF_ADDR, R_COEF_DATA, R_SETS, R_INFO0, R_INFO1, R_INFO2, R_VERSION, R_CFG = 0x14, 0x18, 0x1C, 0x20, 0x24, 0x28, 0x2C, 0x100
-VERSION = 0x53490001
+VERSION = 0x53490001  # results in window order (round-robin RTL)
+VERSION_BLOCKS = 0x53490002  # each lane's block in turn (per-lane activation banks): merge_results transposes each set
 ST_BUSY, ST_DONE, ST_COEF_READY, ST_COEF_REFUSED, ST_START_REFUSED, ST_W_CMD_BAD = 1, 2, 4, 8, 16, 32
 FMT_CODES = {0: "fp32", 1: "bf16", 2: "int8"}
 DW = {"int8": 8, "bf16": 16, "fp32": 32}
@@ -158,7 +159,8 @@ def pack_layer(g, job, instances=1):
 
 
 def merge_results(g, parts, rt, ct, instances):
-    """Each instance's result words (window order, N*N per set) -> the layer's tiles, column blocks outer and row tiles inner."""
+    """Each instance's result words (N*N per set, in the core's stream order: window order, or each lane's block in turn when
+    g.lane_blocks) -> the layer's tiles, column blocks outer and row tiles inner."""
     N = g.N
     int8 = g.int8
     Y = np.zeros((rt * N, ct * N), np.int64 if int8 else np.float32)
@@ -168,6 +170,8 @@ def merge_results(g, parts, rt, ct, instances):
         for r in range(rt):
             words = parts[i][pos[i]:pos[i] + N * N]
             pos[i] += N * N
+            if getattr(g, "lane_blocks", False):  # stream position j*lanes + l is lane l's word j, window l*PER + j
+                words = words.reshape(N * N // g.lanes, g.lanes).T.reshape(-1)
             if int8:
                 tile = ((words.astype(np.int64) + 128) % 256) - 128
             elif g.fmt == "bf16":
@@ -240,9 +244,10 @@ class PynqLayer:
         self.g = Geometry(fmt, N, lanes, tile)
         for k, core in enumerate(self.cores):
             i1, i2, ver = core.read(R_INFO1), core.read(R_INFO2), core.read(R_VERSION)
-            if ver != VERSION or core.read(R_INFO0) != i0 or (i1 >> 16) != self.g.axis_w or (i1 & 0xFFFF) != self.g.cfg_words \
+            if ver not in (VERSION, VERSION_BLOCKS) or core.read(R_VERSION) != self.cores[0].read(R_VERSION) or core.read(R_INFO0) != i0 or (i1 >> 16) != self.g.axis_w or (i1 & 0xFFFF) != self.g.cfg_words \
                     or (i2 >> 16) != self.g.bias_beats:
                 raise RuntimeError(f"sienna_{k}: INFO {core.read(R_INFO0):08x} {i1:08x} {i2:08x} VERSION {ver:08x} do not match this driver")
+        self.g.lane_blocks = self.cores[0].read(R_VERSION) == VERSION_BLOCKS
         self.N, self.lanes, self.fmt_name, self.T = N, lanes, fmt, tile
         self.poll_s = poll_s
         self.timeout_s = timeout_s  # a DMA or DONE wait longer than this stops with the core's registers

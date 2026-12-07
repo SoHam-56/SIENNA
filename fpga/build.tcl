@@ -18,6 +18,8 @@ foreach v {FMT N TILE LANES CLK_MHZ BOARD JOBS} { set $v $::env($v) }
 set INSTANCES [expr {[info exists ::env(INSTANCES)] ? $::env(INSTANCES) : 1}]
 if {$INSTANCES < 1 || $INSTANCES > 4} { error "INSTANCES $INSTANCES: 1 to 4 (one PS HP port each)" }
 set WC_TILES [expr {[info exists ::env(WC_TILES)] ? $::env(WC_TILES) : 128}]
+# EXTRA_GENERICS (environment, space-separated NAME=VALUE): more sienna_top parameters for ooc / syn, e.g. ACC_BANKS=2 RESULT_BANKS=2
+set EXTRA_GENERICS [expr {[info exists ::env(EXTRA_GENERICS)] ? $::env(EXTRA_GENERICS) : ""}]
 
 proc read_list {path} {
   set fh [open $path]; set l [split [string trim [read $fh]] "\n"]; close $fh; return $l
@@ -33,6 +35,14 @@ switch -- $FMT {
 }
 # EXTRA_DEFINES (environment, space-separated): more defines for the whole design, e.g. FPGA_DSP (the multipliers in DSP slices)
 if {[info exists ::env(EXTRA_DEFINES)] && $::env(EXTRA_DEFINES) ne ""} { lappend defines {*}$::env(EXTRA_DEFINES) }
+# The RTL's output order: per-lane activation banks (sienna_pipe's G_ACT_LANES) put out each lane's own block, which the AXI core reports
+# in VERSION (SIENNA_LANE_BLOCKS) so the driver reorders; older RTL keeps the round robin.
+foreach f $files {
+  if {[file tail $f] eq "sienna_pipe.sv"} {
+    set fh [open $f]; set src [read $fh]; close $fh
+    if {[string first "G_ACT_LANES" $src] >= 0} { lappend defines SIENNA_LANE_BLOCKS }
+  }
+}
 puts "== defines: $defines"
 set AXIS_W [expr {$N * $DW}]
 if {[lsearch {32 64 128 256 512 1024} $AXIS_W] < 0} { error "a row is $AXIS_W bits: the DMA streams take 32 to 1024" }
@@ -53,10 +63,17 @@ file mkdir $out/rpt
 
 # ---------------------------------------------------------------------------------------------------------------------------------
 # ooc: sienna_top alone, out of context, then placed and routed: the real size and Fmax of the core before any wrapper exists.
-if {$step eq "ooc"} {
+# syn: the same synthesis only, its utilization (flat and by hierarchy, 9 levels): a quick size for an experiment.
+if {$step eq "ooc" || $step eq "syn"} {
   foreach f $files { read_verilog -sv $f }
   synth_design -top sienna_top -part $part -mode out_of_context -include_dirs $incdirs -verilog_define $defines \
-    -generic [list SET_PORT=0 N=$N TILE_SIZE=$TILE NUM_LANES=$LANES WC_TILES=$WC_TILES] -flatten_hierarchy rebuilt
+    -generic [concat [list SET_PORT=0 N=$N TILE_SIZE=$TILE NUM_LANES=$LANES WC_TILES=$WC_TILES] $EXTRA_GENERICS] -flatten_hierarchy rebuilt
+  if {$step eq "syn"} {
+    report_utilization -file $out/rpt/syn_util.rpt
+    report_utilization -hierarchical -hierarchical_depth 9 -file $out/rpt/syn_util_hier.rpt
+    puts "== syn done: [get_property STATS.LUTS [current_design]] LUTs; reports in $out/rpt"
+    exit 0
+  }
   create_clock -name clk -period $period [get_ports clk_i]
   report_utilization -file $out/rpt/ooc_synth_util.rpt
   report_utilization -hierarchical -hierarchical_depth 4 -file $out/rpt/ooc_synth_util_hier.rpt

@@ -62,6 +62,8 @@ open(p, "w").write(s.replace(a, f"t == {4 * k} and rf == {4 * k}"))
 PY2
 fi
 export TMPDIR=$J/tmpdisk
+# RTL whose pooling lanes put out their own blocks (per-lane activation banks): the core reports it and the bench reorders (as build.tcl)
+grep -q G_ACT_LANES "$ROOT/src/pipeline/sienna_pipe.sv" && DEFINES="$DEFINES SIENNA_LANE_BLOCKS"
 export EXTRA_FLAGS="-DTB_AXI_INSTANCES=$INSTANCES$(for d in $DEFINES; do printf ' -D%s' "$d"; done)"
 if [ "${SIM:-xsim}" = xsim ]; then export PATH=$J/cmds/xsim_shim:$PATH; fi
 cd "$WORK"

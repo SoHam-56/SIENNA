@@ -5,7 +5,8 @@
 //
 // What changes is only the side of the wire: the layer file's configuration goes into the CFG registers over AXI-Lite, its rows go out as
 // AXI4-Stream beats (A raw; W as the wrapper's ROWS / BIAS commands, an int8 block's bias row becoming a BIAS record of its epilogue words),
-// the coefficient image is written through COEF_ADDR / COEF_DATA, and the results come back as one stream in window order.
+// the coefficient image is written through COEF_ADDR / COEF_DATA, and the results come back as one stream: in window order, or with
+// SIENNA_LANE_BLOCKS (RTL with per-lane activation banks) each lane's block in turn, put back in window order as each set is written out.
 //
 // -DTB_AXI_INSTANCES=K (default 1): K wrapper instances share the layer, as the software will split it on the FPGA: instance i takes the
 // column blocks b with b % K == i (its A and W segments, epilogues, and cfg_n), all run at once, and the results are merged back in
@@ -77,7 +78,7 @@ module TB_sienna #(
   int coef_wr_n[K], coef_ref_n[K];  // coefficient writes reaching each instance's sienna_top, and those it refused
   longint t_first_wr = 0;  // the cycle of a load's first COEF_DATA write  // the stage dump's set mapping: row tiles and passes per output tile
   logic [AXIS_W-1:0] a_q[K][$], w_q[K][$];  // each instance's beats still to send
-  logic [DATA_WIDTH-1:0] res_w[K][$];  // its result words, in window order
+  logic [DATA_WIDTH-1:0] res_w[K][$];  // its result words, in the core's stream order
   int a_taken[K], w_taken[K], o_beats[K], o_lasts[K], o_last_at[K], bias_puts[K], w_rows_put[K];
 
   for (genvar g = 0; g < K; g++) begin : G_I
@@ -675,9 +676,18 @@ module TB_sienna #(
         automatic int i = b % K;
         automatic int nsets = pk ? res_w[i].size() / (N * N) : rt;
         for (int r = 0; r < nsets; r++) begin
+          automatic logic [DATA_WIDTH-1:0] st[N*N];  // the set's words in the core's stream order
+          automatic int per = N * N / NUM_LANES;
           $fwrite(fout, "S %0d %0d\n", ks++, N * N);
+          for (int e = 0; e < N * N; e++) st[e] = res_w[i].pop_front();
           for (int e = 0; e < N * N; e++) begin
-            $fwrite(fout, "%h\n", res_w[i].pop_front());
+`ifdef SIENNA_LANE_BLOCKS  // stream position j*NUM_LANES + l is lane l's word j: element j of lane l's block (sienna_pipe's am_entry)
+            automatic int r_ = e / N, c_ = e % N;
+            automatic int l_ = pk ? (r_ / per) * N + c_ : e / per, j_ = pk ? r_ % per : e % per;
+            $fwrite(fout, "%h\n", st[j_ * NUM_LANES + l_]);
+`else
+            $fwrite(fout, "%h\n", st[e]);
+`endif
             outs_all++;
           end
         end
@@ -764,7 +774,11 @@ module TB_sienna #(
       axil_read(i, R_INFO1, i1);
       axil_read(i, R_INFO2, i2);
       axil_read(i, R_VERSION, ver);
-      if (ver != 32'h5349_0001 || i0[23:16] != 8'(N) || i0[15:8] != 8'(NUM_LANES) || i0[7:0] != 8'(TILE_SIZE) || i1[31:16] != 16'(AXIS_W) ||
+`ifdef SIENNA_LANE_BLOCKS
+      if (ver != 32'h5349_0002 || i0[23:16]
+`else
+      if (ver != 32'h5349_0001 || i0[23:16]
+`endif != 8'(N) || i0[15:8] != 8'(NUM_LANES) || i0[7:0] != 8'(TILE_SIZE) || i1[31:16] != 16'(AXIS_W) ||
           i1[15:0] != 16'(CFG_WORDS) || i2[31:16] != 16'(BIAS_BEATS))
         $fatal(1, "TB_sienna (AXI): instance %0d's INFO %h %h %h VERSION %h do not match the build (N %0d lanes %0d T %0d, %0d cfg words, %0d bias beats)",
                i, i0, i1, i2, ver, N, NUM_LANES, TILE_SIZE, CFG_WORDS, BIAS_BEATS);

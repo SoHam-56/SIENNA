@@ -25,8 +25,11 @@ module sienna_top #(
     parameter int LANE_JOIN         = (N * N / NUM_LANES >= 32) ? 1
                                       : ((sienna_fmt_pkg::HORNER_STEP_LATENCY + N * N / NUM_LANES) / (N * N / NUM_LANES) > 32 / (N * N / NUM_LANES))
                                       ? 32 / (N * N / NUM_LANES) : (sienna_fmt_pkg::HORNER_STEP_LATENCY + N * N / NUM_LANES) / (N * N / NUM_LANES),
-    // ... and at least LANE_JOIN + 2: the sets waiting to fill a group hold a bank each, one more is being fed, one is with pooling.
-    parameter int ACT_BANKS         = (LANE_JOIN + 2 > ACT_HOLD_BANKS) ? LANE_JOIN + 2 : ACT_HOLD_BANKS,
+    // ... and at least LANE_JOIN + 2: the sets waiting to fill a group hold a bank each, one more is being fed, one is with pooling. Where
+    // sets join (LANE_JOIN > 1), 2 LANE_JOIN + 2: the next group's sets hold banks while this group runs, so the lanes do not wait a refill
+    // (credits grow with it): N8 / N16 72-set sigmoid 24-28% faster in the floats (fp32 N8 34.4 -> 24.9) for 2-24 kbit (2026-12-05).
+    parameter int ACT_JOIN_BANKS    = (LANE_JOIN > 1) ? 2 * LANE_JOIN + 2 : LANE_JOIN + 2,
+    parameter int ACT_BANKS         = (ACT_JOIN_BANKS > ACT_HOLD_BANKS) ? ACT_JOIN_BANKS : ACT_HOLD_BANKS,
     parameter int SETS_IN_FLIGHT    = 2 + 2 + ACC_BANKS + RESULT_BANKS + ACT_BANKS + 1,  // credits per copy: every set the banks can hold
     parameter int ID_W              = $clog2(SETS_IN_FLIGHT + 1),  // set id width; ids count accepted starts
     parameter int WC_TILES          = 128,  // weight cache tiles per copy; every copy holds the same weights

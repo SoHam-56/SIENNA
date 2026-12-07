@@ -3065,12 +3065,13 @@ def lane_join(per_lane: int, loop: int, k: int = 32, fifo: int = 32) -> int:
 def act_banks(n: int, lanes: int, host_words: int, rq_lat: int, loop: int = None) -> tuple:
     """sienna_top's ACT_BANKS default and the cycles a bank is held: the larger of max(2, ceil(H / I)), H = 2 N^2/lanes + rq_lat + 5 (fill,
     int8's requantize drain, pooling's copy, handshakes), I = max(N^2/host_words, N^2/lanes) + 3 (the fastest set interval), and
-    lane_join + 2 (the sets waiting to fill a barrel group, one being fed, one with pooling); loop is the lane's Horner step latency (None:
-    the hold term alone)."""
+    lane_join + 2 (the sets waiting to fill a barrel group, one being fed, one with pooling), 2 lane_join + 2 where sets join (the next
+    group's sets queue while one runs: no refill wait); loop is the lane's Horner step latency (None: the hold term alone)."""
     per_lane = n * n // lanes
     hold = 2 * per_lane + rq_lat + 5
     interval = max(n * n // host_words, per_lane) + 3
-    return max(2, -(-hold // interval), 0 if loop is None else lane_join(per_lane, loop) + 2), hold
+    j = 0 if loop is None else lane_join(per_lane, loop)
+    return max(2, -(-hold // interval), 0 if loop is None else (2 * j + 2 if j > 1 else j + 2)), hold
 
 
 def model(cfg: dict, collapse: bool = True, P: dict = None, words: int = None) -> dict:
@@ -6183,7 +6184,7 @@ def test_act_banks():  # sienna_top's ACT_BANKS default over N 8-128 (32 lanes, 
     assert [lane_join(n * n // 32, loops["bf16"]) for n in (8, 16, 32, 64)] == [6, 2, 1, 1]  # LOOP 11
     assert [lane_join(n * n // 32, loops["int8"]) for n in (8, 16, 32, 64)] == [4, 1, 1, 1]  # LOOP 6
     banks = lambda f: [act_banks(n, 32, n, pa.REQ_LAT if f == "int8" else 0, loops[f])[0] for n in (8, 16, 32, 64, 128)]
-    assert (banks("fp32"), banks("bf16"), banks("int8")) == ([11, 5, 3, 3, 3], [8, 4, 3, 3, 3], [6, 3, 3, 3, 3])  # JOIN + 2 from N 8 to 128
+    assert (banks("fp32"), banks("bf16"), banks("int8")) == ([20, 8, 3, 3, 3], [14, 6, 3, 3, 3], [10, 3, 3, 3, 3])  # 2 JOIN + 2 where JOIN > 1, else JOIN + 2 (JOIN + 2 everywhere before 2026-12-05: [11, 5, 3...], [8, 4, 3...], [6, 3, 3...])
 
 
 @perf_selftest

@@ -18,6 +18,15 @@ module TB_sienna #(
     parameter int COPIES      = 2,  // mode 3: sienna_top's copies
     parameter int COLLAPSE_K  = test_config_pkg::COLLAPSE_K  // the mesh mode: the package's unless -GCOLLAPSE_K sets it (mode 3 is run at 1)
 );
+  // The window a pipeline's lane l carries as its j-th output word of a set (every mode's output capture). With the identity pool (1x1,
+  // stride 1, no padding) each pooling lane passes its own GPNAE lane's block (sienna_pipe's per-lane activation banks): element j of
+  // lane l's block, as am_entry places it (packed: down column l % N). With any other pool the dispatcher's round robin: j*NUM_LANES + l.
+  localparam bit TB_IDENTITY_POOL = (POOL_H == 1) && (POOL_W == 1) && (STRIDE_ROWS == 1) && (STRIDE_COLS == 1) && (PADDING == 0);
+  function automatic int tb_out_win(input int l, input int j, input bit pk);
+    automatic int per = N * N / NUM_LANES;
+    if (!TB_IDENTITY_POOL) return j * NUM_LANES + l;
+    return pk ? ((l / N) * per + j) * N + (l % N) : l * per + j;
+  endfunction
   if (MODE == 0) begin : g_pipeline
     // LINK_STAGES: register stages on sienna_top's links; FAULT 1: a put with no credit and no rows, 3: a host link one bit wide.
     // FAULT (TB_sienna's parameter): also 6: 8 L5 slots per lane (a_l5_starved); 7: output links one bit wider; 8: a put on the unused A row link (a_idle_contract)
@@ -350,20 +359,36 @@ module TB_sienna #(
                                                   .drained_i(drained && out_adv == OUT_CAP && out_owed[l] == 0 && !out_cr[l]), .lnk(out_lnk[l]));
     end
 
-    // Lane L's j-th word of a set is window j*NUM_LANES + L, so popping the lanes in turn rebuilds window order whatever each lane's stalls.
-    task automatic take_set(output logic [DATA_WIDTH-1:0] w[$], output int src[$]);
-      bit any = 1;
+    // The window lane L's j-th word of a set carries: with the identity pool, element j of lane L's block (sienna_pipe's am_entry: each lane
+    // passes its own GPNAE lane's block); with any other pool, window j*NUM_LANES + L (the dispatcher's round robin).
+    function automatic int out_win(input int l, input int j, input bit pk);
+      return tb_out_win(l, j, pk);
+    endfunction
+    bit out_pk[1 << ID_W];  // each set id's packing, taken as pooling accepts it (a partial or hold set has no words to place)
+    always @(posedge clk_i)
+      if (dut.G_SET.G_COPY[0].pipe.p_accept) out_pk[int'(dut.G_SET.G_COPY[0].pipe.p_next_id)] <= (dut.G_SET.G_COPY[0].pipe.set_pack[dut.G_SET.G_COPY[0].pipe.p_next_id] != '0);
+    // A set's words in window order, whatever each lane's stalls: every lane's j-th word to out_win's window.
+    task automatic take_set(input bit pk, output logic [DATA_WIDTH-1:0] w[$], output int src[$]);
+      int n = 0;
       w.delete();
       src.delete();
-      while (any) begin
-        any = 0;
-        for (int l = 0; l < NUM_LANES; l++)
-          if (lane_q[l].size() != 0) begin
-            w.push_back(lane_q[l].pop_front());
-            src.push_back(l);
-            any = 1;
-          end
+      for (int l = 0; l < NUM_LANES; l++) n += lane_q[l].size();
+      for (int i = 0; i < n; i++) begin
+        w.push_back('x);
+        src.push_back(-1);
       end
+      for (int l = 0; l < NUM_LANES; l++)
+        for (int j = 0; lane_q[l].size() != 0; j++) begin
+          automatic int v = out_win(l, j, pk);
+          if (v >= n || src[v] != -1) begin
+            failed++;
+            $display("  [FAIL] Output order: lane %0d word %0d maps to window %0d of %0d (or twice)", l, j, v, n);
+            void'(lane_q[l].pop_front());
+          end else begin
+            w[v]   = lane_q[l].pop_front();
+            src[v] = l;
+          end
+        end
     endtask
 
     // Link signals change on the falling edge; the words of a set are taken in window order with its completion.
@@ -396,7 +421,7 @@ module TB_sienna #(
         if (pipeline_complete_o) begin
           logic [DATA_WIDTH-1:0] w[$];
           int src[$];
-          take_set(w, src);
+          take_set($isunknown(done_set_id_o) ? 1'b0 : out_pk[int'(done_set_id_o)], w, src);
           foreach (w[i]) begin
             actual_results.push_back(w[i]);
             if (stream_on) stream_results.push_back(w[i]);
@@ -906,7 +931,7 @@ module TB_sienna #(
     //   M pass r e sum word   a reducer's write of element e: the sum before fpNarrow (fp32; int32 in int8) and the word written
     //   X pass k e word       the activation stage's input of element e (the mesh's word; int8: the requantize output)
     //   A pass k e word       the activation bank as pooling takes it
-    //   P pass k lane j word keep   lane's j-th dropout input (window j*NUM_LANES + lane) and dropout's keep decision for it
+    //   P pass k lane j word keep   lane's j-th dropout input and dropout's keep decision for it (its window: out_win(lane, j, the set's packing))
     //   D pass k i word       the i-th output word (window order)
     localparam int TR_TPD = N / TILE_SIZE;  // output tiles per dimension, one reducer each
     logic [TR_TPD*TR_TPD-1:0] tr_we;
@@ -1029,7 +1054,7 @@ module TB_sienna #(
             for (int l = 0; l < NUM_LANES; l++) pj[l] = 0;
             if (tr_on && tr_fd)
               for (int e = 0; e < SRAM_DEPTH; e++)
-                $fdisplay(tr_fd, "A %s %0d %0d %h", tr_pass, tr_k[int'(dut.G_SET.G_COPY[0].pipe.p_next_id)], e, dut.G_SET.G_COPY[0].pipe.act_mem.mem[dut.G_SET.G_COPY[0].pipe.act_rd_base+e]);
+                $fdisplay(tr_fd, "A %s %0d %0d %h", tr_pass, tr_k[int'(dut.G_SET.G_COPY[0].pipe.p_next_id)], e, dut.G_SET.G_COPY[0].pipe.act_view[dut.G_SET.G_COPY[0].pipe.act_rd_base+e]);
           end
           for (int l = 0; l < NUM_LANES; l++)
             if (dut.G_SET.G_COPY[0].pipe.dropout_in_valid[l]) begin
@@ -2390,7 +2415,14 @@ module TB_sienna #(
       end
     end
 
-    // Results per set in window order: lane L's j-th word is window j*NUM_LANES + L, whatever each lane's stalls; empty for partial sums.
+    // Results per set in window order, whatever each lane's stalls; empty for partial sums. Lane L's j-th word is element j of lane L's
+    // block with the identity pool (each pooling lane passes its own GPNAE lane's block), window j*NUM_LANES + L with any other pool.
+    function automatic int ly_win(input int l, input int j, input bit pk);
+      return tb_out_win(l, j, pk);
+    endfunction
+    bit ly_pk[64];  // each set id's packing, as pooling accepts it
+    always @(posedge clk_i)
+      if (dut.G_LAYER.pipe.p_accept) ly_pk[int'(dut.G_LAYER.pipe.p_next_id)] <= (dut.G_LAYER.pipe.set_pack[dut.G_LAYER.pipe.p_next_id] != '0);
     logic [DATA_WIDTH-1:0] lane_q[NUM_LANES][$];
     logic [DATA_WIDTH-1:0] res_q[$];
     int bounds[$];
@@ -2404,16 +2436,25 @@ module TB_sienna #(
       end else begin
         for (int l = 0; l < NUM_LANES; l++) if (res_v[l]) lane_q[l].push_back(res_d[l]);
         if (set_done_o) begin
-          automatic bit any;
-          any = 1;
-          while (any) begin
-            any = 0;
-            for (int l = 0; l < NUM_LANES; l++)
-              if (lane_q[l].size() != 0) begin
-                res_q.push_back(lane_q[l].pop_front());
-                any = 1;
-              end
+          automatic int n = 0, base = res_q.size();
+          automatic bit pk = ly_pk[int'(dut.G_LAYER.pipe.done_set_id_o)];
+          automatic bit taken[$];
+          for (int l = 0; l < NUM_LANES; l++) n += lane_q[l].size();
+          for (int i = 0; i < n; i++) begin
+            res_q.push_back('x);
+            taken.push_back(1'b0);
           end
+          for (int l = 0; l < NUM_LANES; l++)
+            for (int j = 0; lane_q[l].size() != 0; j++) begin
+              automatic int v = ly_win(l, j, pk);
+              if (v >= n || taken[v]) begin
+                $display("  [FAIL] Output order: lane %0d word %0d maps to window %0d of %0d (or twice)", l, j, v, n);
+                void'(lane_q[l].pop_front());
+              end else begin
+                res_q[base+v] = lane_q[l].pop_front();
+                taken[v] = 1'b1;
+              end
+            end
           bounds.push_back(res_q.size());
         end
         if (done_o) t_done <= cycle;
@@ -3074,7 +3115,7 @@ module TB_sienna #(
 
     always_ff @(posedge clk_i) cycle <= cycle + 1;
 
-    // ── Output capture: per lane, then a set at a time in window order (lane L's j-th word is window j*NUM_LANES + L) ──
+    // ── Output capture: per lane, then a set at a time in window order (lane L's j-th word to tb_out_win's window; these sets are unpacked) ──
     logic [DATA_WIDTH-1:0] lane_q[NUM_LANES][$];
     logic [DATA_WIDTH-1:0] res_q[$];
     int bounds[$];
@@ -3086,16 +3127,24 @@ module TB_sienna #(
       if (rstn_i) begin
         for (int lane = 0; lane < NUM_LANES; lane++) if (result_valid_o[lane]) lane_q[lane].push_back(final_result_o[lane]);
         if (pipeline_complete_o) begin
-          automatic bit any;
-          any = 1;
-          while (any) begin
-            any = 0;
-            for (int lane = 0; lane < NUM_LANES; lane++)
-              if (lane_q[lane].size() != 0) begin
-                res_q.push_back(lane_q[lane].pop_front());
-                any = 1;
-              end
+          automatic int n = 0, base = res_q.size();
+          automatic bit taken[$];
+          for (int lane = 0; lane < NUM_LANES; lane++) n += lane_q[lane].size();
+          for (int i = 0; i < n; i++) begin
+            res_q.push_back('x);
+            taken.push_back(1'b0);
           end
+          for (int lane = 0; lane < NUM_LANES; lane++)
+            for (int j = 0; lane_q[lane].size() != 0; j++) begin
+              automatic int v = tb_out_win(lane, j, 1'b0);
+              if (v >= n || taken[v]) begin
+                $display("  [FAIL] Output order: lane %0d word %0d maps to window %0d of %0d (or twice)", lane, j, v, n);
+                void'(lane_q[lane].pop_front());
+              end else begin
+                res_q[base+v] = lane_q[lane].pop_front();
+                taken[v] = 1'b1;
+              end
+            end
           bounds.push_back(res_q.size());
           done_ids.push_back($isunknown(done_set_id_o) ? -1 : int'(done_set_id_o));  // an unknown id never matches
           last_done <= cycle;
@@ -3656,23 +3705,24 @@ module TB_sienna #(
         if (pipeline_complete_o[c]) begin
           automatic int k;
           automatic logic [DATA_WIDTH-1:0] w[$];
-          automatic bit any;
+          automatic int n = 0;
           w.delete();
-          any = 1;
           k = -1;
           if (copy_sets[c].size() > 0) begin
             k = copy_sets[c][0];
             copy_sets[c] = copy_sets[c][1:$];
           end
-          // Lane l's j-th word is window j*NUM_LANES + l, so popping the lanes in turn rebuilds window order whatever each lane's stalls.
-          while (any) begin
-            any = 0;
-            for (int l = 0; l < NUM_LANES; l++)
-              if (lq[c*NUM_LANES+l].size() != 0) begin
-                w.push_back(lq[c*NUM_LANES+l].pop_front());
-                any = 1;
-              end
-          end
+          // Lane l's j-th word goes to tb_out_win's window (these sets are unpacked), whatever each lane's stalls.
+          for (int l = 0; l < NUM_LANES; l++) n += lq[c*NUM_LANES+l].size();
+          for (int i = 0; i < n; i++) w.push_back('x);
+          for (int l = 0; l < NUM_LANES; l++)
+            for (int j = 0; lq[c*NUM_LANES+l].size() != 0; j++) begin
+              automatic int v = tb_out_win(l, j, 1'b0);
+              if (v >= n) begin  // the window stays x, so its golden check fails too
+                $display("  [FAIL] Output order: copy %0d lane %0d word %0d maps to window %0d of %0d", c, l, j, v, n);
+                void'(lq[c*NUM_LANES+l].pop_front());
+              end else w[v] = lq[c*NUM_LANES+l].pop_front();
+            end
           $display("  [done] copy %0d set %0d: %0d outputs at cycle %0d", c, k, w.size(), cyc);
           got[k] = w;
           t_done[k] = cyc;

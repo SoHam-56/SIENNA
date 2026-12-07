@@ -10,7 +10,8 @@
 // Row credits, in stream order: a set's N A rows (and N B rows if uncached) while an L0 credit is held, a bias row's one, a cache tile's N.
 // Requantizing builds (int8): every block has a bias beat, its int32 bias and requantize scales on w_bias_i and w_req_scale_i with its put (its row ignored).
 // int8 residual: the depth passes' last is a hold set and the residual pass an add set (sienna-int8-residual).
-// Results leave per output tile on the output links (L9), column blocks outer and row tiles inner; lane L's j-th word of a set is word j*NUM_LANES + L.
+// Results leave per output tile on the output links (L9), column blocks outer and row tiles inner; lane L's j-th word of a set is element j of lane L's
+// block (the identity pool's per-lane activation banks; any other pool: word j*NUM_LANES + L).
 module sienna_sched #(
     parameter int N                 = 16,
     parameter int WC_TILES          = 128,

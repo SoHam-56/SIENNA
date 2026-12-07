@@ -317,6 +317,10 @@ module sienna_pipe #(
   logic [2*NUM_LANES-1:0] am_we, am_we_q;  // the write ports, and their register ahead of the banks (the fill's code mux and ReLU into the 64-port write mux was the bf16 top's path)
   logic [2*NUM_LANES-1:0][AM_AW-1:0] am_waddr, am_waddr_q;
   logic [2*NUM_LANES-1:0][DATA_WIDTH-1:0] am_wdata, am_wdata_q;
+  logic [2*NUM_LANES-1:0][ABW-1:0] am_wbank, am_wbank_q;  // each write port's bank and the element's index in its lane's block: the
+  logic [2*NUM_LANES-1:0][FCNT_W-1:0] am_widx, am_widx_q;  // identity build's per-lane banks address by these (G_ACT_LANES)
+  logic [FCNT_W-1:0] am_ridx_n;  // identity build: the block index every pooling lane reads next cycle (its own block, in order)
+  logic [ABW-1:0] am_rbank_n;  // and the bank
   logic bank_done_q;  // bank_done a cycle on, when its last word is in the bank
   logic [ABW-1:0] bank_sel_q;
   logic [NUM_LANES-1:0][AM_AW-1:0] am_raddr;  // the current position's addresses (checked against the word read)
@@ -431,6 +435,9 @@ module sienna_pipe #(
   logic hm_any;  // simulation only: hold_mem holds unread hold beats (TB_sienna's layer mode, +hold_check)
 `endif
 
+  if (POOL_BYPASS && IN_ROWS * IN_COLS != SRAM_DEPTH) begin : G_BAD_IDENTITY  // the identity pool's windows are the set's elements, one block per lane
+    $fatal(1, "sienna_top: the identity pool needs IN_ROWS*IN_COLS (%0d x %0d) to be SRAM_DEPTH %0d", IN_ROWS, IN_COLS, SRAM_DEPTH);
+  end
   if (SRAM_DEPTH != N * N) begin : G_BAD_SRAM_DEPTH  // L3 grants SRAM_DEPTH/NUM_LANES beats, the mesh pushes N*N/NUM_LANES
     $fatal(1, "sienna_top: SRAM_DEPTH %0d must be N*N (%0d)", SRAM_DEPTH, N * N);
   end
@@ -457,14 +464,47 @@ module sienna_pipe #(
   assign act_rd_base = int'(act_rd) * SRAM_DEPTH;
 
   // Intermediate Memory Buffer
-  // The activation banks are one mem_array (act_mem: a module boundary, so synthesis can swap it for a macro): ACT_BANKS banks of SRAM_DEPTH words,
-  // a write port per lane for the fill or the requantized bypass beat and one per lane for the L5 collector, a combinational read port per
-  // pooling lane.
-  // A synchronous read (an SRAM's): the dispatcher presents next cycle's addresses (am_raddr_n), so each word is there the cycle its
-  // position is current, as the combinational read gave it (step C of the memory plan: no latency change).
-  mem_array #(.DEPTH(ACT_BANKS * SRAM_DEPTH), .WIDTH(DATA_WIDTH), .NW(2 * NUM_LANES), .NR(NUM_LANES), .SYNC_READ(1'b1)) act_mem (
-      .clk_i(clk_i), .we_i(am_we_q), .waddr_i(am_waddr_q), .wmask_i('1), .wdata_i(am_wdata_q), .re_i({NUM_LANES{am_re_n}}),
-      .raddr_i(am_raddr_n), .rdata_o(am_rdata));
+  // The identity pool (1x1, stride 1, no padding; every model's build): pooling lane k passes GPNAE lane k's own block, in order, so the
+  // activation banks are one array per (lane, bank) of PER_LANE words, written by that lane's fill or collector port and read by that lane:
+  // one write and one read port each, an FPGA RAM or an OpenRAM macro for any N, T and lane count. Lane k's j-th output word is element j of
+  // its block (am_entry), not window j*NUM_LANES + k: the consumers (TB_sienna, regression.py, the FPGA driver) reorder by that.
+  // Any other pool shape keeps one array (act_mem) with a write port per lane for the fill or the requantized bypass beat and one per lane
+  // for the L5 collector, and a read port per pooling lane, read by the window dispatcher.
+  // Both read synchronously (an SRAM's): the dispatcher presents next cycle's addresses, so each word is there the cycle its position is
+  // current (step C of the memory plan: no latency change).
+  if (POOL_BYPASS) begin : G_ACT_LANES
+    localparam int LAW = (PER_LANE > 1) ? $clog2(PER_LANE) : 1;  // a block's element address
+    logic [ABW-1:0] rbank_q;  // the bank read last cycle: its words are this cycle's
+    always_ff @(posedge clk_i) if (am_re_n) rbank_q <= am_rbank_n;  // no reset: read only with the dispatcher's words
+    for (genvar k = 0; k < NUM_LANES; k++) begin : LANE
+      logic [ACT_BANKS-1:0][DATA_WIDTH-1:0] rd;
+      for (genvar b = 0; b < ACT_BANKS; b++) begin : BANK
+        logic fw, cw;  // the fill (or bypass beat) port and the collector port write this bank
+        assign fw = am_we_q[k] && am_wbank_q[k] == ABW'(b);
+        assign cw = am_we_q[NUM_LANES+k] && am_wbank_q[NUM_LANES+k] == ABW'(b);
+        mem_array #(.DEPTH(PER_LANE), .WIDTH(DATA_WIDTH), .NW(1), .NR(1), .SYNC_READ(1'b1)) mem (
+            .clk_i(clk_i), .we_i(fw || cw), .waddr_i(LAW'(cw ? am_widx_q[NUM_LANES+k] : am_widx_q[k])), .wmask_i(1'b1),
+            .wdata_i(cw ? am_wdata_q[NUM_LANES+k] : am_wdata_q[k]), .re_i(am_re_n && am_rbank_n == ABW'(b)), .raddr_i(LAW'(am_ridx_n)),
+            .rdata_o(rd[b]));
+`ifndef SYNTHESIS
+        // The collector writes a set's results and the fill another set's words: never the same bank of a lane in one cycle.
+        a_act_one_writer: assert property (@(posedge clk_i) disable iff (!rstn_i) !(fw && cw))
+          else $error("sienna_top: a_act_one_writer: lane %0d's fill and collector both write activation bank %0d", k, b);
+`endif
+      end
+      assign am_rdata[k] = rd[rbank_q];
+    end
+  end else begin : G_ACT_FLAT
+    mem_array #(.DEPTH(ACT_BANKS * SRAM_DEPTH), .WIDTH(DATA_WIDTH), .NW(2 * NUM_LANES), .NR(NUM_LANES), .SYNC_READ(1'b1)) act_mem (
+        .clk_i(clk_i), .we_i(am_we_q), .waddr_i(am_waddr_q), .wmask_i('1), .wdata_i(am_wdata_q), .re_i({NUM_LANES{am_re_n}}),
+        .raddr_i(am_raddr_n), .rdata_o(am_rdata));
+  end
+`ifndef SYNTHESIS
+  // The banks' words in image order (bank * SRAM_DEPTH + element), whichever mapping holds them: the truth dump's view (TB_sienna).
+  logic [DATA_WIDTH-1:0] act_view[ACT_BANKS*SRAM_DEPTH];
+  always_ff @(posedge clk_i)
+    for (int p = 0; p < 2 * NUM_LANES; p++) if (am_we_q[p]) act_view[am_waddr_q[p]] <= am_wdata_q[p];
+`endif
   // The write ports a cycle on: a set's bank is done (L6) the cycle its last word lands.
   always_ff @(posedge clk_i or negedge rstn_i)
     if (!rstn_i) {am_we_q, bank_done_q} <= '0;
@@ -472,6 +512,8 @@ module sienna_pipe #(
   always_ff @(posedge clk_i) begin  // no reset: read only beside am_we_q and bank_done_q
     am_waddr_q <= am_waddr;
     am_wdata_q <= am_wdata;
+    am_wbank_q <= am_wbank;
+    am_widx_q  <= am_widx;
     bank_sel_q <= bank_sel;
   end
 
@@ -880,14 +922,20 @@ module sienna_pipe #(
       if (sienna_fmt_pkg::HAS_REQUANT_EPILOGUE) begin  // the bypass beat lands where its own tag says, so it may leave after its set left the stage
         am_we[k]    = byp_wr && int'(byp_idx) < PER_LANE;
         am_waddr[k] = am_entry(byp_bank, k, int'(byp_idx), byp_pack);
+        am_wbank[k] = byp_bank;
+        am_widx[k]  = byp_idx;
         am_wdata[k] = fill_d[k];
       end else begin
         am_we[k]    = fill_wr && int'(fill_count[k]) < PER_LANE;
         am_waddr[k] = am_entry(act_wr, k, int'(fill_count[k]), g_pack);
+        am_wbank[k] = act_wr;
+        am_widx[k]  = fill_count[k];
         am_wdata[k] = fill_w[k];
       end
       am_we[NUM_LANES+k]    = gpnae_done[k];  // a_l5_in_set: every result has its set's entry
       am_waddr[NUM_LANES+k] = am_entry(cq_bank[cq_hp[k]], k, int'(cq_d[k]), cq_pack[cq_hp[k]]);
+      am_wbank[NUM_LANES+k] = cq_bank[cq_hp[k]];
+      am_widx[NUM_LANES+k]  = cq_d[k];
       am_wdata[NUM_LANES+k] = gpnae_result[k];
     end
 
@@ -934,6 +982,8 @@ module sienna_pipe #(
       end
     end
     am_re_n = (p_state == P_DISPATCH) || p_accept;
+    am_rbank_n = act_rd_n;
+    am_ridx_n  = FCNT_W'(init_n ? 0 : (g_step ? int'(disp_g) + 1 : int'(disp_g)));  // the identity build's groups are the blocks' elements
     for (int L = 0; L < NUM_LANES; L++) begin
       automatic int r_n, c_n;
       automatic logic signed [31:0] ir, ic;

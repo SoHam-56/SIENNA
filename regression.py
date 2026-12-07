@@ -171,26 +171,54 @@ def _check_dropout_generator() -> None:
                            f"{joint:.3f}, independent would be {rate*rate:.3f}")
 
 
-def dropout_keep(n: int, p: float, seed: int, num_lanes: int) -> np.ndarray:
-    """dropout.sv's keep decisions for n outputs, window w on lane w % num_lanes, decided on the word the beat advances to."""
+def identity_pool(ph: int, pw: int, pad: int, sr: int = None, sc: int = None) -> bool:
+    """The identity pool: 1x1, stride 1 (the tests' stride is the pool's), no padding."""
+    return ph == 1 and pw == 1 and pad == 0 and (sr or 1) == 1 and (sc or 1) == 1
+
+
+def out_order(W: int, lanes: int, N: int, identity: bool, packed: bool = False) -> tuple:
+    """(lane, j) of each of a set's W windows: the pipeline lane that outputs it and its place in that lane's words. With the identity pool
+    each pooling lane passes its own GPNAE lane's block (sienna_pipe's per-lane activation banks): lane w // PER, word w % PER, or for a
+    packed set lane (row // PER) * N + col, word row % PER (sienna_pipe's am_entry). With any other pool the dispatcher's round robin:
+    lane w % lanes, word w // lanes. TB_sienna's tb_out_win is the inverse."""
+    w = np.arange(W)
+    if not identity:
+        return w % lanes, w // lanes
+    per = N * N // lanes
+    if packed:
+        r, c = w // N, w % N
+        return (r // per) * N + c, r % per
+    return w // per, w % per
+
+
+def cfg_out_lanes(cfg: dict, W: int, packed: bool = False):
+    """out_order's lanes for a test cfg's pool (its defaults as the goldens take them: 2x2, padding 1), or None for the round robin."""
+    if not identity_pool(cfg.get("pool_h", 2), cfg.get("pool_w", 2), cfg.get("padding", 1)):
+        return None
+    return out_order(W, cfg.get("lanes", 32), cfg.get("n", 16), True, packed)[0]
+
+
+def dropout_keep(n: int, p: float, seed: int, num_lanes: int, lane_of=None) -> np.ndarray:
+    """dropout.sv's keep decisions for n outputs, decided on the word the beat advances to: window w on lane lane_of[w] (out_order's; the
+    round robin w % num_lanes when None). Each lane's windows rise with its words, so window order is each lane's own order."""
     thr = ((2**32 - 1) * int(round(p * 100))) // 100
     states = [_lane_seed(seed, lane) for lane in range(num_lanes)]
     keep = np.empty(n, dtype=bool)
     for w in range(n):
-        lane = w % num_lanes
+        lane = int(lane_of[w]) if lane_of is not None else w % num_lanes
         states[lane] = _lfsr_next(states[lane])
         keep[w] = states[lane] >= thr
     return keep
 
 
-def apply_dropout(x: np.ndarray, p=0.5, training=False, seed=1, num_lanes=16) -> np.ndarray:
-    """Inference copies; training replays dropout.sv's per-lane LFSR, window w on lane w % num_lanes."""
+def apply_dropout(x: np.ndarray, p=0.5, training=False, seed=1, num_lanes=16, lane_of=None) -> np.ndarray:
+    """Inference copies; training replays dropout.sv's per-lane LFSR, window w on lane lane_of[w] (w % num_lanes when None)."""
     if not training:
         return x.copy()
     p_percent = int(round(p * 100))
     scale = np.float32(100.0 / (100 - p_percent))
     flat = x.astype(np.float32).flatten()
-    keep = dropout_keep(flat.size, p, seed, num_lanes)
+    keep = dropout_keep(flat.size, p, seed, num_lanes, lane_of)
     out = np.where(keep, flat * scale, flat * np.float32(0.0)).astype(np.float32)  # a dropped negative stays -0.0
     return out.reshape(x.shape)
 
@@ -301,7 +329,7 @@ def _dropout_bits(P, cfg: dict, drop_seed: int, f) -> np.ndarray:
     if not cfg.get("training", False):
         return P.copy()
     flat = P.flatten()
-    keep = dropout_keep(flat.size, cfg.get("dropout_p", 0.5), drop_seed, cfg.get("lanes", 32))
+    keep = dropout_keep(flat.size, cfg.get("dropout_p", 0.5), drop_seed, cfg.get("lanes", 32), cfg_out_lanes(cfg, flat.size))
     scale = fpu.from_fp32(int(np.float32(1.0 / (1.0 - cfg.get("dropout_p", 0.5))).view(np.uint32)), f.m)
     prod = fpu.mul(f, flat, np.full_like(flat, scale))[0]
     return np.where(keep, prod, flat & (1 << (f.w - 1))).reshape(P.shape)
@@ -334,7 +362,7 @@ def _golden_int8(passes, hw_bias, rq: dict, cfg: dict, act: str, drop_seed: int)
     P = _maxpool_int(A, cfg.get("pool_h", 2), cfg.get("pool_w", 2), cfg.get("padding", 1))
     if not cfg.get("training", False):
         return C, R, A, P, P.copy()
-    keep = dropout_keep(P.size, cfg.get("dropout_p", 0.5), drop_seed, cfg.get("lanes", 32))
+    keep = dropout_keep(P.size, cfg.get("dropout_p", 0.5), drop_seed, cfg.get("lanes", 32), cfg_out_lanes(cfg, P.size))
     return C, R, A, P, np.where(keep, P.flatten(), drop_zp(act, rq)).reshape(P.shape)
 
 
@@ -347,7 +375,7 @@ def _golden_int8_residual(parts, hw_bias, rq: dict, R, add: dict, ra: dict, cfg:
     P = _maxpool_int(A, cfg.get("pool_h", 2), cfg.get("pool_w", 2), cfg.get("padding", 1))
     if not cfg.get("training", False):
         return C, Y, A, P, P.copy()
-    keep = dropout_keep(P.size, cfg.get("dropout_p", 0.5), drop_seed, cfg.get("lanes", 32))
+    keep = dropout_keep(P.size, cfg.get("dropout_p", 0.5), drop_seed, cfg.get("lanes", 32), cfg_out_lanes(cfg, P.size))
     return C, Y, A, P, np.where(keep, P.flatten(), drop_zp(act, ra)).reshape(P.shape)
 
 
@@ -698,7 +726,7 @@ def _golden_from_c(C: np.ndarray, cfg: dict, act_type: str, drop_seed: int = 1) 
         C_act, cfg.get("pool_h", 2), cfg.get("pool_w", 2), padding=cfg.get("padding", 1)
     )
     C_final = apply_dropout(C_pooled, cfg.get("dropout_p", 0.5), cfg.get("training", False), drop_seed,
-                            cfg.get("lanes", 32))
+                            cfg.get("lanes", 32), cfg_out_lanes(cfg, C_pooled.size))
     return C, C_act, C_pooled, C_final
 
 
@@ -759,7 +787,7 @@ def _packed_float(cfg, k, A, B, bias, sh, col_ent, acts, drop):
             cols = col_ent == e
             Ca[:, cols] = apply_activation(C, acts[e])[:, cols]
             Bnd[:, cols] = fp32_error_bound(S, N, cfg, acts[e], C)[:, cols]
-        F = apply_dropout(Ca, cfg.get("dropout_p", 0.5), cfg.get("training", False), drop, cfg.get("lanes", 32))
+        F = apply_dropout(Ca, cfg.get("dropout_p", 0.5), cfg.get("training", False), drop, cfg.get("lanes", 32), cfg_out_lanes(cfg, Ca.size, sh != 0))
         write_mem(os.path.join(TB_DIR, f"expected_output_{k}.mem"), F)
         write_mem(os.path.join(TB_DIR, f"bound_output_{k}.mem"), Bnd)
         return
@@ -796,7 +824,7 @@ def _packed_int8(cfg, k, A, B, bias, sh, col_ent, acts, drop, req_rng, zqs):
         Y[:, cols] = activate_int8(requantize(acc[:, cols], rq), acts[e], rq)
         dzp[cols] = drop_zp(acts[e], rq)
     if cfg.get("training", False):
-        keep = dropout_keep(N * N, cfg.get("dropout_p", 0.5), drop, cfg.get("lanes", 32)).reshape(N, N)
+        keep = dropout_keep(N * N, cfg.get("dropout_p", 0.5), drop, cfg.get("lanes", 32), cfg_out_lanes(cfg, N * N, sh != 0)).reshape(N, N)
         Y = np.where(keep, Y, dzp[None, :])
     head = ents[0][1] or requant_params(acc, s_a, s_w, acts[0], req_rng, zqs[0])  # entry 0 rides on the per-set ports
     write_op_mem(os.path.join(TB_DIR, f"matrix_west_{k}.mem"), A_q, "int8")
@@ -997,7 +1025,7 @@ def generate_vectors(cfg: dict) -> None:
                 write_mem(os.path.join(TB_DIR, "expected_b2b.mem"), _golden_from_c(C1, cfg, act_k, seed1)[3])
                 write_mem(os.path.join(TB_DIR, "bound_b2b.mem"), fp32_error_bound(Sk, N, cfg, act_k, C1))
         if cfg.get("training", False) and not partial:  # the set's keep decisions, not Fk != 0: an output already zero is not a drop
-            keep = dropout_keep(Fk.size, cfg.get("dropout_p", 0.5), set_dropout_seed(drop_seed, k), cfg.get("lanes", 32))
+            keep = dropout_keep(Fk.size, cfg.get("dropout_p", 0.5), set_dropout_seed(drop_seed, k), cfg.get("lanes", 32), cfg_out_lanes(cfg, Fk.size))
             if (Fk.flatten()[~keep] != 0).any():
                 raise RuntimeError(f"{test_name}: set {k}'s golden keeps a window its dropout mask drops")
             masks.append(tuple(keep.tolist()))
@@ -1172,7 +1200,7 @@ def _tb_knobs() -> dict:
 
 
 def read_truth_dump(path: str, lanes: int, test: str = "-") -> dict:
-    """{pass: {"M": {r: {e: (sum, word)}}, "X"/"A"/"R": {k: {e: word}}, "Q": {k: {e: (q1, q2, y)}}, "P": {k: {window: (word, keep)}},
+    """{pass: {"M": {r: {e: (sum, word)}}, "X"/"A"/"R": {k: {e: word}}, "Q": {k: {e: (q1, q2, y)}}, "P": {k: {(lane, j): (word, keep)}},
     "D": {k: {i: word}}}}; R: a hold set's beats into hold_mem, Q: an add set's ADD inputs and output."""
     d, n = {}, 0
     h = lambda x: fourstate.word(x, test, n, "dumped word")  # an x or z raises fourstate.Unknown, numbered by the dump's line
@@ -1192,7 +1220,7 @@ def read_truth_dump(path: str, lanes: int, test: str = "-") -> dict:
             elif t[0] in ("X", "A", "D", "R"):
                 g[t[0]].setdefault(int(t[2]), {})[int(t[3])] = h(t[4])
             elif t[0] == "P":
-                g["P"].setdefault(int(t[2]), {})[int(t[4]) * lanes + int(t[3])] = (h(t[5]), fourstate.word(t[6], test, n, "dropout keep bit", 10))
+                g["P"].setdefault(int(t[2]), {})[(int(t[3]), int(t[4]))] = (h(t[5]), fourstate.word(t[6], test, n, "dropout keep bit", 10))
             else:
                 raise ValueError(f"truth dump: unknown line {ln.strip()!r}")
     return d
@@ -1302,6 +1330,7 @@ def truth_test(N: int, fmt: str, lanes: int) -> dict:
     P, K, W = knobs["accum_passes"], knobs["num_sets"], (pkg["IN_ROWS"] + 2 * pkg["PADDING"] - pkg["POOL_H"]) // pkg["POOL_H"] + 1
     W *= (pkg["IN_COLS"] + 2 * pkg["PADDING"] - pkg["POOL_W"]) // pkg["POOL_W"] + 1
     ph, pw, pad, p = pkg["POOL_H"], pkg["POOL_W"], pkg["PADDING"], pkg["DROPOUT_P_PERCENT"] / 100.0
+    ident = identity_pool(ph, pw, pad, pkg.get("STRIDE_ROWS"), pkg.get("STRIDE_COLS"))
     acc = truth.acc_fmt(fmt)
     res, mult_seen = {}, set()
     def add(name, r):
@@ -1406,13 +1435,16 @@ def truth_test(N: int, fmt: str, lanes: int) -> dict:
                     add(f"activation {func}", truth.gate("int8", func, X[m], Aw[m], quant=q8[e], bound=_act_bound(func)))
                 else:
                     add(f"activation {func}", truth.gate(fmt, func, X[m], Aw[m], bound=_act_bound(func)))
-            Pw = _full(g["P"].get(k, {}), W, f"pass {tag} set {k}'s dropout inputs")
+            ol, oj = out_order(W, lanes, N, ident, sw["sh"] != 0)  # each window's lane and word: the dump's (lane, j) to window order
+            win = {(int(a), int(b)): w for w, (a, b) in enumerate(zip(ol, oj))}
+            pk_ = g["P"].get(k, {})
+            Pw = _full({win.get(lj, -1 - i): v for i, (lj, v) in enumerate(pk_.items())}, W, f"pass {tag} set {k}'s dropout inputs")
             Pv, keep = np.array([a for a, _ in Pw], dtype=np.int64), np.array([b for _, b in Pw], dtype=bool)
             add("maxpool", truth.gate_maxpool(fmt, Aw.reshape(N, N), Pv, ph, pw, pad))
             D = np.array(_full(g["D"].get(k, {}), W, f"pass {tag} set {k}'s outputs"), dtype=np.int64)
             zpw = np.array([_drop_value(sw["ents"][int(ce[w % N])]) for w in range(W)]) if fmt == "int8" else 0
             add("dropout", truth.gate_dropout(fmt, Pv, keep, D, p, bool(knobs["training_mode"]), zpw))
-            model = dropout_keep(W, p, set_dropout_seed(knobs["dropout_seed"], k), lanes)
+            model = dropout_keep(W, p, set_dropout_seed(knobs["dropout_seed"], k), lanes, ol)
             if knobs["training_mode"] and (model != keep).any():
                 res.setdefault("_mask", []).append(int((model != keep).sum()))
     return {k: (truth.merge(v) if not k.startswith("_") else v) for k, v in res.items()} | {"_npass": len(dump)}
@@ -4182,14 +4214,16 @@ def _synthetic_truth(mod=None) -> dict:
                     C, Aout, Pool, Dw = _golden_bits([(Ab, Bb)], None, cfg, "tanh", seed, fmt)
                     C = np.asarray(C, np.int64).ravel()
                     arrs = {"pre": C << 16, "post": C.copy(), "X": C.copy(), "A": np.asarray(Aout, np.int64).ravel(),
-                            "P": np.asarray(Pool, np.int64).ravel(), "keep": dropout_keep(W, p, seed, lanes).astype(int),
+                            "P": np.asarray(Pool, np.int64).ravel(),
+                            "keep": dropout_keep(W, p, seed, lanes, out_order(W, lanes, N, identity_pool(pkg["POOL_H"], pkg["POOL_W"], pkg["PADDING"]))[0]).astype(int),
                             "D": np.asarray(Dw, np.int64).ravel(), "Ab": Ab, "Bb": Bb}
                     if mod:
                         mod(tag, k, arrs)
                     out += [f"M {tag} {r} {e} {int(arrs['pre'][e]) & 0xFFFFFFFF:08x} {int(arrs['post'][e]):04x}" for e in range(N * N)]
                     out += [f"X {tag} {k} {e} {int(arrs['X'][e]):04x}" for e in range(N * N)]
                     out += [f"A {tag} {k} {e} {int(arrs['A'][e]):04x}" for e in range(N * N)]
-                    out += [f"P {tag} {k} {w % lanes} {w // lanes} {int(arrs['P'][w]):04x} {int(arrs['keep'][w])}" for w in range(W)]
+                    ol, oj = out_order(W, lanes, N, identity_pool(pkg["POOL_H"], pkg["POOL_W"], pkg["PADDING"]))
+                    out += [f"P {tag} {k} {ol[w]} {oj[w]} {int(arrs['P'][w]):04x} {int(arrs['keep'][w])}" for w in range(W)]
                     out += [f"D {tag} {k} {i} {int(arrs['D'][i]):04x}" for i in range(W)]
             with open(TRUTH_DUMP, "w") as fh:
                 fh.write("\n".join(out) + "\n")
@@ -4591,9 +4625,10 @@ def _residual_syn_dump(name: str, fault=None) -> list:
                 out.extend(f"A {tag} {k} {e} {int(Aout[e]) & 0xFF:02x}" for e in range(N * N))
                 Pl = _maxpool_int(np.asarray(Aout).reshape(N, N), ph, pw, pad).ravel()
                 W = Pl.size
-                kp = dropout_keep(W, p, set_dropout_seed(kn["dropout_seed"], k), lanes) if kn["training_mode"] else np.ones(W, bool)
+                ol, oj = out_order(W, lanes, N, identity_pool(ph, pw, pad))
+                kp = dropout_keep(W, p, set_dropout_seed(kn["dropout_seed"], k), lanes, ol) if kn["training_mode"] else np.ones(W, bool)
                 Dv = np.where(kp, Pl, drop_zp(act, act_rq))
-                out.extend(f"P {tag} {k} {w % lanes} {w // lanes} {int(Pl[w]) & 0xFF:02x} {int(kp[w])}" for w in range(W))
+                out.extend(f"P {tag} {k} {ol[w]} {oj[w]} {int(Pl[w]) & 0xFF:02x} {int(kp[w])}" for w in range(W))
                 out.extend(f"D {tag} {k} {i} {int(Dv[i]) & 0xFF:02x}" for i in range(W))
             def alone(tag, k, fw, fn):
                 A, B = sx(fw, 8).reshape(N, N), sx(fn, 8).reshape(N, N)

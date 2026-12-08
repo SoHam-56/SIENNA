@@ -330,19 +330,30 @@ module sienna_axi_core #(
       end
   end
 
+  // Every lane index here is a constant: Vivado 2025.2 elaborated the variable index lane_head[int'(grp) * WPB + i] wrongly (bytes 5, 6
+  // and 7 of an 8-lane beat from lanes 1, 2 and 1, and those lanes' FIFOs removed), where simulators took lanes 5, 6 and 7.
   logic [WPB-1:0][DW-1:0] beat_words;
+  logic [WPB-1:0] beat_ne;
   logic grp_full;
-  always_comb begin
-    grp_full = 1'b1;
-    for (int i = 0; i < WPB; i++) begin
-      grp_full &= lane_ne[int'(grp) * WPB + i];
-      beat_words[i] = lane_head[int'(grp) * WPB + i];
+  for (genvar i = 0; i < WPB; i++) begin : G_BEAT
+    logic [GROUPS-1:0][DW-1:0] w_g;  // word i of each group's beat
+    logic [GROUPS-1:0] ne_g;
+    for (genvar q = 0; q < GROUPS; q++) begin : G_GRP
+      assign w_g[q]  = lane_head[q * WPB + i];
+      assign ne_g[q] = lane_ne[q * WPB + i];
+    end
+    if (GROUPS == 1) begin : G_ONE
+      assign beat_words[i] = w_g[0];
+      assign beat_ne[i]    = ne_g[0];
+    end else begin : G_SEL
+      assign beat_words[i] = w_g[grp];
+      assign beat_ne[i]    = ne_g[grp];
     end
   end
+  assign grp_full = &beat_ne;
   assign beat_go = grp_full && (!m_axis_out_tvalid || m_axis_out_tready);
-  always_comb begin
-    lane_pop = '0;
-    for (int i = 0; i < WPB; i++) lane_pop[int'(grp) * WPB + i] = beat_go;
+  for (genvar l = 0; l < NUM_LANES; l++) begin : G_POP
+    assign lane_pop[l] = beat_go && (GROUPS == 1 || int'(grp) == l / WPB);
   end
   assign m_axis_out_tkeep = '1;
   always_ff @(posedge aclk or negedge rstn)

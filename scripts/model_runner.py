@@ -728,9 +728,10 @@ def load_tflite(path: str) -> dict:
 
 
 def load_npz_model(path: str) -> dict:
-    """A small convolutional classifier saved as .npz by regression.py --action selu-model, in load_tflite's graph form: its `layers` field names
-    the ops in order (conv: 3 x 3 SAME stride 1; pool: 2 x 2 max, stride 2; fc; softmax), each conv or fc with its weights (HWIO or in x out),
-    bias and activation; the input is raw 0..255 NHWC like resnet8's (the 1/255 is folded into the first weights)."""
+    """A small convolutional classifier saved as .npz by regression.py --action selu-model (or sienna_h5_to_npz.py from a Keras .h5), in
+    load_tflite's graph form: its `layers` field names the ops in order (conv: SAME, the kernel from its weights, stride <name>_stride or 1;
+    pool: 2 x 2 max, stride 2, VALID, or "pool:same" for Keras's padding='same'; fc; softmax), each conv or fc with its weights (HWIO or
+    in x out), bias and activation; the selu model's input is raw 0..255 NHWC like resnet8's (the 1/255 is folded into the first weights)."""
     z = np.load(path, allow_pickle=False)
     layers = [str(x) for x in z["layers"]]
     shape = tuple(int(v) for v in z["input_shape"])
@@ -743,8 +744,9 @@ def load_npz_model(path: str) -> dict:
             o["act"] = str(z[name + "_act"])
             if kind == "conv":
                 consts[100 + 2 * i] = w.transpose(3, 0, 1, 2).copy()  # HWIO -> TFLite's Cout x kh x kw x Cin
-                o.update(kind="CONV_2D", same=True, stride=(1, 1))
-                shape = (1, shape[1], shape[2], w.shape[3])
+                st = int(z[name + "_stride"]) if name + "_stride" in z.files else 1
+                o.update(kind="CONV_2D", same=True, stride=(st, st))
+                shape = (1, -(-shape[1] // st), -(-shape[2] // st), w.shape[3])
             else:
                 consts[100 + 2 * i] = w.T.copy()  # in x out -> TFLite's Dout x Din
                 o["kind"] = "FULLY_CONNECTED"
@@ -752,8 +754,9 @@ def load_npz_model(path: str) -> dict:
             consts[101 + 2 * i] = b
             o["inputs"] += [100 + 2 * i, 101 + 2 * i]
         elif kind == "pool":
-            o.update(kind="MAX_POOL_2D", filter=(2, 2), stride=(2, 2))
-            shape = (1, shape[1] // 2, shape[2] // 2, shape[3])
+            same = name == "same"
+            o.update(kind="MAX_POOL_2D", filter=(2, 2), stride=(2, 2), same=same)
+            shape = (1, -(-shape[1] // 2), -(-shape[2] // 2), shape[3]) if same else (1, shape[1] // 2, shape[2] // 2, shape[3])
         elif kind == "softmax":
             o["kind"] = "SOFTMAX"
         else:
@@ -1991,7 +1994,7 @@ LAYER_BOUND = {  # max|hw-ref|/max|ref| per layer against float64 on the same op
     "fp32": 1e-4,  # also regression.py's gemm bound; measured worst 3.29e-05 over 187 layers (mg_fp32c), 3x margin
     "bf16": 0.02,  # fp32 sums: measured worst 3.77e-03 (vww L04, ba3_models_N16_bf16), about half a bf16 ulp of the largest output (2^-8 = 3.9e-03 is the RNE limit), 5x margin; bf16 sums were 3.35e-02 to 1.83 in every model, so they fail it
 }
-CLASSIFIERS = ("resnet8", "kws", "vww", "selu")  # top-1 must equal the float reference's in every format
+CLASSIFIERS = ("resnet8", "kws", "vww", "selu", "sienna")  # top-1 must equal the float reference's in every format
 CIFAR_MODELS = ("resnet8", "selu")  # take CIFAR-10 test images (--ref-accuracy, perf-sample indices)
 
 
@@ -2158,8 +2161,13 @@ def _true_act(y, act):
     raise ValueError(act)
 
 
-def maxpool2d(x, f, st):
-    """Max pooling of an NHWC tensor (VALID, as Keras's MaxPooling2D default) in float64."""
+def maxpool2d(x, f, st, same=False):
+    """Max pooling of an NHWC tensor in float64: VALID (Keras's MaxPooling2D default), or same: TensorFlow's SAME, padded with -inf (the
+    extra row and column at the bottom and right)."""
+    if same:
+        _, oh, pt, pb = (None,) + _same_pad(x.shape[1], f[0], st[0])
+        _, ow, pl, pr = (None,) + _same_pad(x.shape[2], f[1], st[1])
+        x = np.pad(x.astype(np.float64), ((0, 0), (pt, pb), (pl, pr), (0, 0)), constant_values=-np.inf)
     _, H, W, C = x.shape
     oh, ow = (H - f[0]) // st[0] + 1, (W - f[1]) // st[1] + 1
     out = np.full((1, oh, ow, C), -np.inf)
@@ -2202,7 +2210,7 @@ def execute(model, x, sim=None, log=None, fault=None, jobs=None, tier=0):
             t[out] = (e / e.sum(axis=-1, keepdims=True)).astype(np.float32)  # host
             continue
         if kind == "MAX_POOL_2D":
-            t[out] = maxpool2d(t[op["inputs"][0]], op["filter"], op["stride"]).astype(np.float32)  # host: a conv output's spatial pool is not a set's 2D pool
+            t[out] = maxpool2d(t[op["inputs"][0]], op["filter"], op["stride"], op.get("same", False)).astype(np.float32)  # host: a conv output's spatial pool is not a set's 2D pool
             continue
         job = fuse_add(op, producers, t, consts, consumers) if kind == "ADD" else lower_op(op, t, consts)
         if job["act"] not in ("relu", "linear"):
@@ -2388,6 +2396,12 @@ def model_inputs(name, mdir, count, seed):
     if name == "vww":
         return [(rng.uniform(0, 1, (1, 96, 96, 3)).astype(np.float32), None, f"synthetic seed {seed} #{i}") for i in range(count)], \
             "synthetic images in [0, 1] (no COCO person set available here)"
+    if name == "sienna":
+        z = np.load(os.path.join(mdir, "sienna_mri_slices.npz"), allow_pickle=False)
+        x, y, ids = z["x_test"], z["y_test"], z["meta_ids"]
+        pick = rng.permutation(len(y))[:count]
+        return [(x[i : i + 1], int(y[i]), f"MOTUM {ids[i]}") for i in pick], \
+            "MOTUM FLAIR slices through a PREMO re-implementation (0 Non-Tumor, 1 GBM, 2 MET; the clinical set is not public)"
     raise ValueError(name)
 
 
@@ -2405,6 +2419,7 @@ MODELS = {  # make model's names; bert and lstm are not TFLite models: model_mai
     "selu": "selu_cifar10.npz",  # the SELU convnet regression.py --action selu-model trains
     "bert": "bert_tiny/model.safetensors",  # BERT-Tiny (models/fetch_bert_tiny.sh)
     "lstm": "lstm_ecg5000.npz",  # the ECG5000 LSTM regression.py --action lstm-model trains
+    "sienna": "sienna_mri.npz",  # SIENNA's brain-MRI classifier (Keras .h5 through sienna_h5_to_npz.py)
 }
 MLPERF_MODELS = ("resnet8", "ad01", "kws", "vww")
 MODEL_DIR = os.path.join(ROOT, "testbenches", "tflite_int8")
@@ -2420,6 +2435,7 @@ MODEL_INPUTS = {  # each model's input files beside its .tflite, and how to fetc
     "selu": (("data/cifar-10-batches-py/test_batch", "perf_samples_idxs.npy"), "run models/fetch_cifar10.sh, and regression.py --action selu-model models/"),
     "bert": (("bert_tiny/vocab.txt", "bert_tiny/config.json"), "run models/fetch_bert_tiny.sh"),
     "lstm": (("ecg5000/ECG5000_TEST.txt",), "run models/fetch_ecg5000.sh, and regression.py --action lstm-model models/"),
+    "sienna": (("sienna_mri_slices.npz",), "make the slices with sienna_jobs/followup/sienna_model/premo_slices.py"),
 }
 
 

@@ -9,7 +9,9 @@ localparam logic [31:0] CC_END = 32'hC0EF_1A5E;  // gpnae_model.IMAGE_END, the l
 logic [CC_W-1:0] cc_words[CC_LANES][gpnae_pkg::COEF_WORDS];  // each lane's registered memory state
 gpnae_pkg::desc_t cc_desc[CC_LANES][gpnae_pkg::NUM_TIERS][gpnae_pkg::NUM_DESC];
 gpnae_pkg::tail_t cc_tail[CC_LANES][gpnae_pkg::NUM_TIERS];
+logic [CC_LANES-1:0] cc_ready;  // each lane's memory holds its reset default (the reload after reset is done)
 for (genvar i = 0; i < CC_LANES; i++) begin : G_CC
+  assign cc_ready[i] = `TB_CC_MEM(i).ready_o;
   for (genvar a = 0; a < gpnae_pkg::COEF_WORDS; a++) begin : G_W
     assign cc_words[i][a] = `TB_CC_MEM(i).words[a];
   end
@@ -49,6 +51,7 @@ task automatic cc_check(input string where);
   int bad, k, ab;
   gpnae_pkg::desc_t q;
   bad = 0;
+  wait (&cc_ready);  // after a reset the words load a cycle each: compare once every lane holds its default
   for (int l = 0; l < CC_LANES; l++) begin
     for (int a = 0; a < gpnae_pkg::COEF_WORDS; a++) cc_field(where, l, $sformatf("word %0d", a), a, 32'(cc_words[l][a]), cc_img[a], bad);
     k = gpnae_pkg::COEF_WORDS;

@@ -1223,28 +1223,33 @@ module sienna_pipe #(
     $fatal(1, "sienna_top: HAS_RESIDUAL_ADD needs HAS_REQUANT_EPILOGUE, whose tag line carries the hold and add beats");
   end
   if (sienna_fmt_pkg::HAS_REQUANT_EPILOGUE) begin : G_REQ_SETS
-    sienna_fmt_pkg::requant_scale_t [N-1:0] s_scale[NUM_IDS];  // per set id: each output channel's requantize scale
-    sienna_fmt_pkg::lane_entry_t [PACK_ENTRIES-1:0] s_entry[NUM_IDS];  // and each pack entry's requantize and lane words
+    // Per set id, written at the host's accept: each output channel's requantize scale and each pack entry's requantize and lane words,
+    // in one-write, one-read memories (FPGA RAM or SRAM macros; as registers they were 29k flops at int8 N8), each read registered at its
+    // stage's accept and held, as the registers g_scale, ge_entry, pe_zp and pe_zout were. The pooling stage reads only the entries'
+    // two zero points, so it has a narrow copy of its own.
+    localparam int SC_W = N * $bits(sienna_fmt_pkg::requant_scale_t);
+    localparam int EN_W = PACK_ENTRIES * $bits(sienna_fmt_pkg::lane_entry_t);
     sienna_fmt_pkg::lane_entry_t [PACK_ENTRIES-1:0] ge_entry;  // the activation stage's copy of its set's entries
+    logic [PACK_ENTRIES-1:0][7:0] s_zp_w, s_zout_w;  // the accepted set's entries' zero points, for the pooling stage's copy
     logic [7:0]   pe_add_zpo;  // the pooled set's ADD output zero point, for the drop value
     logic         pe_add;  // the pooled set is an add set
     logic [PACK_ENTRIES-1:0][CONTROL_WIDTH-1:0] pe_act;  // the pooling stage's copy of its set's codes, zp and zout, for the drop value
     logic [PACK_ENTRIES-1:0][7:0]  pe_zp, pe_zout;
-    always_ff @(posedge clk_i) begin  // no reset: an id's entry is written by its own accept before any stage reads it
-      if (host_accept) begin
-        s_scale[host_next_id] <= side.scale;
-        s_entry[host_next_id] <= side.entry;
+    always_comb
+      for (int e = 0; e < PACK_ENTRIES; e++) begin
+        s_zp_w[e]   = side.entry[e].zero_point;
+        s_zout_w[e] = side.entry[e].selu_out_zero_point;
       end
-      if (g_accept) begin
-        g_scale  <= s_scale[g_next_id];
-        ge_entry <= s_entry[g_next_id];
-      end
-      if (p_accept || p_null)  // the edge p_set_id loads on
-        for (int e = 0; e < PACK_ENTRIES; e++) begin
-          pe_zp[e]   <= s_entry[p_next_id][e].zero_point;
-          pe_zout[e] <= s_entry[p_next_id][e].selu_out_zero_point;
-        end
-    end
+    // No reset: an id's words are written by its own accept before any stage reads them.
+    mem_array #(.DEPTH(NUM_IDS), .WIDTH(SC_W), .NW(1), .NR(1), .SYNC_READ(1'b1)) s_scale_mem (
+        .clk_i(clk_i), .we_i(host_accept), .waddr_i(host_next_id), .wmask_i(1'b1), .wdata_i(side.scale), .re_i(g_accept), .raddr_i(g_next_id),
+        .rdata_o(g_scale));
+    mem_array #(.DEPTH(NUM_IDS), .WIDTH(EN_W), .NW(1), .NR(1), .SYNC_READ(1'b1)) s_entry_mem (
+        .clk_i(clk_i), .we_i(host_accept), .waddr_i(host_next_id), .wmask_i(1'b1), .wdata_i(side.entry), .re_i(g_accept), .raddr_i(g_next_id),
+        .rdata_o(ge_entry));
+    mem_array #(.DEPTH(NUM_IDS), .WIDTH(16 * PACK_ENTRIES), .NW(1), .NR(1), .SYNC_READ(1'b1)) s_zp_mem (  // the edge p_set_id loads on
+        .clk_i(clk_i), .we_i(host_accept), .waddr_i(host_next_id), .wmask_i(1'b1), .wdata_i({s_zout_w, s_zp_w}), .re_i(p_accept || p_null),
+        .raddr_i(p_next_id), .rdata_o({pe_zout, pe_zp}));
     always_ff @(posedge clk_i or negedge rstn_i)  // reset, as set_ents is, so p_zp reads tanh's 0 before the first pooled set
       if (!rstn_i) pe_act <= '0;
       else if (p_accept || p_null) pe_act <= set_ents[p_next_id];

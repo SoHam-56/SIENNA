@@ -12,6 +12,7 @@ the board. With instances > 1 the layer's column blocks are split round-robin ov
 
 Register map and stream formats: the header of sienna_axi_core.sv (the one source; this file follows it).
 """
+import hashlib
 import os
 import sys
 import time
@@ -182,6 +183,52 @@ def merge_results(g, parts, rt, ct, instances):
     return Y
 
 
+def dense_x(job):
+    """A job's activation matrix X when its stream is a plain re-tiling of X (one product, no residual input, not depthwise, not packed,
+    not a residual ADD), else None: then format_layer's general path builds it."""
+    if job.get("kk") or job.get("pack") or job.get("add") is not None:
+        return None
+    terms = job["terms"]
+    for X, W in terms:
+        if W.shape[0] == W.shape[1] and np.array_equal(W, np.eye(W.shape[0], dtype=W.dtype)):
+            return None  # a residual input: format_layer interleaves its tiles
+    return np.hstack([x for x, _ in terms]) if len(terms) > 1 else terms[0][0]
+
+
+def a_rows_fast(g, X, rt, dt):
+    """format_layer's A rows of one column block for a dense job, vectorized: X padded to (rt*N, dt*N), then its N x N tiles row tile
+    outer, depth tile inner, each N rows of N words. Every column block streams the same rows (format_layer's A_c does not depend on c)."""
+    N = g.N
+    Xp = np.zeros((rt * N, dt * N), np.float32)
+    Xp[: X.shape[0], : X.shape[1]] = X
+    return row_words(Xp.reshape(rt, N, dt, N).transpose(0, 2, 1, 3).reshape(rt * dt * N, N), g.fmt)
+
+
+def job_key(job):
+    """What a layer's plan depends on, apart from its activations: the weights, bias, requantize and ADD words, act, tier and row count."""
+    h = hashlib.blake2b(digest_size=16)
+    for X, W in job["terms"]:
+        w = np.ascontiguousarray(W)
+        h.update(str((w.shape, w.dtype.str, X.shape)).encode())
+        h.update(memoryview(w).cast("B"))
+    for k in ("bias",):
+        v = job.get(k)
+        if v is not None:
+            h.update(np.ascontiguousarray(np.asarray(v)).tobytes())
+    q = job.get("req")
+    if q is not None:
+        for k in sorted(q):
+            h.update(k.encode()); h.update(np.ascontiguousarray(np.asarray(q[k])).tobytes())
+    h.update(str((job.get("act"), job.get("tier", 0), job.get("add") is not None, job.get("kk"), job.get("shape"))).encode())
+    return h.hexdigest()
+
+
+def pack_activations(g, plan, X):
+    """The A stream of each instance for a planned dense job: the block's rows once per column block it runs (bytes per instance)."""
+    one = a_rows_fast(g, X, plan["rt"], plan["dt"]).tobytes()
+    return [None if p is None else one * len(p["blocks"]) for p in plan["parts"]]
+
+
 class StimLayer:
     """No hardware: writes each instance's configuration, streams and result size to <work>/<tag>.axi.<i> for TB_sienna_axi's
     +axi_stim=<work>/<tag>.axi, which compares them with its own packing of the same layer file before it runs them."""
@@ -191,7 +238,14 @@ class StimLayer:
         self.work, self.instances = work, instances
 
     def write(self, job, tag):
-        _, _, _, _, _, parts = pack_layer(self.g, job, self.instances)
+        _, rt, ct, M, C, parts = pack_layer(self.g, job, self.instances)
+        X = dense_x(job)
+        if X is not None:  # the board's fast path packs A itself: the bench must see its bytes, not pack_layer's
+            dt = -(-X.shape[1] // self.g.N)
+            fast = pack_activations(self.g, dict(rt=rt, dt=dt, parts=parts), X)
+            for p, a in zip(parts, fast):
+                if p is not None:
+                    p["a"] = a
         base = os.path.join(self.work, f"{tag}.axi")
         for i, p in enumerate(parts):
             if p is None:
@@ -231,7 +285,7 @@ class PynqLayer:
     """The board: one PynqLayer drives every sienna_<i> of the overlay (with its axi_dma_a_<i> and axi_dma_w_<i>) and splits each
     layer's column blocks over them. run_job is model_runner.RtlLayer.run_job's contract: (Y[:M, :C], sets, cycles)."""
 
-    def __init__(self, overlay, instances=None, poll_s=0.0, check_exact=True, timeout_s=10.0):
+    def __init__(self, overlay, instances=None, poll_s=0.0, check_exact=True, timeout_s=10.0, fast=True):
         from pynq import allocate  # noqa: F401  (only on the board)
         self.ol = overlay
         names = sorted(k for k in overlay.ip_dict if k.startswith("sienna_"))
@@ -255,6 +309,9 @@ class PynqLayer:
         self.check_s = 0.0  # time spent in the bit-exact check (exact_job on the ARM), kept out of the hardware time
         self.last = None  # per-instance timings of the last layer
         self.check_exact = check_exact
+        self.fast = fast  # a dense layer's weights, configuration and buffers prepared once (plans); its activations packed per call
+        self.plans = {}  # job_key -> plan: per instance cfg words, out_beats and persistent DMA buffers (W written once)
+        self._coef_key = None  # the coefficient image the lanes hold, so an unchanged image is not reloaded
         self.last_stages = None
         mr.layer_stage_gates = board_gates  # execute_int8's gates: the bit-exact comparison on the board
 
@@ -282,29 +339,46 @@ class PynqLayer:
                                    f"SETS {c.read(R_SETS)} OUT_BEATS {c.read(R_OUT_BEATS)} OUT_SENT {c.read(R_OUT_SENT)}")
             time.sleep(self.poll_s)
 
-    def run_job(self, job, tag=""):
+    def load_coef_once(self, mem):
+        """load_coef, skipped when the lanes already hold this image (every job of a model usually carries the same one)."""
+        writes = tuple(mr.coef_writes(mem))
+        key = hashlib.blake2b(repr(writes).encode(), digest_size=16).hexdigest()
+        if key != self._coef_key:
+            self.load_coef(mem)
+            self._coef_key = key
+
+    def close(self):
+        """Frees the plans' DMA buffers."""
+        for plan in self.plans.values():
+            for _, a_buf, w_buf, o_buf in plan["bufs"]:
+                for b in (a_buf, w_buf, o_buf):
+                    b.freebuffer()
+        self.plans = {}
+
+    def _make_plan(self, job, X):
         from pynq import allocate
         g = self.g
-        if job.get("coef") is not None:
-            self.load_coef(job["coef"])
         cfg, rt, ct, M, C, parts = pack_layer(g, job, self.instances)
-        bufs, live = [], []
+        bufs = []
         for k, p in enumerate(parts):
             if p is None:
                 continue
-            core = self.cores[k]
-            for j, wd in enumerate(p["cfg_words"]):
-                core.write(R_CFG + 4 * j, wd)
-            core.write(R_OUT_BEATS, p["out_beats"])
             a_buf = allocate(shape=(len(p["a"]),), dtype=np.uint8)
             w_buf = allocate(shape=(len(p["w"]),), dtype=np.uint8)
             o_buf = allocate(shape=(p["out_beats"] * g.beat_bytes,), dtype=np.uint8)
-            a_buf[:] = np.frombuffer(p["a"], np.uint8)
-            w_buf[:] = np.frombuffer(p["w"], np.uint8)
-            a_buf.flush()
+            w_buf[:] = np.frombuffer(p["w"], np.uint8)  # the weights, bias records and commands: written once per plan
             w_buf.flush()
             bufs.append((k, a_buf, w_buf, o_buf))
-            live.append(k)
+        return dict(rt=rt, ct=ct, M=M, C=C, dt=-(-X.shape[1] // g.N), parts=parts, bufs=bufs)
+
+    def _run_bufs(self, bufs, parts, tag):
+        """Configure each live instance, start its three DMAs and the core, wait for all of them, and read the result words back."""
+        g = self.g
+        for k, a_buf, w_buf, o_buf in bufs:
+            core = self.cores[k]
+            for j, wd in enumerate(parts[k]["cfg_words"]):
+                core.write(R_CFG + 4 * j, wd)
+            core.write(R_OUT_BEATS, parts[k]["out_beats"])
         t0 = time.perf_counter()
         for k, a_buf, w_buf, o_buf in bufs:  # results first, so the S2MM channel is ready before any beat can leave
             self.dma_a[k].recvchannel.transfer(o_buf)
@@ -316,7 +390,7 @@ class PynqLayer:
                              (self.dma_a[k].recvchannel, "results (S2MM)")):
                 self._wait(lambda: ch.idle, k, f"{tag}: {what}")
                 ch.wait()
-        wall = time.perf_counter() - t0
+        self.wall_s = time.perf_counter() - t0
         results = [None] * self.instances
         self.last = []
         for k, a_buf, w_buf, o_buf in bufs:
@@ -331,8 +405,10 @@ class PynqLayer:
             o_buf.invalidate()
             results[k] = np.array(o_buf).view(WORD_DTYPE[g.fmt]).copy()
             self.last.append(dict(instance=k, blocks=len(parts[k]["blocks"]), cycles=core.read(R_CYCLES), sets=core.read(R_SETS)))
-            for b in (a_buf, w_buf, o_buf):
-                b.freebuffer()
+        return results
+
+    def _finish(self, job, Y, rt, ct, M, C, parts, results):
+        g = self.g
         Y = merge_results(g, results, rt, ct, self.instances)
         self.last_stages = None
         if self.check_exact and g.int8:
@@ -345,5 +421,45 @@ class PynqLayer:
         self.cycles += cyc
         self.sets += sets
         self.words += sum(len(p["a"]) + len(p["w"]) for p in parts if p) // max(1, g.dw // 8)
-        self.wall_s = wall
         return Y[:M, :C], sets, cyc
+
+    def run_job(self, job, tag=""):
+        if job.get("coef") is not None:
+            self.load_coef_once(job["coef"])
+        X = dense_x(job) if self.fast else None
+        if X is None:
+            return self._run_job_slow(job, tag)
+        key = job_key(job)
+        plan = self.plans.get(key)
+        if plan is None:
+            plan = self.plans[key] = self._make_plan(job, X)
+        for (k, a_buf, w_buf, o_buf), a in zip(plan["bufs"], [a for a in pack_activations(self.g, plan, X) if a is not None]):
+            a_buf[:] = np.frombuffer(a, np.uint8)
+            a_buf.flush()
+        results = self._run_bufs(plan["bufs"], plan["parts"], tag)
+        return self._finish(job, None, plan["rt"], plan["ct"], plan["M"], plan["C"], plan["parts"], results)
+
+    def _run_job_slow(self, job, tag=""):
+        """Any layer, packed and buffered per call (residual, depthwise and other non-dense layers, or fast=False)."""
+        from pynq import allocate
+        g = self.g
+        cfg, rt, ct, M, C, parts = pack_layer(g, job, self.instances)
+        bufs = []
+        for k, p in enumerate(parts):
+            if p is None:
+                continue
+            a_buf = allocate(shape=(len(p["a"]),), dtype=np.uint8)
+            w_buf = allocate(shape=(len(p["w"]),), dtype=np.uint8)
+            o_buf = allocate(shape=(p["out_beats"] * g.beat_bytes,), dtype=np.uint8)
+            a_buf[:] = np.frombuffer(p["a"], np.uint8)
+            w_buf[:] = np.frombuffer(p["w"], np.uint8)
+            a_buf.flush()
+            w_buf.flush()
+            bufs.append((k, a_buf, w_buf, o_buf))
+        try:
+            results = self._run_bufs(bufs, parts, tag)
+        finally:
+            for _, a_buf, w_buf, o_buf in bufs:
+                for b in (a_buf, w_buf, o_buf):
+                    b.freebuffer()
+        return self._finish(job, None, rt, ct, M, C, parts, results)

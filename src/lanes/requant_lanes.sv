@@ -39,11 +39,11 @@ module requant_lanes #(
           .rstn_i   (rstn_i),
           .valid_i  (valid_i),
           .acc_i    (acc_i[k]),
-          .mult_i   (scale_i[ch].mantissa),
-          .shift_i  (scale_i[ch].shift),
-          .zp_i     (entry_i[k].zero_point),
-          .act_min_i(entry_i[k].act_min),
-          .act_max_i(entry_i[k].act_max),
+          .mult_i   (sienna_fmt_pkg::rs_mantissa(scale_i[ch])),
+          .shift_i  (sienna_fmt_pkg::rs_shift(scale_i[ch])),
+          .zp_i     (sienna_fmt_pkg::le_zero_point(entry_i[k])),
+          .act_min_i(sienna_fmt_pkg::le_act_min(entry_i[k])),
+          .act_max_i(sienna_fmt_pkg::le_act_max(entry_i[k])),
           .result_o (result_o[k]),
           .done_o   (done[k])
       );

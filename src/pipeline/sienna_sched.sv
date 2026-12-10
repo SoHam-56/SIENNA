@@ -222,21 +222,15 @@ module sienna_sched #(
     always_comb begin
       p_side = p_side_base;
       if (p_side.res_add) begin
-        for (int c = 0; c < N; c++) begin  // scale 2^23 2^-23 = 1: the residual's codes unchanged
-          p_side.scale[c].mantissa = 24'h80_0000;
-          p_side.scale[c].shift    = 6'd23;
-        end
-        p_side.entry[0].zero_point = '0;
-        p_side.entry[0].act_min    = 8'h80;
-        p_side.entry[0].act_max    = 8'h7F;
+        for (int c = 0; c < N; c++) p_side.scale[c] = sienna_fmt_pkg::rs_unity();  // scale 2^23 2^-23 = 1: the residual's codes unchanged
+        p_side.entry[0] = sienna_fmt_pkg::le_add_out(p_side.entry[0]);  // zero point 0, clamp -128..127
         p_side.add                 = add_q;
       end
     end
     always_ff @(posedge clk_i or negedge rstn_i)  // the ADD's words with the configuration; in1_zero_point is the conv output's
       if (!rstn_i) add_q <= '0;
       else if (cfg_load_i && !active) begin
-        add_q                <= cfg_add_i;
-        add_q.in1_zero_point <= cfg_lane_i.zero_point;
+        add_q <= sienna_fmt_pkg::ap_with_in1_zp(cfg_add_i, sienna_fmt_pkg::le_zero_point(cfg_lane_i));
       end
   end else begin : G_NO_ADD_SIDE
     logic unused_add_words;  // only a build with the residual ADD reads them

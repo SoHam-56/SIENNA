@@ -30,9 +30,9 @@ module add_lanes #(
 
   for (genvar k = 0; k < NUM_LANES; k++) begin : LANE
     int8QuantizedAdder u (
-        .clk_i(clk_i), .rstn_i(rstn_i), .valid_i(valid_i), .q1_i(q1_i[k]), .q2_i(q2_i[k]), .zp1_i(words_i.in1_zero_point),
-        .zp2_i(words_i.in2_zero_point), .m1_i(words_i.in1_mantissa), .m2_i(words_i.in2_mantissa), .shift_i(words_i.shift),
-        .zpo_i(words_i.out_zero_point), .act_min_i(words_i.act_min), .act_max_i(words_i.act_max), .result_o(result_o[k]), .done_o(done[k]));
+        .clk_i(clk_i), .rstn_i(rstn_i), .valid_i(valid_i), .q1_i(q1_i[k]), .q2_i(q2_i[k]), .zp1_i(sienna_fmt_pkg::ap_in1_zero_point(words_i)),
+        .zp2_i(sienna_fmt_pkg::ap_in2_zero_point(words_i)), .m1_i(sienna_fmt_pkg::ap_in1_mantissa(words_i)), .m2_i(sienna_fmt_pkg::ap_in2_mantissa(words_i)), .shift_i(sienna_fmt_pkg::ap_shift(words_i)),
+        .zpo_i(sienna_fmt_pkg::ap_out_zero_point(words_i)), .act_min_i(sienna_fmt_pkg::ap_act_min(words_i)), .act_max_i(sienna_fmt_pkg::ap_act_max(words_i)), .result_o(result_o[k]), .done_o(done[k]));
   end
 
   always_ff @(posedge clk_i) begin  // no reset: read only beside valid_o (D-8)

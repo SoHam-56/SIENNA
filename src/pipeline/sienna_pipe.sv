@@ -1237,8 +1237,8 @@ module sienna_pipe #(
     logic [PACK_ENTRIES-1:0][7:0]  pe_zp, pe_zout;
     always_comb
       for (int e = 0; e < PACK_ENTRIES; e++) begin
-        s_zp_w[e]   = side.entry[e].zero_point;
-        s_zout_w[e] = side.entry[e].selu_out_zero_point;
+        s_zp_w[e]   = sienna_fmt_pkg::le_zero_point(side.entry[e]);
+        s_zout_w[e] = sienna_fmt_pkg::le_selu_out_zero_point(side.entry[e]);
       end
     // No reset: an id's words are written by its own accept before any stage reads them.
     mem_array #(.DEPTH(NUM_IDS), .WIDTH(SC_W), .NW(1), .NR(1), .SYNC_READ(1'b1)) s_scale_mem (
@@ -1258,12 +1258,12 @@ module sienna_pipe #(
       always_ff @(posedge clk_i) begin  // no reset, as s_entry
         if (host_accept) s_add[host_next_id] <= side.add;
         if (g_accept) g_add_w <= s_add[g_next_id];  // the activation stage's copy, like ge_entry
-        if (p_accept || p_null) pe_add_zpo <= s_add[p_next_id].out_zero_point;
+        if (p_accept || p_null) pe_add_zpo <= sienna_fmt_pkg::ap_out_zero_point(s_add[p_next_id]);
       end
       always_ff @(posedge clk_i or negedge rstn_i)  // reset, as pe_act is
         if (!rstn_i) pe_add <= 1'b0;
         else if (p_accept || p_null) pe_add <= set_add[p_next_id];
-      assign g_add_zpo = g_add_w.out_zero_point;
+      assign g_add_zpo = sienna_fmt_pkg::ap_out_zero_point(g_add_w);
     end else begin : G_NO_ADD_SETS
       assign g_add_w    = '0;
       assign g_add_zpo  = '0;
@@ -1272,15 +1272,14 @@ module sienna_pipe #(
     end
     for (genvar k = 0; k < NUM_LANES; k++) begin : G_LANE_PAR
       assign g_lane[k]  = ge_entry[lane_ent[k]];
-      assign g_zp[k]    = g_lane[k].zero_point;
-      assign g_mx[k]    = g_lane[k].in_rescale_mantissa;
-      assign g_shx[k]   = g_lane[k].in_rescale_shift;
-      assign g_mout[k]  = g_lane[k].selu_out_mantissa;
-      assign g_shout[k] = g_lane[k].selu_out_shift;
-      assign g_zout[k]  = g_lane[k].selu_out_zero_point;
+      assign g_zp[k]    = sienna_fmt_pkg::le_zero_point(g_lane[k]);
+      assign g_mx[k]    = sienna_fmt_pkg::le_in_rescale_mantissa(g_lane[k]);
+      assign g_shx[k]   = sienna_fmt_pkg::le_in_rescale_shift(g_lane[k]);
+      assign g_mout[k]  = sienna_fmt_pkg::le_selu_out_mantissa(g_lane[k]);
+      assign g_shout[k] = sienna_fmt_pkg::le_selu_out_shift(g_lane[k]);
+      assign g_zout[k]  = sienna_fmt_pkg::le_selu_out_zero_point(g_lane[k]);
       // the lane's input zero point: the ADD's zp_o after an ADD, else its requantize entry's (P-3)
-      assign g_par[k]   = '{in_rescale_mantissa: g_mx[k], in_rescale_shift: g_shx[k], in_zero_point: g_add ? g_add_zpo : g_zp[k],
-                            selu_out_mantissa: g_mout[k], selu_out_shift: g_shout[k], selu_out_zero_point: g_zout[k]};
+      assign g_par[k]   = sienna_fmt_pkg::lp_make(g_mx[k], g_shx[k], g_add ? g_add_zpo : g_zp[k], g_mout[k], g_shout[k], g_zout[k]);
       // D-5: a dropped value is the output zero point of the pooled column's activation (tanh, and every code the lane runs as tanh: 0).
       always_comb
         case (pe_act[p_lane_ent[k]])

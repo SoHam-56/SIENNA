@@ -35,6 +35,14 @@ SIM_TARGET = "vcs" if SIM == "vcs" else "verilator"
 # xsim's $error is "Error: <message>" with no quote; its two known false firings (sim_differences D6/D10, the bank-final assertions) are left out
 XSIM_FALSE = r"SystolicArray: read or release with no final set|ProcessingElement: bank \d+ released before its set was final"
 FIRED = re.compile(r'Assertion failed|%Error|%Fatal|\[FATAL\]|\[FAIL\]|^(?:Error|Fatal): "|^Error-\[|: started at .* failed at|^(?:Error|Fatal): (?!"|' + XSIM_FALSE + ')', re.M)  # Verilator's and VCS's forms
+LICENSE = re.compile(r"(?i)failed to obtain license|cannot connect to the license server|license server[^\n]*(?:down|refus|unavailable)")
+
+
+def sim_exit_reason(tag: str, rc: int, text: str) -> str:
+    """A simulator that returned without the bench's summary line (and fired nothing): said as that, naming a license refusal when the text has one,
+    so it is not mistaken for a bench check that did not run (host 2754772: 20 points refused a VCS license read as missing coefficient checks)."""
+    m = LICENSE.search(text)
+    return f"{tag}: the simulator exited (status {rc}) without the bench's output" + (f": license refused ({m.group(0).strip()})" if m else "")
 sys.path.insert(0, ROOT)
 sys.path.append(os.path.join(ROOT, "GPNAE", "scripts"))  # appended: the submodules have their own regression.py, which must not shadow ours
 sys.path.append(os.path.join(ROOT, "SystolicMesh", "scripts"))
@@ -1768,6 +1776,8 @@ class RtlLayer:
             os.remove(cf)
             os.remove(cf + ".img")
         self.first_Y = None
+        if FIRED.search(r.stdout + r.stderr) is None and not re.search(r"\[LAYER\] sets=", r.stdout):
+            raise RuntimeError(sim_exit_reason(tag, r.returncode, r.stdout + r.stderr))
         if FIRED.search(r.stdout + r.stderr) is None:  # a count with an x or z fails the layer by name (a ValueError its callers report)
             for pat, what in ((rf"\[LAYER\] sets=\S+ outputs=\S+ cycles=({fourstate.DEC})", "cycle count"), (rf"\[LAYER\] sets=({fourstate.DEC})", "set count")):
                 try:

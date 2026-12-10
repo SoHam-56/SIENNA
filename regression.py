@@ -1704,6 +1704,10 @@ def _parse_log(raw: str, test: str = "-") -> dict:
         cyc = ex(rf"asserted @ \d+\s+\(({D}) cycles\)", "cycle count")
     except fourstate.Unknown as e:
         return {"status": "FAIL", "total": 0, "exact": 0, "tol": 0, "failed": 1, "cyc": 0, "fired": fourstate.fail_line(e)}
+    if tot == 0 and "COEF IMAGE" not in raw:  # no totals and no check line: the simulator returned before the bench ran (a license refusal on VCS)
+        lic = mr.LICENSE.search(raw)
+        return {"status": "FAIL", "total": 0, "exact": 0, "tol": 0, "failed": 1, "cyc": 0,
+                "fired": f"FAIL: the simulator produced no bench output in test {test}" + (f" (license refused: {lic.group(0).strip()})" if lic else "")}
     if not re.search(r"COEF IMAGE : checks [1-9]\d*\s+differ \d+", raw):  # the lanes' coefficient-image check must have run
         return {"status": "FAIL", "total": tot, "exact": exact, "tol": tol, "failed": max(fail, 1), "cyc": cyc,
                 "fired": f"FAIL: no coefficient-image check in test {test}"}
@@ -5392,6 +5396,18 @@ def test_assertion_without_error_prefix_fails():
 def test_error_line_fails():
     r = reg._parse_log(LOG_CLEAN + "%Error: TB_sienna.sv:12: some runtime error\n")
     assert r["status"] == "ASSERT", r
+
+
+@selftest
+def test_no_bench_output_is_named():
+    """A simulator that returned before the bench ran is said as that, and a license refusal by name, not as a missing coefficient check."""
+    lic = "Chronologic VCS simulator copyright\n Failed to obtain license 'VCSRuntime_Net'\nNote: Use +vcs+lic+wait to wait for a license\n"
+    r = reg._parse_log(lic, "t27")
+    assert r["status"] == "FAIL" and "no bench output in test t27" in r["fired"] and "license refused" in r["fired"], r
+    r = reg._parse_log("", "t0")
+    assert r["status"] == "FAIL" and r["fired"] == "FAIL: the simulator produced no bench output in test t0", r
+    assert reg.mr.sim_exit_reason("L00", 255, lic).endswith("license refused (Failed to obtain license)"), reg.mr.sim_exit_reason("L00", 255, lic)
+    assert reg.mr.sim_exit_reason("L00", 1, "") == "L00: the simulator exited (status 1) without the bench's output"
 
 
 @selftest

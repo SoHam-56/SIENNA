@@ -187,6 +187,18 @@ if {$step eq "bd"} {
 # ---------------------------------------------------------------------------------------------------------------------------------
 # bit: synthesis, implementation, bitstream; the .bit and .hwh under one name, as pynq's Overlay wants them.
 generate_target all $bd_file
+# SYNTH_STRATEGY / IMPL_STRATEGY (environment, optional): Vivado run strategies, e.g. Flow_PerfOptimized_high and
+# Performance_ExplorePostRoutePhysOpt for speed. The synthesis strategy goes on every synthesis run, the IPs' out-of-context runs
+# included (the SIENNA core is synthesized in its own, sienna_bd_sienna_0_0_synth_1); unset keeps Vivado's defaults.
+if {[info exists ::env(SYNTH_STRATEGY)] && $::env(SYNTH_STRATEGY) ne ""} {
+  create_ip_run [get_files $bd_file]
+  foreach r [get_runs -filter {IS_SYNTHESIS}] { set_property strategy $::env(SYNTH_STRATEGY) $r }
+  puts "== synthesis strategy $::env(SYNTH_STRATEGY) on [llength [get_runs -filter {IS_SYNTHESIS}]] runs"
+}
+if {[info exists ::env(IMPL_STRATEGY)] && $::env(IMPL_STRATEGY) ne ""} {
+  set_property strategy $::env(IMPL_STRATEGY) [get_runs impl_1]
+  puts "== implementation strategy $::env(IMPL_STRATEGY)"
+}
 launch_runs synth_1 -jobs $JOBS
 wait_on_run synth_1
 if {[get_property PROGRESS [get_runs synth_1]] ne "100%"} { error "synthesis failed: see $prj/sienna.runs/synth_1/runme.log" }

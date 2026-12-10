@@ -423,6 +423,11 @@ class PynqLayer:
         self.words += sum(len(p["a"]) + len(p["w"]) for p in parts if p) // max(1, g.dw // 8)
         return Y[:M, :C], sets, cyc
 
+    def exact(self, job):
+        """A float job's bit-exact output words (model_runner.check_layer's gate): RtlLayer.exact's model of the same streams (format_layer),
+        which needs only N, T and the format. int8 jobs are judged by board_gates instead (execute_int8 does not call this)."""
+        return mr.RtlLayer.exact(self, job)
+
     def run_job(self, job, tag=""):
         if job.get("coef") is not None:
             self.load_coef_once(job["coef"])

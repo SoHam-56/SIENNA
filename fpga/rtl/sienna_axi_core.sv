@@ -106,8 +106,10 @@ module sienna_axi_core #(
   localparam int BIAS_BITS  = N * ACC_DATA_WIDTH + N * SCALE_W;
   localparam int BIAS_BEATS = (BIAS_BITS + AXIS_W - 1) / AXIS_W;
   localparam int RCW        = $clog2(N + 1);  // row credits: a set's N in one cycle
-  localparam int WPB        = AXIS_W / DW;    // result words (lanes) per beat
-  localparam int GROUPS     = NUM_LANES / WPB;
+  localparam int WPB        = AXIS_W / DW;    // result words per beat
+  localparam int LPB        = (NUM_LANES < WPB) ? NUM_LANES : WPB;  // lanes in a beat
+  localparam int RPB        = WPB / LPB;      // words per lane in a beat: R consecutive words of every lane when there are fewer lanes than words
+  localparam int GROUPS     = NUM_LANES / LPB;
   localparam int OAW        = $clog2(OUT_DEPTH);
 `ifdef FMT_INT8
   localparam logic [7:0] FMT_CODE = 8'd2;
@@ -119,8 +121,8 @@ module sienna_axi_core #(
 
   if (AXIS_W != N * DW) begin : G_BAD_AXIS_W
     $fatal(1, "sienna_axi_core: AXIS_W %0d must be one row, N * DATA_WIDTH = %0d", AXIS_W, N * DW);
-  end else if (NUM_LANES % WPB != 0) begin : G_BAD_LANES
-    $fatal(1, "sienna_axi_core: NUM_LANES %0d must be a multiple of the %0d words in a result beat", NUM_LANES, WPB);
+  end else if (NUM_LANES % WPB != 0 && WPB % NUM_LANES != 0) begin : G_BAD_LANES
+    $fatal(1, "sienna_axi_core: NUM_LANES %0d must be a multiple or a divisor of the %0d words in a result beat", NUM_LANES, WPB);
   end else if (OUT_DEPTH > OUT_MAX || (1 << OAW) != OUT_DEPTH) begin : G_BAD_DEPTH
     $fatal(1, "sienna_axi_core: OUT_DEPTH %0d must be a power of two, at most OUT_MAX %0d", OUT_DEPTH, OUT_MAX);
   end else if (CFG_WORDS > 64) begin : G_BAD_CFG
@@ -299,9 +301,10 @@ module sienna_axi_core #(
   end
 
   // ---------------------------------------------------------------------------------------------------------------------------------
-  // Results: a FIFO per lane, its slots credited back one per cycle; a beat when all of its group's lanes hold a word.
-  logic [NUM_LANES-1:0] lane_ne;
-  logic [NUM_LANES-1:0][DW-1:0] lane_head;
+  // Results: a FIFO per lane, its slots credited back one per cycle; a beat when all of its group's lanes hold RPB words. The stream
+  // order is the same for every RPB: beat word i is lane (group * LPB + i % LPB)'s word i / LPB from its head.
+  logic [NUM_LANES-1:0] lane_ne;  // the lane holds RPB words
+  logic [NUM_LANES-1:0][RPB-1:0][DW-1:0] lane_head;
   logic [NUM_LANES-1:0] lane_pop;
   logic [$clog2(GROUPS + 1)-1:0] grp;
   logic beat_go;
@@ -311,8 +314,14 @@ module sienna_axi_core #(
     logic [OAW:0] wp, rp;
     logic [OAW:0] owed;  // slots freed or never advertised, not yet credited
     logic cr;
-    assign lane_ne[l]   = wp != rp;
-    assign lane_head[l] = mem[rp[OAW-1:0]];
+    logic [OAW:0] cnt;
+    assign cnt        = wp - rp;
+    assign lane_ne[l] = cnt >= (OAW + 1)'(RPB);
+    for (genvar r = 0; r < RPB; r++) begin : G_HEAD
+      logic [OAW-1:0] ra;  // wraps with the FIFO
+      assign ra              = rp[OAW-1:0] + OAW'(r);
+      assign lane_head[l][r] = mem[ra];
+    end
     assign out_lnk[l].credit = cr;
     always_ff @(posedge aclk)
       if (out_lnk[l].put) mem[wp[OAW-1:0]] <= out_lnk[l].data;
@@ -324,9 +333,9 @@ module sienna_axi_core #(
         cr   <= 1'b0;
       end else begin
         wp   <= wp + (OAW + 1)'(out_lnk[l].put);
-        rp   <= rp + (OAW + 1)'(lane_pop[l]);
+        rp   <= rp + (lane_pop[l] ? (OAW + 1)'(RPB) : '0);
         cr   <= owed != 0;
-        owed <= owed - (OAW + 1)'(owed != 0) + (OAW + 1)'(lane_pop[l]);
+        owed <= owed - (OAW + 1)'(owed != 0) + (lane_pop[l] ? (OAW + 1)'(RPB) : '0);
       end
   end
 
@@ -339,8 +348,8 @@ module sienna_axi_core #(
     logic [GROUPS-1:0][DW-1:0] w_g;  // word i of each group's beat
     logic [GROUPS-1:0] ne_g;
     for (genvar q = 0; q < GROUPS; q++) begin : G_GRP
-      assign w_g[q]  = lane_head[q * WPB + i];
-      assign ne_g[q] = lane_ne[q * WPB + i];
+      assign w_g[q]  = lane_head[q * LPB + i % LPB][i / LPB];
+      assign ne_g[q] = lane_ne[q * LPB + i % LPB];
     end
     if (GROUPS == 1) begin : G_ONE
       assign beat_words[i] = w_g[0];
@@ -353,7 +362,7 @@ module sienna_axi_core #(
   assign grp_full = &beat_ne;
   assign beat_go = grp_full && (!m_axis_out_tvalid || m_axis_out_tready);
   for (genvar l = 0; l < NUM_LANES; l++) begin : G_POP
-    assign lane_pop[l] = beat_go && (GROUPS == 1 || int'(grp) == l / WPB);
+    assign lane_pop[l] = beat_go && (GROUPS == 1 || int'(grp) == l / LPB);
   end
   assign m_axis_out_tkeep = '1;
   always_ff @(posedge aclk or negedge rstn)

@@ -34,7 +34,8 @@ for sub in GPNAE SystolicMesh; do
   cp "$ROOT/$AL/src/fmt/sienna_fmt_pkg.sv" "$S/$AL/src/fmt/"
 done
 for f in ad01_int8.tflite normal_id_01_00000000_hist_librosa.bin NOTICE LICENSE-Apache-2.0.md; do cp "$ROOT/models/$f" "$S/models/"; done
-cp "$HERE/sienna_pynq.py" "$HERE/SIENNA_demo.ipynb" "$S/fpga/sw/"
+cp "${DRIVER_DIR:-$HERE}/sienna_pynq.py" "$HERE/SIENNA_demo.ipynb" "$S/fpga/sw/"  # DRIVER_DIR: another kit's driver, for a bitstream whose VERSION this copy does not know
+for f in sienna_live.py SIENNA_live.ipynb; do [ -f "${DRIVER_DIR:-$HERE}/$f" ] && cp "${DRIVER_DIR:-$HERE}/$f" "$S/fpga/sw/"; done  # the live monitor
 cp "$FPGA/RUN_SHEET.md" "$S/"
 
 if [ -n "$OVL" ]; then

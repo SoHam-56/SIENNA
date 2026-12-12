@@ -433,6 +433,7 @@ module sienna_top #(
       logic [SW-1:0] set_copy;
       logic pq, pq_turn, pq_after_last, pq_short;  // a put and its terms, registered: a host may drive its puts at the edge
       logic [SW-1:0] pq_copy;
+      logic [SW-1:0] pq_sel;  // the turn at the put, for a_put_on_turn's message (no $past in an action block: xsim 43-4463, D4)
       logic pq_region;
       logic dq, dq_short;  // at drain, a fill with sets put must have reached every copy's marked set
       logic [COPIES-1:0] dq_marked;
@@ -505,13 +506,14 @@ module sienna_top #(
             end
       // A put and its terms, registered: a host may drive its puts at the edge.
       always_ff @(posedge clk_i or negedge rstn_i)
-        if (!rstn_i) {pq, pq_turn, pq_after_last, pq_short, pq_copy, pq_region} <= '0;
+        if (!rstn_i) {pq, pq_turn, pq_after_last, pq_short, pq_copy, pq_region, pq_sel} <= '0;
         else begin
           pq            <= any_put;
           pq_turn       <= (put == (COPIES'(1) << sel));
           pq_after_last <= set_cached && (!f_open[set_region] || f_marked[set_region][set_copy]);
           pq_short      <= 1'b0;
           pq_copy       <= set_copy;
+          pq_sel        <= sel;
           pq_region     <= set_region;
           // Another kind of set while a fill has reached only some copies with their marked sets: those copies' regions never close.
           for (int r = 0; r < 2; r++)
@@ -522,7 +524,7 @@ module sienna_top #(
         end
       a_put_on_turn: assert property (@(posedge clk_i) disable iff (!rstn_i) pq |-> pq_turn)
         else $error("sienna_top: a put to a copy whose turn it is not (copy %0d put, turn %0d): its rows went to the copy whose turn it was",
-                    pq_copy, $past(sel));
+                    pq_copy, pq_sel);
       a_wc_after_last: assert property (@(posedge clk_i) disable iff (!rstn_i) pq |-> !pq_after_last)
         else $error("sienna_top: copy %0d took a cached set of region %0d after its marked one, or with no fill open: its region may be refilled under it",
                     pq_copy, pq_region);

@@ -12,8 +12,11 @@
 //      +1 link as a vector per column, tagged by the column's order.
 // Links pair by order (each side walks the same columns in the same canonical order), never by timing, so stalls cannot reorder them.
 // Folds keep the earlier element on ties (the reference's strict greater, raster order inside the window): the upstream partial is the
-// earlier operand. A lane emits the windows it owns (the lane holding the window's last element) in raster order: a result buffer by
-// rank and an emitter that waits for the next rank. That order is the lane's output order; the consumers reorder by it.
+// earlier operand. A lane emits the windows it owns (the lane holding the window's last element) in the order they complete, which the
+// geometry fixes (no data or stall changes it): a result buffer by rank and an emitter that waits for the next rank. Block lanes: raster
+// order. Row lanes: V's order, the windows whose column span lies in the lane (column order), then those whose span began in an earlier
+// lane (their partial comes over the +1 link last, column order), each column's window rows in order; in raster order a lane held its
+// finished windows until the first, a head, was in. That order is the lane's output order; the consumers reorder by it.
 // One set at a time: start_i while idle_o reads a full set; done_o pulses when every window is out.
 module pool_stream #(
     parameter int N           = 8,
@@ -288,6 +291,8 @@ module pool_stream #(
     localparam int CB   = oc_end_in(CLO, CHI, 1);
     localparam int MO   = (OA < 0 || CA < 0 || !ACT) ? 0 : (OB - OA + 1) * (CB - CA + 1);  // windows owned
     localparam int NCOL = CB - CA + 1;
+    localparam int NROW = OB - OA + 1;
+    localparam int NHO  = ROWL ? c_count(FC, LC, 1) : 0;  // row lanes: the owned columns whose span began in an earlier lane (the first NHO)
 
     // ── the reader: the used words in order ──
     logic          rd_on, stall;
@@ -396,8 +401,9 @@ module pool_stream #(
     logic [$clog2(QD+1)-1:0]               cq_room;
     ps_mq #(.W(MW + DATA_WIDTH), .NP(NCP), .D(QD)) CQ (.clk_i(clk_i), .rstn_i(rstn_i), .clear_i(go), .push_i(cp_v), .data_i(cp_d),
                                                       .pop_i(cq_pop), .valid_o(cq_v), .head_o(cq_h), .room_o(cq_room));
-    function automatic logic [MW-1:0] rank_of(input int o, input int c);
-      return MW'((o - OA) * NCOL + (c - CA));
+    function automatic logic [MW-1:0] rank_of(input int o, input int c);  // the completion order (see the header)
+      if (!ROWL) return MW'((o - OA) * NCOL + (c - CA));
+      return MW'(((c - CA >= NHO) ? c - CA - NHO : NCOL - NHO + c - CA) * NROW + (o - OA));
     endfunction
 
     logic [MAXM-1:0]       rv;     // a rank's result is in the buffer

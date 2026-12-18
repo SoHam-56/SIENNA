@@ -181,7 +181,9 @@ def out_order(W: int, lanes: int, N: int, identity: bool, packed: bool = False, 
     each pooling lane passes its own GPNAE lane's block (sienna_pipe's per-lane activation banks): lane w // PER, word w % PER, or for a
     packed set lane (row // PER) * N + col, word row % PER (sienna_pipe's am_entry). With any other pool (pool = (ph, pw, pad[, sr, sc]),
     the stride the pool's unless given, on the N x N image) pool_stream's order (C14b): the lane holding the window's last in-image element
-    (element r * N + c of the row-major image, lane element // PER), its windows in raster order. TB_sienna's tb_out_win is the inverse."""
+    (element r * N + c of the row-major image, lane element // PER), its windows in completion order (pool_stream's rank_of): a lane of
+    whole rows in raster order, a lane a part of a row the windows whose first column is in the lane, then those whose first column is in an
+    earlier lane, each by column, then window row. TB_sienna's tb_out_win is the inverse."""
     w = np.arange(W)
     per = N * N // lanes
     if not identity:
@@ -195,11 +197,13 @@ def out_order(W: int, lanes: int, N: int, identity: bool, packed: bool = False, 
         lr = np.minimum((w // ow) * sr - pad + ph - 1, N - 1)
         lc = np.minimum((w % ow) * sc - pad + pw - 1, N - 1)
         lane = (lr * N + lc) // per
+        fc = np.maximum((w % ow) * sc - pad, 0)
+        head = (per <= N) & ((lr * N + fc) // per < lane)
+        key = [(int(w[i] // ow), int(w[i] % ow)) if per > N else (bool(head[i]), int(w[i] % ow), int(w[i] // ow)) for i in range(W)]
         j = np.zeros(W, dtype=np.int64)
-        seen = {}
-        for i in range(W):  # raster order: each lane's windows count up
-            j[i] = seen.get(int(lane[i]), 0)
-            seen[int(lane[i])] = j[i] + 1
+        for ln in np.unique(lane):
+            mine = sorted(np.flatnonzero(lane == ln), key=lambda i: key[i])
+            j[mine] = np.arange(len(mine))
         return lane, j
     if packed:
         r, c = w // N, w % N
@@ -4259,7 +4263,8 @@ def pkg_guard(pkg: str, *args) -> tuple:
 @selftest
 def test_pool_stream_order():
     """out_order for a pool other than the identity is pool_stream's (C14b): each window on the lane holding the last in-image element its
-    raster fold visits, each lane's windows in raster order; checked against that walk, element by element, over shapes and lane counts."""
+    raster fold visits; a lane of whole rows in raster order, a lane a part of a row its windows whose first visited element is in the lane,
+    then the rest, each by column, then window row; checked against that walk, element by element, over shapes and lane counts."""
     for N, lanes in ((8, 2), (8, 8), (8, 32), (16, 4), (16, 64), (32, 128)):
         for ph, pw, pad in ((2, 2, 1), (2, 2, 0), (3, 3, 1), (1, 1, 0), (3, 2, 1)):
             if pad >= ph or pad >= pw:
@@ -4268,17 +4273,21 @@ def test_pool_stream_order():
             W = oh * ow
             ident = reg.identity_pool(ph, pw, pad)
             ol, oj = reg.out_order(W, lanes, N, ident, False, (ph, pw, pad))
-            want, nxt = [], {}
+            owned = {}
             for w in range(W):
-                last = None
+                seen = []
                 for pr in range(ph):
                     for pc in range(pw):
                         r, c = (w // ow) * ph + pr - pad, (w % ow) * pw + pc - pad
                         if 0 <= r < N and 0 <= c < N:
-                            last = r * N + c
-                lane = last // per
-                want.append((lane, nxt.get(lane, 0)))
-                nxt[lane] = nxt.get(lane, 0) + 1
+                            seen.append(r * N + c)
+                lane = seen[-1] // per
+                head = per <= N and min(e for e in seen if e // N == seen[-1] // N) // per < lane  # the last row's first element
+                owned.setdefault(lane, []).append(((w // ow, w % ow) if per > N else (head, w % ow, w // ow), w))
+            want = [None] * W
+            for lane, ws in owned.items():
+                for j, (_, w) in enumerate(sorted(ws)):
+                    want[w] = (lane, j)
             got = list(zip(ol.tolist(), oj.tolist()))
             assert got == want, (N, lanes, ph, pw, pad, [i for i in range(W) if got[i] != want[i]][:5])
             assert sorted(got) == sorted(set(got)), (N, lanes, ph, pw, pad)  # no (lane, word) twice

@@ -25,18 +25,29 @@ module TB_sienna #(
   localparam bit TB_IDENTITY_POOL = (POOL_H == 1) && (POOL_W == 1) && (STRIDE_ROWS == 1) && (STRIDE_COLS == 1) && (PADDING == 0);
   localparam int TB_POOL_OR = (IN_ROWS + 2 * PADDING - POOL_H) / STRIDE_ROWS + 1;
   localparam int TB_POOL_OC = (IN_COLS + 2 * PADDING - POOL_W) / STRIDE_COLS + 1;
-  int tb_pool_win[NUM_LANES][$];  // pool_stream's order: lane l's j-th window
+  int tb_pool_win[NUM_LANES][$];  // pool_stream's order (its rank_of): lane l's j-th window
+  // Block lanes (whole rows) in raster order; row lanes (a part of a row) the windows whose first column is in the lane, then those whose
+  // first column is in an earlier lane (heads), each by column, then window row: three passes in that order.
   initial
-    if (!TB_IDENTITY_POOL)
-      for (int o = 0; o < TB_POOL_OR; o++)
-        for (int c = 0; c < TB_POOL_OC; c++) begin
-          automatic int lr, lc;
-          lr = o * STRIDE_ROWS - PADDING + POOL_H - 1;
-          lc = c * STRIDE_COLS - PADDING + POOL_W - 1;
-          if (lr > IN_ROWS - 1) lr = IN_ROWS - 1;
-          if (lc > IN_COLS - 1) lc = IN_COLS - 1;
-          tb_pool_win[(lr * IN_COLS + lc) / (N * N / NUM_LANES)].push_back(o * TB_POOL_OC + c);
-        end
+    if (!TB_IDENTITY_POOL) begin
+      automatic int per = N * N / NUM_LANES;
+      automatic bit rowl = per <= IN_COLS;
+      for (int pass = 0; pass < (rowl ? 2 : 1); pass++)
+        for (int a = 0; a < (rowl ? TB_POOL_OC : TB_POOL_OR); a++)
+          for (int b = 0; b < (rowl ? TB_POOL_OR : TB_POOL_OC); b++) begin
+            automatic int o, c, lr, lc, fc, ln;
+            o  = rowl ? b : a;
+            c  = rowl ? a : b;
+            lr = o * STRIDE_ROWS - PADDING + POOL_H - 1;
+            lc = c * STRIDE_COLS - PADDING + POOL_W - 1;
+            fc = c * STRIDE_COLS - PADDING;
+            if (lr > IN_ROWS - 1) lr = IN_ROWS - 1;
+            if (lc > IN_COLS - 1) lc = IN_COLS - 1;
+            if (fc < 0) fc = 0;
+            ln = (lr * IN_COLS + lc) / per;
+            if (!rowl || (((lr * IN_COLS + fc) / per < ln) == (pass == 1))) tb_pool_win[ln].push_back(o * TB_POOL_OC + c);
+          end
+    end
   function automatic int tb_out_win(input int l, input int j, input bit pk);
     automatic int per = N * N / NUM_LANES;
     if (!TB_IDENTITY_POOL) return (j < tb_pool_win[l].size()) ? tb_pool_win[l][j] : 1 << 30;  // past any set: the capture reports it

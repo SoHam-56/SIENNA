@@ -3,7 +3,9 @@
 
 The reference is sienna_top's pooling rule generalised to any stride: a fold from the format's lowest value over the window's positions in
 raster order with a strict greater (positions outside the image hold the lowest value), as regression.py's _maxpool_bits. A window's
-owner is the lane holding its last in-image element; a lane emits its windows in raster order.
+owner is the lane holding its last in-image element; a lane emits its windows in completion order (pool_stream's rank_of): block lanes
+(a lane of whole rows) in raster order; row lanes (a lane a part of a row) the windows whose first column is in the lane, then those whose
+first column is in an earlier lane, each by column, then window row.
 
 usage: pool_stream_vectors.py OUTDIR FMT N LANES IN_COLS PH PW SR SC PAD SEED
 writes OUTDIR/img.mem (N^2 words, row-major), OUTDIR/exp.mem (each lane's windows, lane after lane), OUTDIR/cnt.mem (windows per lane).
@@ -69,18 +71,24 @@ def main(argv):
     for orr in range(OR):
         for oc in range(OC):
             run = lowest
-            last = None
+            last = first = None
             for pr in range(PH):
                 for pc in range(PW):
                     r, c = orr * SR - PAD + pr, oc * SC - PAD + pc
                     if 0 <= r < IN_R and 0 <= c < IN_C:
                         v = img[r * IN_C + c]
                         last = r * IN_C + c
+                        if first is None or c < first % IN_C:
+                            first = r * IN_C + c
                     else:
                         v = lowest
                     if greater(v, run, fmt):
                         run = v
-            lanes[last // PER].append(run)
+            ln = last // PER
+            # the window's first column in its last row: in an earlier lane, it is a head
+            head = PER <= IN_C and ((last // IN_C) * IN_C + first % IN_C) // PER < ln
+            lanes[ln].append(((orr, oc) if PER > IN_C else (head, oc, orr), run))
+    lanes = [[v for _, v in sorted(ln, key=lambda t: t[0])] for ln in lanes]
     os.makedirs(out, exist_ok=True)
     hw = w // 4
     with open(os.path.join(out, "img.mem"), "w") as f:

@@ -3127,15 +3127,22 @@ def lane_params() -> tuple:
     return int(k.group(1)), int(t.group(1))
 
 
+def lane_overlap() -> bool:
+    """The lane overlaps its groups (#3a-2: the two-bank barrel_mac, whose drain_o the lane's read-out follows)."""
+    return bool(re.search(r"\bdrain_o\b", open(os.path.join(ROOT, "GPNAE", "src", "mac", "barrel_mac.sv")).read()))
+
+
 GROUP_K = TAIL_CTX = None  # gpnae's K and TAIL_CONTEXTS; perf_init() parses them
+LANE_OVERLAP = False  # perf_init() sets it from the RTL
 
 
 def perf_init() -> None:
     """Parses the RTL's unit latencies and lane parameters for the perf model; at perf's entry, not at import, so an unparsable RTL fails only perf."""
-    global UNIT_LAT, FX_LAT, REQ_LAT, QADD_LAT, MUL_LAT, ADD_LAT, GROUP_K, TAIL_CTX
+    global UNIT_LAT, FX_LAT, REQ_LAT, QADD_LAT, MUL_LAT, ADD_LAT, GROUP_K, TAIL_CTX, LANE_OVERLAP
     UNIT_LAT, FX_LAT, REQ_LAT, QADD_LAT = rtl_lat()
     MUL_LAT, ADD_LAT = UNIT_LAT["fp32"]
     GROUP_K, TAIL_CTX = lane_params()
+    LANE_OVERLAP = lane_overlap()
 
 
 def lane_inputs(k: int, P: dict, collapse: bool) -> list:
@@ -3172,6 +3179,85 @@ def tail_ops(tier: int = 0) -> int:
 
 
 def lane_cycles(xs: list, act: str, s: int, group: int = None) -> int:
+    """Cycle of a lane's last result put, its first capture at s: lane_cycles_overlap on the overlapped lane (#3a-2), else one group at a
+    time (lane_cycles_serial)."""
+    return (lane_cycles_overlap if LANE_OVERLAP else lane_cycles_serial)(xs, act, s, group)
+
+
+def group_ready(kd: list, act: str, b: int, L: dict) -> tuple:
+    """A group's post results: each element's ready cycle and its emit start, its back taking it at b (the one-group lane's mac_done).
+    bf16's tail elements are -1 here (lane_cycles_* place them)."""
+    K = gpnae_model
+    n = len(kd)
+    exp = any(k == K.K_EXP for k in kd)
+    e0 = b + n + 1 + ((L["AL"] + 2) + n if exp else 0)  # the emit, after the post issues (and fp32's second pass)
+    ready = []
+    for i, k in enumerate(kd):
+        iss = b + 1 + i
+        if FMT == "int8":
+            ready.append(iss + 1 + L["ML"] + L["RQ"] + 1 if act == "selu" else iss + 2)
+        elif k in (K.K_PASS, K.K_SAT):
+            ready.append(iss + 2)
+        elif k == K.K_REFL:
+            ready.append(iss + L["AL"] + 2)
+        elif k == K.K_EXP:
+            ready.append(b + n + L["AL"] + 3 + i + L["ML"] + 2)
+        elif k == K.K_TAIL:
+            ready.append(-1)
+        else:
+            ready.append(iss + L["ML"] + 2)
+    return ready, e0
+
+
+def lane_cycles_overlap(xs: list, act: str, s: int, group: int = None) -> int:
+    """The overlapped lane (gpnae #3a-2): a group's capture loads the MAC's free bank while the group before runs; the MAC runs a group once
+    the one before drains (barrel_mac: go = max(start, drain)), and drains it only with its read-out free; the back (post, emit) takes the
+    oldest group from its done; two groups hold the lane's buffer halves, so a capture starts only once the group two back has emitted.
+    Per group, with n words, R rounds and the input stage ACT_IN: start t0 = s + n + 2 + ACT_IN, drain at go + R max(n, LOOP + 1) + LOOP + 2,
+    done n + 1 after the drain, the next capture (s) a cycle after the front is let go."""
+    L = lane_lat(FMT)
+    kinds, rounds = lane_kinds(xs, act)
+    K = gpnae_model
+    G = group or GROUP_K
+    free, last = [-1] * TAIL_CTX, -1  # the tail is shared by the groups in flight
+    dr_prev, n_prev = None, 0  # the group before's drain and size
+    e_hist = []  # each group's last emit cycle
+    e = s
+    for gi, g in enumerate(range(0, len(xs), G)):
+        kd, rd = kinds[g:g + G], rounds[g:g + G]
+        n, R = len(kd), max(rd)
+        t0 = s + n + 2 + L["ACT_IN"]
+        go = t0 if dr_prev is None else max(t0, dr_prev)
+        dr = go + R * max(n, L["LOOP"] + 1) + L["LOOP"] + 2
+        if dr_prev is not None:
+            dr = max(dr, dr_prev + n_prev)  # the read-out of the group before is free (its last result this cycle)
+        d = dr + n + 1  # mac_done
+        b = d if not e_hist else max(d, e_hist[-1] + 1)  # the back is free the cycle after the last group's last emit
+        ready, e0 = group_ready(kd, act, b, L)
+        if FMT == "bf16":
+            for i, k in enumerate(kd):
+                if k == K.K_TAIL:
+                    c = free.index(min(free))
+                    t_s = max(s + 3 + i + L["ACT_IN"] + 1, last + 1, free[c])
+                    free[c], last, ready[i] = t_s + tail_ops() + 2, t_s, t_s + tail_ops() + 3
+        e = e0 - 1
+        for r in ready:
+            e = max(e + 1, r)
+        e_hist.append(e)
+        # The front's next start: past this start (and, held, its go), the MAC bank of the group before read out, the half of the group
+        # before emitted.
+        held = dr_prev is not None and t0 <= dr_prev
+        c = max(t0 + 1, (go + 1) if held else t0 + 1)
+        if dr_prev is not None:
+            c = max(c, dr_prev + n_prev + 1)
+        if len(e_hist) >= 2:
+            c = max(c, e_hist[-2] + 1)
+        s = c + 1
+        dr_prev, n_prev = dr, n
+    return e + 1
+
+
+def lane_cycles_serial(xs: list, act: str, s: int, group: int = None) -> int:
     """Cycle of a lane's last result put, its first G_CAP at s: groups of group words (default GROUP_K) run capture (each into the input
     stage), the MAC, the post issues and emit in turn; per group the MAC runs its highest element's rounds."""
     L = lane_lat(FMT)
@@ -6188,6 +6274,18 @@ def test_perf_stage_limit():  # the limit is the largest steady-state own cost; 
     assert pa.stage_costs(a)["mesh"] == 30  # the sets queue for the mesh: its interval counts
     xs = [0.5] * 40
     assert pa.lane_cycles(xs, "sigmoid", 7) == pa.lane_cycles(xs, "sigmoid", 7, pa.GROUP_K)  # the default group is K
+
+
+@perf_selftest
+def test_lane_overlap_model():  # #3a-2: one group costs what the serial lane did; groups in flight never cost more, and int8 SELU gains ~1.9x
+    xs = [-1.5 + 3.0 * ((i * 37) % 101) / 100.0 for i in range(1024)]
+    for act in ("selu", "tanh", "sigmoid"):
+        assert pa.lane_cycles_overlap(xs[:32], act, 7) == pa.lane_cycles_serial(xs[:32], act, 7)
+        for w in (33, 64, 100, 1024):
+            assert pa.lane_cycles_overlap(xs[:w], act, 7) <= pa.lane_cycles_serial(xs[:w], act, 7), (act, w)
+    if pa.FMT == "int8":
+        a, b = pa.lane_cycles_serial(xs, "selu", 0), pa.lane_cycles_overlap(xs, "selu", 0)
+        assert 1.8 < a / b < 2.16, (a, b)  # below the MAC-bound 2.16: a capture waits for the group two back to emit (two halves)
 
 
 @perf_selftest

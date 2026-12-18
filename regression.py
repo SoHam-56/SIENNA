@@ -3071,13 +3071,14 @@ def lane_join(per_lane: int, loop: int, k: int = 32, fifo: int = 32) -> int:
 def act_banks(n: int, lanes: int, host_words: int, rq_lat: int, loop: int = None) -> tuple:
     """sienna_top's ACT_BANKS default and the cycles a bank is held: the larger of max(2, ceil(H / I)), H = 2 N^2/lanes + rq_lat + 5 (fill,
     int8's requantize drain, pooling's copy, handshakes), I = max(N^2/host_words, N^2/lanes) + 3 (the fastest set interval), and
-    lane_join + 2 (the sets waiting to fill a barrel group, one being fed, one with pooling), 2 lane_join + 2 where sets join (the next
-    group's sets queue while one runs: no refill wait); loop is the lane's Horner step latency (None: the hold term alone)."""
+    lane_join + 2 (the sets waiting to fill a barrel group, one being fed, one with pooling), 3 lane_join + 2 where sets join (groups of
+    lane_join sets, two in the overlapped lane, the third's queueing: no refill wait, C13); loop is the lane's Horner step latency (None:
+    the hold term alone)."""
     per_lane = n * n // lanes
     hold = 2 * per_lane + rq_lat + 5
     interval = max(n * n // host_words, per_lane) + 3
     j = 0 if loop is None else lane_join(per_lane, loop)
-    return max(2, -(-hold // interval), 0 if loop is None else (2 * j + 2 if j > 1 else j + 2)), hold
+    return max(2, -(-hold // interval), 0 if loop is None else (3 * j + 2 if j > 1 else j + 2)), hold
 
 
 def model(cfg: dict, collapse: bool = True, P: dict = None, words: int = None) -> dict:
@@ -3323,8 +3324,8 @@ def pool_dispatch(P: dict) -> int:
 
 
 def lane_group_sets(P: dict) -> int:
-    """Lane sets one barrel group takes with the lanes backlogged (#3a-1, lane_link's set mode): every lane set holds an activation bank
-    from its grant to pooling, so at most ACT_BANKS - 2 queue for a group (one bank pooling, one feeding), and at most K / n fit; 1 unless
+    """Lane sets one barrel group takes with the lanes backlogged (#3a-1, lane_link's set mode): JOIN (gpnae SET_MAX, C13), within the
+    ACT_BANKS - 2 that may queue (one bank pooling, one feeding) and the K / n that fit; 1 unless
     every streamed set may join the one before (the same pack entries, so the same functions, int8 params and packing). bf16 N8: 6 sets
     of 2 words a group, the probe's 12 words (2026-12-05)."""
     n, knobs = P["SRAM_DEPTH"] // P["NUM_LANES"], _tb_knobs()
@@ -3335,7 +3336,7 @@ def lane_group_sets(P: dict) -> int:
     if not all(key(_set_words(k, knobs, P["N"], FMT)) == k0 for k in range(1, P["NUM_SETS"])):
         return 1
     banks = act_banks(P["N"], P["NUM_LANES"], P["HOST_WORDS"], REQ_LAT if FMT == "int8" else 0, lane_lat(FMT)["LOOP"])[0]
-    return max(1, min(GROUP_K // n, banks - 2))
+    return max(1, min(GROUP_K // n, banks - 2, lane_join(n, lane_lat(FMT)["LOOP"])))  # gpnae SET_MAX = JOIN (C13)
 
 
 def lane_set_stage(act: str, P: dict, collapse: bool = True) -> tuple:
@@ -3349,6 +3350,18 @@ def lane_set_stage(act: str, P: dict, collapse: bool = True) -> tuple:
     g = lane_group_sets(P)
     words = g * n if n < GROUP_K else GROUP_K
     gap = 2
+    if LANE_OVERLAP:  # groups overlap in the lane (#3a-2): a group's steady cost is the interval between groups, not its own span
+        G = 8  # groups in the run; the marginal cost of the last G - 1
+        if FMT == "int8":
+            xs = [0.0] * (G * g * n)
+            return round((lane_cycles(xs, act, 0, words) - lane_cycles(xs[:g * n], act, 0, words)) / ((G - 1) * g), 1), g
+        ins = [lane_inputs(k, P, collapse) for k in range(S)]
+        whole = (S // g) * g
+        if whole < 2 * g:
+            raise RuntimeError("lane_set_stage: fewer than two whole groups of sets")
+        col = lambda L, a, b: [x for k in range(a, b) for x in ins[k][L * n:(L + 1) * n]]
+        span = max(lane_cycles(col(L, 0, whole), act, 0, words) - lane_cycles(col(L, 0, g), act, 0, words) for L in range(lanes))
+        return round(span / (whole - g), 1), g
     if FMT == "int8":  # data-free (lane_kinds): every group the same
         return round((lane_cycles([0.0] * (g * n), act, 0, words) + gap) / g, 1), g
     ins = [lane_inputs(k, P, collapse) for k in range(S)]
@@ -6300,7 +6313,7 @@ def test_act_banks():  # sienna_top's ACT_BANKS default over N 8-128 (32 lanes, 
     assert [lane_join(n * n // 32, loops["bf16"]) for n in (8, 16, 32, 64)] == [6, 2, 1, 1]  # LOOP 11
     assert [lane_join(n * n // 32, loops["int8"]) for n in (8, 16, 32, 64)] == [4, 1, 1, 1]  # LOOP 6
     banks = lambda f: [act_banks(n, 32, n, pa.REQ_LAT if f == "int8" else 0, loops[f])[0] for n in (8, 16, 32, 64, 128)]
-    assert (banks("fp32"), banks("bf16"), banks("int8")) == ([20, 8, 3, 3, 3], [14, 6, 3, 3, 3], [10, 3, 3, 3, 3])  # 2 JOIN + 2 where JOIN > 1, else JOIN + 2 (JOIN + 2 everywhere before 2026-12-05: [11, 5, 3...], [8, 4, 3...], [6, 3, 3...])
+    assert (banks("fp32"), banks("bf16"), banks("int8")) == ([29, 11, 3, 3, 3], [20, 8, 3, 3, 3], [14, 3, 3, 3, 3])  # 3 JOIN + 2 where JOIN > 1, else JOIN + 2 (C13, 2026-12-18; 2 JOIN + 2 from 2026-12-05: [20, 8, 3...], [14, 6, 3...], [10, 3, 3...]; JOIN + 2 before)
 
 
 @perf_selftest

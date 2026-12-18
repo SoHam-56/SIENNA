@@ -793,6 +793,7 @@ module sienna_pipe #(
           .OUT_CRW      (1),
           .SET_WORDS    (PER_LANE),
           .SET_JOIN     (JOIN),
+          .SET_MAX      (JOIN),  // a group takes JOIN sets, no more: the next groups' sets keep banks while it runs (C13)
           .EARLY_START  (LANE_STREAM)
       ) gpnae (
           .clk_i         (clk_i),

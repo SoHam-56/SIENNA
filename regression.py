@@ -1860,6 +1860,8 @@ def run_regression(N: int, T: int, target_test: str = None, lanes: int = 32, hos
     tests_to_run = [t for t in PIPELINE_TESTS if fmt_name in t.get("formats", tuple(FORMATS))]  # int8-only tests skip the floats
     if mr.COLLAPSE_K == 0:  # the collapse-k 0 mesh refuses packed sets (a_pack_collapsed), as the mesh regression skips them
         tests_to_run = [t for t in tests_to_run if not t.get("packed")]
+    if lanes % N != 0:  # sienna_top refuses packed sets unless N divides NUM_LANES (fewer lanes than N, as N64 with 32 lanes)
+        tests_to_run = [t for t in tests_to_run if not t.get("packed")]
 
     if target_test:
         tests_to_run = [t for t in tests_to_run if target_test in t["name"]]

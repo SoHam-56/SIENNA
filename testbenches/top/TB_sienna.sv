@@ -90,6 +90,7 @@ module TB_sienna #(
     logic [CONTROL_WIDTH-1:0] activation_function_i;
     logic res_hold_i, res_add_i;  // int8 residual: the set's hold and add flags and its ADD's words (apply_add)
     localparam int PER_LANE = SRAM_DEPTH / NUM_LANES;  // result beats per set
+    localparam int RES_IDLE = (PER_LANE > 32) ? 32 : PER_LANE;  // result credits an idle stage has granted: the set's, or the stream's first 32 (sienna_pipe L3_INIT)
 
     // The test's TB-only settings, read from test_knobs.mem at time 0 (written with its stimulus): no build depends on them, so one build runs every test of its group.
     int k_activation_code, k_num_sets, k_has_bias, k_weight_cache, k_accum_passes, k_mixed_len, k_mixed_acts, k_packed, k_training_mode, k_dropout_seed;
@@ -1721,16 +1722,16 @@ module TB_sienna #(
       end
       // Review Focus 1: every consumer advertised its slots again and every producer counted them from 0.
       if (host_cnt !== HOST_SLOTS || g_pipeline.dut.G_SET.G_COPY[0].pipe.l1_cnt !== 2 || g_pipeline.dut.G_SET.G_COPY[0].pipe.l0_out !== HOST_SLOTS || g_pipeline.dut.G_SET.G_COPY[0].pipe.sets_out !== 0 || g_pipeline.dut.G_SET.G_COPY[0].pipe.l6_cnt !== g_pipeline.dut.G_SET.G_COPY[0].pipe.ACT_BANKS || !g_pipeline.dut.G_SET.G_COPY[0].pipe.l3_armed ||
-          g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.res_cnt !== PER_LANE || !wc_cnt[0] || !wc_cnt[1] || dut_stage !== 0) begin
+          g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.res_cnt !== RES_IDLE || !wc_cnt[0] || !wc_cnt[1] || dut_stage !== 0) begin
         failed++;
         $display("  [FAIL] Not idle after reset: host %0d (%0d), staging %0d (2), granted %0d (%0d), sets %0d (0), act banks %0d (%0d), results %0d (%0d), regions %0d %0d (1 1), stages %0d",
-                 host_cnt, HOST_SLOTS, g_pipeline.dut.G_SET.G_COPY[0].pipe.l1_cnt, g_pipeline.dut.G_SET.G_COPY[0].pipe.l0_out, HOST_SLOTS, g_pipeline.dut.G_SET.G_COPY[0].pipe.sets_out, g_pipeline.dut.G_SET.G_COPY[0].pipe.l6_cnt, g_pipeline.dut.G_SET.G_COPY[0].pipe.ACT_BANKS, g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.res_cnt, PER_LANE,
+                 host_cnt, HOST_SLOTS, g_pipeline.dut.G_SET.G_COPY[0].pipe.l1_cnt, g_pipeline.dut.G_SET.G_COPY[0].pipe.l0_out, HOST_SLOTS, g_pipeline.dut.G_SET.G_COPY[0].pipe.sets_out, g_pipeline.dut.G_SET.G_COPY[0].pipe.l6_cnt, g_pipeline.dut.G_SET.G_COPY[0].pipe.ACT_BANKS, g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.res_cnt, RES_IDLE,
                  wc_cnt[0], wc_cnt[1], dut_stage);
       end else if (!lanes_home(why)) begin
         failed++;
         $display("  [FAIL] Lane links not re-advertised after reset: %s", why);
       end else $display("  [Reset] idle after reset: every link re-advertised (host %0d, staging 2, act banks 2, results %0d, regions 1 1; %s), no stray output",
-                        HOST_SLOTS, PER_LANE, why);
+                        HOST_SLOTS, RES_IDLE, why);
       write_cache();  // the reset closed the cache fill: open it again
       stream_all_sets(0, 0, 0);
       // Review Focus 3: a second reset re-advertises one L9 slot per lane, so the hold pass stalls mid-set.
@@ -1854,10 +1855,10 @@ module TB_sienna #(
       end
       // Credits: one set of beats and one bank spent; drained, every link holds all its slots again.
       if (acc_beats !== PER_LANE || acc_banks !== 1 || g_pipeline.dut.G_SET.G_COPY[0].pipe.l6_cnt !== g_pipeline.dut.G_SET.G_COPY[0].pipe.ACT_BANKS || !g_pipeline.dut.G_SET.G_COPY[0].pipe.l3_armed ||
-          g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.res_cnt !== PER_LANE || g_pipeline.dut.G_SET.G_COPY[0].pipe.l1_cnt !== 2 || host_cnt !== HOST_SLOTS) begin
+          g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.res_cnt !== RES_IDLE || g_pipeline.dut.G_SET.G_COPY[0].pipe.l1_cnt !== 2 || host_cnt !== HOST_SLOTS) begin
         failed++;
         $display("  [FAIL] Accumulate pass credits: beats %0d (%0d), banks %0d (1), act banks held %0d (%0d), results held %0d (%0d), staging %0d (2), host %0d (%0d)",
-                 acc_beats, PER_LANE, acc_banks, g_pipeline.dut.G_SET.G_COPY[0].pipe.l6_cnt, g_pipeline.dut.G_SET.G_COPY[0].pipe.ACT_BANKS, g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.res_cnt, PER_LANE, g_pipeline.dut.G_SET.G_COPY[0].pipe.l1_cnt, host_cnt, HOST_SLOTS);
+                 acc_beats, PER_LANE, acc_banks, g_pipeline.dut.G_SET.G_COPY[0].pipe.l6_cnt, g_pipeline.dut.G_SET.G_COPY[0].pipe.ACT_BANKS, g_pipeline.dut.G_SET.G_COPY[0].pipe.systolic_array_inst.res_cnt, RES_IDLE, g_pipeline.dut.G_SET.G_COPY[0].pipe.l1_cnt, host_cnt, HOST_SLOTS);
       end
       $display("  [Accum] %0d sets, %0d with outputs (%0d outputs, %0d exact, %0d mismatches); %0d result beats and %0d activation bank spent",
                acc_bounds.size(), (acc_bounds.size() > 0 && acc_results.size() > 0) ? 1 : 0, acc_results.size(), n_exact, errs, acc_beats,

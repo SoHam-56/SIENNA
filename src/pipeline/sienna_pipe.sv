@@ -82,6 +82,12 @@ module sienna_pipe #(
   localparam int SEED_POS[5] = '{7, 9, 11, 27, 31};  // 0x85EBCA6B in signed digits: these + terms, the - terms below (12 terms, not the binary 18)
   localparam int SEED_NEG[7] = '{0, 2, 4, 14, 18, 20, 25};
   localparam int FCNT_W = $clog2(PER_LANE + 1);  // what fill_count/done_count actually range over
+  // A lane's share longer than its FIFO (N64 and beyond with 32 lanes): the set streams into the lanes (option (b), Soham 2026-11-24). The
+  // stage grants the first L3_INIT beats at once, as it grants a whole set otherwise, then one a cycle as every lane has room; the lanes
+  // start a group with K words waiting (gpnae EARLY_START). Off at every shorter share, so those builds are unchanged.
+  localparam bit LANE_STREAM = PER_LANE > GPNAE_FIFO_DEPTH;
+  localparam int L3_INIT = LANE_STREAM ? GPNAE_FIFO_DEPTH : PER_LANE;  // beats granted at a set's start
+  localparam int OUTW = (FCNT_W > GPNAE_ADDR_LINES + 1) ? FCNT_W : GPNAE_ADDR_LINES + 1;  // lane_outst: up to a whole share
   localparam int TOT_W = $clog2(SRAM_DEPTH + 1);
 
   localparam int FIFO2_DEPTH = 16;
@@ -345,7 +351,10 @@ module sienna_pipe #(
   logic [N-1:0][ACC_DATA_WIDTH-1:0] m_bias;
   logic l3_armed;  // beats granted for a set the stage has not taken yet
   logic l3_grant, l6_room, rq_room;
-  logic l4_room;  // every lane holds a whole set's words of L4 credits
+  logic l4_room;  // every lane holds L3_INIT words of L4 credits (a whole set's, or the FIFO's when the set streams)
+  logic l3_more;  // LANE_STREAM: one more of the set's beats granted this cycle
+  logic [FCNT_W-1:0] l3_owed;  // LANE_STREAM: the set's beats not granted yet
+  logic [GPNAE_ADDR_LINES:0] l3_pend;  // LANE_STREAM: beats granted to a lane set and not yet put to the lanes
   logic l3_first, l3_last, l3_pk;
   logic g_fed;  // a beat of the stage's set has arrived
   logic [L6W-1:0] l6_cnt;  // banks the activation stage may fill
@@ -383,7 +392,8 @@ module sienna_pipe #(
   logic                      l5_cr [NUM_LANES];  // L5 credit, collector to lane
   logic [L5W-1:0]            l5_owed[NUM_LANES];  // the collector's advertisement still to send
   logic [L5W-1:0]            l5_out[NUM_LANES];  // L5 credits the lane holds
-  logic [NUM_LANES-1:0][GPNAE_ADDR_LINES:0] lane_outst;  // words put to a lane whose results are not back
+  logic [NUM_LANES-1:0][OUTW-1:0] lane_outst;  // words put to a lane whose results are not back
+  logic [NUM_LANES-1:0][FCNT_W-1:0] l4_n;  // L4 puts per lane for the stage's set
   logic [NUM_LANES-1:0] l5_want;  // the lane's result is due: the stage holds its set and not all results are in
   logic [NUM_LANES-1:0] lane_idle;  // each lane's idle_o
   // L7 (L9 through dropout with a 1x1 pool): the dispatcher's words into each pooling lane, a credit counter per lane.
@@ -451,8 +461,9 @@ module sienna_pipe #(
   initial begin
     if ((SRAM_DEPTH % NUM_LANES) != 0)
       $error("sienna_top: NUM_LANES (%0d) must divide SRAM_DEPTH (%0d)", NUM_LANES, SRAM_DEPTH);
-    if (PER_LANE > GPNAE_FIFO_DEPTH)
-      $error("sienna_top: PER_LANE (%0d) exceeds GPNAE_FIFO_DEPTH (%0d)", PER_LANE, GPNAE_FIFO_DEPTH);
+    if (LANE_STREAM && LANE_K > GPNAE_FIFO_DEPTH)  // a streaming lane starts on K words waiting: they must fit its FIFO
+      $error("sienna_top: PER_LANE (%0d) exceeds GPNAE_FIFO_DEPTH (%0d), and K (%0d) does not fit it for the lanes to stream", PER_LANE,
+             GPNAE_FIFO_DEPTH, LANE_K);
   end
   initial if (PACK_ENTRIES < 2 || (PACK_ENTRIES & (PACK_ENTRIES - 1)) != 0) $error("sienna_top: PACK_ENTRIES (%0d) must be a power of two >= 2", PACK_ENTRIES);
   initial if (NUM_IDS < SETS_IN_FLIGHT) $error("sienna_top: ID_W=%0d is too narrow for %0d sets in flight", ID_W, SETS_IN_FLIGHT);
@@ -579,7 +590,50 @@ module sienna_pipe #(
   // A lane set that cannot join the lanes' groups waits until they have taken every word (lanes_clear); so does any grant ahead of the set.
   assign l3_grant = live && (g_state == G_IDLE) && !l3_armed && l6_room && rq_room && l4_room && !(mesh_sets != 0 && g_nx_accum) &&
                     (lanes_clear || (mesh_sets != 0 && (!g_nx_lane || g_nx_join)));
-  assign l3c.credit = l3_grant ? L3_CRW'(PER_LANE) : '0;
+  if (!LANE_STREAM) begin : G_L3_SET
+    assign l3c.credit = l3_grant ? L3_CRW'(PER_LANE) : '0;
+    assign l3_more    = 1'b0;
+    assign l3_owed    = '0;
+    assign l3_pend    = '0;
+    /* verilator lint_off UNUSEDSIGNAL */
+    logic unused_stream;
+    assign unused_stream = l3_more ^ ^l3_owed ^ ^l3_pend;
+    /* verilator lint_on UNUSEDSIGNAL */
+  end else begin : G_L3_STREAM
+    // The rest of the set, a beat a cycle while it has the stage: freely for a set the lanes do not take (ReLU or linear, hold), else
+    // while every lane's credits exceed the beats granted and not yet put to it (each such beat is one L4 put in every lane).
+    logic lanes_room;
+    always_comb begin
+      lanes_room = 1'b1;
+      for (int i = 0; i < NUM_LANES; i++) if (int'(l4_cnt[i]) <= int'(l3_pend)) lanes_room = 1'b0;
+    end
+    // At most L3_INIT beats outstanding on L3 (granted, not yet arrived): a lane set keeps it through lanes_room, a set the lanes do not
+    // take through l3_out, so L3's checker has L3_INIT slots.
+    logic [GPNAE_ADDR_LINES:0] l3_out;
+    assign l3_more    = live && (g_state == G_ROUND) && (l3_owed != '0) && (act_bypass ? (int'(l3_out) < L3_INIT) : lanes_room);
+    assign l3c.credit = l3_grant ? L3_CRW'(L3_INIT) : L3_CRW'(l3_more);
+    always_ff @(posedge clk_i or negedge rstn_i)
+      if (!rstn_i) begin
+        l3_owed <= '0;
+        l3_pend <= '0;
+        l3_out  <= '0;
+      end else begin
+        l3_out <= l3_out + (GPNAE_ADDR_LINES + 1)'(l3_grant ? L3_INIT : int'(l3_more)) - (GPNAE_ADDR_LINES + 1)'(l3c.put);
+        if (l3_grant) l3_owed <= FCNT_W'(PER_LANE - L3_INIT);
+        else if (l3_more) l3_owed <= l3_owed - 1'b1;
+        if (l3_grant) l3_pend <= (GPNAE_ADDR_LINES + 1)'(L3_INIT);
+        else l3_pend <= l3_pend + (GPNAE_ADDR_LINES + 1)'(l3_more && !act_bypass) - (GPNAE_ADDR_LINES + 1)'(gpnae_wr_en[0]);
+      end
+`ifndef SYNTHESIS
+    // No lane is put a word it has no credit for (the stage puts without checking: the grant reserved them), and a set's grants add up.
+    for (genvar i = 0; i < NUM_LANES; i++) begin : G_STREAM_CHK
+      a_l4_reserved: assert property (@(posedge clk_i) disable iff (!rstn_i) gpnae_wr_en[i] |-> l4_cnt[i] != '0)
+        else $error("sienna_top: a_l4_reserved: lane %0d is put a word with no L4 credit", i);
+    end
+    a_l3_owed: assert property (@(posedge clk_i) disable iff (!rstn_i) g_done && !act_bypass |-> l3_owed == '0)
+      else $error("sienna_top: a_l3_owed: a lane set completed with %0d beats not granted", l3_owed);
+`endif
+  end
   assign wide_rd_valid = l3c.put;
   assign wide_rd_data = l3c.data[NUM_LANES*RESULT_DATA_WIDTH-1:0];
   assign {l3_pk, l3_last, l3_first} = l3c.data[L3_W-1-:3];
@@ -630,7 +684,7 @@ module sienna_pipe #(
   // L4, L5 per lane: the stage spends an L4 credit per word; the collector grants LANE_OUT_SLOTS and returns each the cycle after its result.
   always_comb begin
     l4_room = 1'b1;
-    for (int i = 0; i < NUM_LANES; i++) if (int'(l4_cnt[i]) < PER_LANE) l4_room = 1'b0;
+    for (int i = 0; i < NUM_LANES; i++) if (int'(l4_cnt[i]) < L3_INIT) l4_room = 1'b0;
     for (int i = 0; i < NUM_LANES; i++) begin
       l5_cr[i]   = live && (l5_owed[i] != '0);  // the advertisement, then each result's slot the cycle after it is written
       l5_want[i] = cq_v[cq_hp[i]] && !cq_ld[cq_hp[i]][i];  // the entry the lane's next result belongs to is queued and not yet complete
@@ -648,7 +702,9 @@ module sienna_pipe #(
       for (int i = 0; i < NUM_LANES; i++) begin
         l5_owed[i]    <= l5_owed[i] + L5W'(gpnae_done[i]) - L5W'(l5_cr[i]);
         l5_out[i]     <= l5_out[i] + L5W'(l5_cr[i]) - L5W'(gpnae_done[i]);
-        lane_outst[i] <= lane_outst[i] + (GPNAE_ADDR_LINES + 1)'(gpnae_wr_en[i]) - (GPNAE_ADDR_LINES + 1)'(gpnae_done[i]);
+        lane_outst[i] <= lane_outst[i] + OUTW'(gpnae_wr_en[i]) - OUTW'(gpnae_done[i]);
+        if (g_state == G_IDLE) l4_n[i] <= '0;
+        else if (gpnae_wr_en[i]) l4_n[i] <= l4_n[i] + 1'b1;
       end
     end
   end
@@ -736,7 +792,8 @@ module sienna_pipe #(
           .OUT_MAX      (L5_MAX),
           .OUT_CRW      (1),
           .SET_WORDS    (PER_LANE),
-          .SET_JOIN     (JOIN)
+          .SET_JOIN     (JOIN),
+          .EARLY_START  (LANE_STREAM)
       ) gpnae (
           .clk_i         (clk_i),
           .rstn_i        (rstn_i),
@@ -1805,7 +1862,7 @@ module sienna_pipe #(
       if (drained && !drained_q) drain_n <= drain_n + 1;
     end
   credit_link_checker #(.SLOTS(2)) l1_chk (.clk_i(clk_i), .rstn_i(rstn_i), .drained_i(drained), .lnk(l1m));
-  credit_link_checker #(.SLOTS(PER_LANE)) l3_chk (.clk_i(clk_i), .rstn_i(rstn_i), .drained_i(drained), .lnk(l3m));
+  credit_link_checker #(.SLOTS(L3_INIT)) l3_chk (.clk_i(clk_i), .rstn_i(rstn_i), .drained_i(drained), .lnk(l3m));  // a set's grant, or the stream's
   credit_link_checker #(.SLOTS(ACT_BANKS)) l6_chk (.clk_i(clk_i), .rstn_i(rstn_i), .drained_i(drained), .lnk(l6));
   // L4, L5 (Task 2 carries, Review Focus 5): a lane's words and results, checked on registered terms.
   always_comb begin

@@ -587,7 +587,9 @@ module sienna_pipe #(
   // L6: activation bank link inside this module; the activation stage spends a credit per bank it fills, pooling returns one per release.
   credit_counter #(.MAX(ACT_BANKS), .CRW(1)) l6_cc (.clk_i(clk_i), .rstn_i(rstn_i), .put_i(l6.put), .credit_i(l6.credit), .has_credit_o(),
                                             .count_o(l6_cnt));
-  assign l6_room = l6_cnt > l6_rsv;
+  // A hold set gives its reservation back at hold_done's edge, so a grant may take it at the same edge (l6_rsv's update nets the two):
+  // without the term the grant waited a cycle per hold set whenever the hold set held the last free bank (B8: TB_sienna's residual cross).
+  assign l6_room = ({1'b0, l6_cnt} + (L6W + 1)'(hold_done)) > {1'b0, l6_rsv};  // a bit wider: l6_cnt may already be ACT_BANKS
   assign l6.put = bank_done_q;
   assign l6.data = bank_sel_q;
   assign l6_credit = p_release || (live && l6_owed != 0);

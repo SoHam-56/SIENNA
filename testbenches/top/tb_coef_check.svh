@@ -51,7 +51,12 @@ task automatic cc_check(input string where);
   int bad, k, ab;
   gpnae_pkg::desc_t q;
   bad = 0;
-  wait (&cc_ready);  // after a reset the words load a cycle each: compare once every lane holds its default
+  // After a reset the words load a cycle each: compare once every lane holds its default. The wait ends just after a rising edge,
+  // so return on the next falling edge, where the benches drive their inputs (a put straight after this check lost its first beat).
+  if (!(&cc_ready)) begin
+    wait (&cc_ready);
+    @(negedge clk_i);
+  end
   for (int l = 0; l < CC_LANES; l++) begin
     for (int a = 0; a < gpnae_pkg::COEF_WORDS; a++) cc_field(where, l, $sformatf("word %0d", a), a, 32'(cc_words[l][a]), cc_img[a], bad);
     k = gpnae_pkg::COEF_WORDS;

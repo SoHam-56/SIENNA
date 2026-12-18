@@ -54,6 +54,7 @@ module sienna_top #(
     parameter int OUT_MAX           = 64,  // the most L9 credits a downstream consumer may grant per lane
     parameter int OUT_CRW           = 1,   // L9 credit width
     parameter int LANE_OUT_SLOTS    = 32,  // the collector's L5 slots per lane: one barrel group (gpnae's K)
+    parameter int DESC_SHARE        = 8,   // C14: lanes per GPNAE descriptor table; 1 gives each lane its own
     parameter int DIM_W             = 16   // width of the layer contract's configured sizes
 ) (
     input logic clk_i,
@@ -252,7 +253,8 @@ module sienna_top #(
         .LINK_STAGES      (LINK_STAGES),
         .OUT_MAX          (OUT_MAX),
         .OUT_CRW          (OUT_CRW),
-        .LANE_OUT_SLOTS   (LANE_OUT_SLOTS)
+        .LANE_OUT_SLOTS   (LANE_OUT_SLOTS),
+        .DESC_SHARE       (DESC_SHARE)
     ) pipe (
         .clk_i               (clk_i),
         .rstn_i              (rstn_i),
@@ -369,7 +371,8 @@ module sienna_top #(
           .LINK_STAGES      (LINK_STAGES),
           .OUT_MAX          (OUT_MAX),
           .OUT_CRW          (OUT_CRW),
-          .LANE_OUT_SLOTS   (LANE_OUT_SLOTS)
+          .LANE_OUT_SLOTS   (LANE_OUT_SLOTS),
+        .DESC_SHARE       (DESC_SHARE)
       ) pipe (
           .clk_i               (clk_i),
           .rstn_i              (rstn_i),

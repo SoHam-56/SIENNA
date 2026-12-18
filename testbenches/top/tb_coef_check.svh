@@ -1,5 +1,6 @@
 // The lanes' coefficient-image check: every lane's memory, read hierarchically, against the image the host meant it to hold.
-// Include in a mode's scope after defining TB_CC_LANES (lanes to check) and TB_CC_MEM(i) (lane i's gpnae_coef_mem instance).
+// Include in a mode's scope after defining TB_CC_LANES (lanes to check) and TB_CC_LANE(i) (lane i's gpnae instance). The words are the
+// lane's own (COEF); the descriptors and tail sets are its table's (gpnae's dtab / ttab: its own, or the one its lane group shares, C14).
 localparam int CC_LANES = `TB_CC_LANES;
 localparam int CC_W = gpnae_pkg::ACT_W;
 localparam int CC_FD = gpnae_pkg::PMAX + 8;  // a descriptor's fields in Mem.contents() order: bounds, np, deg, base, reflect, exp_base, exp_deg, center, frac
@@ -11,19 +12,15 @@ gpnae_pkg::desc_t cc_desc[CC_LANES][gpnae_pkg::NUM_TIERS][gpnae_pkg::NUM_DESC];
 gpnae_pkg::tail_t cc_tail[CC_LANES][gpnae_pkg::NUM_TIERS];
 logic [CC_LANES-1:0] cc_ready;  // each lane's memory holds its reset default (the reload after reset is done)
 for (genvar i = 0; i < CC_LANES; i++) begin : G_CC
-  assign cc_ready[i] = `TB_CC_MEM(i).ready_o;
+  assign cc_ready[i] = `TB_CC_LANE(i).COEF.ready_o;
   for (genvar a = 0; a < gpnae_pkg::COEF_WORDS; a++) begin : G_W
-    assign cc_words[i][a] = `TB_CC_MEM(i).words[a];
+    assign cc_words[i][a] = `TB_CC_LANE(i).COEF.words[a];
   end
   for (genvar t = 0; t < gpnae_pkg::NUM_TIERS; t++) begin : G_T
     for (genvar d = 0; d < gpnae_pkg::NUM_DESC; d++) begin : G_D
-      assign cc_desc[i][t][d] = `TB_CC_MEM(i).desc[t][d];
+      assign cc_desc[i][t][d] = `TB_CC_LANE(i).dtab[t][d];
     end
-    if (sienna_fmt_pkg::HAS_FLOAT_TAIL) begin : G_TAIL
-      assign cc_tail[i][t] = `TB_CC_MEM(i).G_TAIL.tail[t];
-    end else begin : G_NO_TAIL
-      assign cc_tail[i][t] = '0;
-    end
+    assign cc_tail[i][t] = `TB_CC_LANE(i).ttab[t];  // zeros without the float tail
   end
 end
 

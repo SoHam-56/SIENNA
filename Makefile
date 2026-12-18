@@ -122,7 +122,9 @@ GPNAE_FILES = \
 	lane/gpnae_horner.sv \
 	mac/barrel_mac.sv \
 	lane/gpnae_exp_split.sv \
+	memory/gpnae_coef_def_pkg.sv \
 	memory/gpnae_coef_mem.sv \
+	memory/gpnae_desc_tab.sv \
 	lane/gpnae_act_in.sv \
 	lane/gpnae_post.sv \
 	lane/gpnae_tail.sv \

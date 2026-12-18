@@ -131,10 +131,10 @@ module TB_sienna #(
     `include "sienna_set_side.svh"
     `include "tb_side_pack.svh"
 `define TB_CC_LANES NUM_LANES
-`define TB_CC_MEM(i) dut.G_SET.G_COPY[0].pipe.backend_lanes[i].gpnae.COEF
+`define TB_CC_LANE(i) dut.G_SET.G_COPY[0].pipe.backend_lanes[i].gpnae
     `include "tb_coef_check.svh"
 `undef TB_CC_LANES
-`undef TB_CC_MEM
+`undef TB_CC_LANE
     tb_add_words_t add_words_i;  // the set's ADD words (apply_add)
     localparam int SIDE_W = $bits(set_side_t);
     credit_link_if #(.DATA_W(SIDE_W + ((FAULT == 3) ? 1 : 0)), .CRW(1)) host_lnk[1] ();  // L0 of sienna_top's one copy
@@ -2127,10 +2127,10 @@ module TB_sienna #(
     always #5 clk_i = ~clk_i;
     // After clk_i: cc_check waits on it (VCS wants the name declared before the task's use).
 `define TB_CC_LANES NUM_LANES
-`define TB_CC_MEM(i) dut.G_LAYER.pipe.backend_lanes[i].gpnae.COEF
+`define TB_CC_LANE(i) dut.G_LAYER.pipe.backend_lanes[i].gpnae
     `include "tb_coef_check.svh"
 `undef TB_CC_LANES
-`undef TB_CC_MEM
+`undef TB_CC_LANE
     logic por_n = 0;  // the power-on reset only: TB_STALE_HOME's A counter ignores the mid-stream reset
 
     logic cfg_load_i = 0, cfg_residual_i = 0, cfg_bias_i = 0, cfg_train_i = 0;
@@ -2961,10 +2961,10 @@ module TB_sienna #(
     `include "sienna_set_side.svh"
     `include "tb_side_pack.svh"
 `define TB_CC_LANES NUM_LANES
-`define TB_CC_MEM(i) dut.G_SET.G_COPY[0].pipe.backend_lanes[i].gpnae.COEF
+`define TB_CC_LANE(i) dut.G_SET.G_COPY[0].pipe.backend_lanes[i].gpnae
     `include "tb_coef_check.svh"
 `undef TB_CC_LANES
-`undef TB_CC_MEM
+`undef TB_CC_LANE
     credit_link_if #(.DATA_W($bits(set_side_t)), .CRW(1)) host_lnk[1] ();  // L0 of sienna_top's one copy
     // The layer contract's row links (L10), unused at SET_PORT = 1: nothing is ever put on them.
     credit_link_if #(.DATA_W(N * DATA_WIDTH), .CRW($clog2(N + 1))) idle_rows[2] ();
@@ -3504,10 +3504,10 @@ module TB_sienna #(
     always #5 clk_i = ~clk_i;
     // After clk_i: cc_check waits on it (VCS wants the name declared before the task's use).
 `define TB_CC_LANES COPIES * NUM_LANES
-`define TB_CC_MEM(i) dut.G_SET.G_COPY[(i) / NUM_LANES].pipe.backend_lanes[(i) % NUM_LANES].gpnae.COEF
+`define TB_CC_LANE(i) dut.G_SET.G_COPY[(i) / NUM_LANES].pipe.backend_lanes[(i) % NUM_LANES].gpnae
     `include "tb_coef_check.svh"
 `undef TB_CC_LANES
-`undef TB_CC_MEM
+`undef TB_CC_LANE
     logic por_n = 0;  // the power-on reset only: TB_STALE_HOME's copy 0 staging counter ignores the mid-stream reset
 
     logic [N-1:0][ACC_DATA_WIDTH-1:0] bias_i = '0;  // int32 in int8; fp32 bits in floats, the bias row widened exactly

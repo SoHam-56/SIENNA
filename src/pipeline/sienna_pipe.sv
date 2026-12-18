@@ -33,7 +33,8 @@ module sienna_pipe #(
     parameter int    LINK_STAGES       = 0,  // register stages on the host, staging, result and output links (L0, L1, L3, L9); the write buses and the completion get as many as the put
     parameter int    OUT_MAX           = 64,  // the most L9 credits a downstream consumer may grant per lane
     parameter int    OUT_CRW           = 1,   // L9 credit width
-    parameter int    LANE_OUT_SLOTS    = 32   // the collector's L5 slots per lane: one barrel group; below K (32) a lane can never start (a_l5_starved)
+    parameter int    LANE_OUT_SLOTS    = 32,  // the collector's L5 slots per lane: one barrel group; below K (32) a lane can never start (a_l5_starved)
+    parameter int    DESC_SHARE        = 8    // C14: lanes per descriptor table (gpnae_desc_tab); 1 gives each lane its own
 ) (
     input logic clk_i,
     input logic rstn_i,
@@ -396,6 +397,13 @@ module sienna_pipe #(
   logic [NUM_LANES-1:0][FCNT_W-1:0] l4_n;  // L4 puts per lane for the stage's set
   logic [NUM_LANES-1:0] l5_want;  // the lane's result is due: the stage holds its set and not all results are in
   logic [NUM_LANES-1:0] lane_idle;  // each lane's idle_o
+  // C14: the lanes' descriptor and tail-set tables, one per DESC_SHARE lanes (every lane takes the same load-path writes, so one copy serves
+  // the group; each lane copies its group's rows as the group starts). A table takes a write only while every lane it serves is idle, as
+  // each lane's own words do (coef_ready_o already holds the host until every lane is).
+  localparam int DT_SHARE = (DESC_SHARE < 1) ? 1 : (DESC_SHARE > NUM_LANES) ? NUM_LANES : DESC_SHARE;
+  localparam int DT_N     = (NUM_LANES + DT_SHARE - 1) / DT_SHARE;
+  gpnae_pkg::desc_t dt_desc[DT_N][gpnae_pkg::NUM_TIERS][gpnae_pkg::NUM_DESC];
+  gpnae_pkg::tail_t dt_tail[DT_N][gpnae_pkg::NUM_TIERS];
   // L7 (L9 through dropout with a 1x1 pool): the dispatcher's words into each pooling lane, a credit counter per lane.
   logic [15:0]               pin_cnt[NUM_LANES];
   logic                      pin_cr [NUM_LANES];
@@ -748,6 +756,15 @@ module sienna_pipe #(
 
   generate
     genvar g;
+    for (genvar t = 0; t < DT_N; t++) begin : G_DTAB
+      logic dt_idle;  // every lane the table serves is idle
+      always_comb begin
+        dt_idle = 1'b1;
+        for (int l = t * DT_SHARE; l < (t + 1) * DT_SHARE && l < NUM_LANES; l++) dt_idle &= lane_idle[l];
+      end
+      gpnae_desc_tab DTAB (.clk_i(clk_i), .rstn_i(rstn_i), .wr_i(coef_wr_i && dt_idle), .waddr_i(coef_addr_i), .wdata_i(coef_data_i),
+                           .desc_o(dt_desc[t]), .tail_o(dt_tail[t]));
+    end
     for (g = 0; g < NUM_LANES; g++) begin : backend_lanes
       localparam int PIN_MAX = POOL_BYPASS ? OUT_MAX : FIFO2_DEPTH;  // L7, or L9 through dropout with a 1x1 pool
       localparam int PIN_CRW = POOL_BYPASS ? OUT_CRW : 1;
@@ -794,7 +811,8 @@ module sienna_pipe #(
           .SET_WORDS    (PER_LANE),
           .SET_JOIN     (JOIN),
           .SET_MAX      (JOIN),  // a group takes JOIN sets, no more: the next groups' sets keep banks while it runs (C13)
-          .EARLY_START  (LANE_STREAM)
+          .EARLY_START  (LANE_STREAM),
+          .DESC_EXT     (1'b1)  // the group's shared table (C14)
       ) gpnae (
           .clk_i         (clk_i),
           .rstn_i        (rstn_i),
@@ -807,7 +825,9 @@ module sienna_pipe #(
           .coef_wr_i     (coef_wr_i),
           .coef_addr_i   (coef_addr_i),
           .coef_data_i   (coef_data_i),
-          .idle_o        (lane_idle[g])
+          .idle_o        (lane_idle[g]),
+          .desc_tab_i    (dt_desc[g/DT_SHARE]),
+          .tail_tab_i    (dt_tail[g/DT_SHARE])
       );
 
       // L7 into FIFO2, or with a 1x1 pool straight into dropout on L9's credits; L8 FIFO2 -> maxpool -> dropout; L9 out.

@@ -40,7 +40,9 @@ GPNAE/src/mac/fixedPointMultiplyAdd.sv
 GPNAE/src/lane/gpnae_horner.sv
 GPNAE/src/mac/barrel_mac.sv
 GPNAE/src/lane/gpnae_exp_split.sv
+GPNAE/src/memory/gpnae_coef_def_pkg.sv
 GPNAE/src/memory/gpnae_coef_mem.sv
+GPNAE/src/memory/gpnae_desc_tab.sv
 GPNAE/src/lane/gpnae_act_in.sv
 GPNAE/src/lane/gpnae_post.sv
 GPNAE/src/lane/gpnae_tail.sv

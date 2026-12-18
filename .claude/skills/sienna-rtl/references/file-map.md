@@ -98,7 +98,9 @@ The lane since Batch B Stage 2 (2026-10-24): design D (bf16 D', option (i)) of `
 |---|---|---|
 | `src/lane/gpnae.sv` | 481 | The lane top: input FIFO and credit front end, capture into groups of K = 16, the barrel MAC, the post stage, bf16's tail, in-order emit; ports `tier_i` and the coefficient load path (`coef_wr_i`, `coef_addr_i`, `coef_data_i`) |
 | `src/lane/gpnae_pkg.sv` | 85 | Memory map (128 coefficient words; descriptors at 128 + 16 (4 tier + d) + field; tail sets at 320 + 8 tier + field), the descriptor and tail structs, the element kinds |
-| `src/memory/gpnae_coef_mem.sv` | 105 | The host-writable coefficient memory; its reset default is the generated section `fit_poly_coeffs.py` writes |
+| `src/memory/gpnae_coef_def_pkg.sv` | | The reset default of the lane's tables: the generated section `fit_poly_coeffs.py` writes |
+| `src/memory/gpnae_coef_mem.sv` | | The host-writable coefficient words (a 1W1R memory with a reset reload) |
+| `src/memory/gpnae_desc_tab.sv` | | The descriptor and tail-set table, shared by `DESC_SHARE` lanes (C14); each lane copies its group's rows at the start |
 | `src/lane/gpnae_act_in.sv` | 255 | Input stage: piece select from abs(x) against the descriptor's bounds; floats square tanh's operand and split x log2 e into 2^-n and f for negative sigmoid; int8 rescales (int16Multiplier) and centres the operand |
 | `src/mac/barrel_mac.sv` | 214 | Format-free barrel Horner: per-slot base, degree and fraction; a slot whose degree is below the group's pads with result 0 |
 | `src/lane/gpnae_horner.sv` | 68 | One Horner step: fmt_mul then fmt_add in floats, a register then `fixedPointMultiplyAdd` in int8 |
@@ -165,4 +167,4 @@ Present at both `GPNAE/ArithmeticLibrary/` and `SystolicMesh/ArithmeticLibrary/`
 
 ## Duplicated data files
 
-None for the lanes since Batch B Stage 2: GPNAE's coefficients are the coefficient memory's reset section in `GPNAE/src/memory/gpnae_coef_mem.sv`, generated with `GPNAE/scripts/gpnae_coef_default.json` by `fit_poly_coeffs.py`, and no lane reads a `.mem` file. The published Taylor lane's `taylor_coeffs.mem` copies went with it (tag `gpnae_taylor_final`).
+None for the lanes since Batch B Stage 2: GPNAE's coefficients are the reset section in `GPNAE/src/memory/gpnae_coef_def_pkg.sv`, generated with `GPNAE/scripts/gpnae_coef_default.json` by `fit_poly_coeffs.py`, and no lane reads a `.mem` file. The published Taylor lane's `taylor_coeffs.mem` copies went with it (tag `gpnae_taylor_final`).

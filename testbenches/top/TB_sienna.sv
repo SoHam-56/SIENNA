@@ -2117,11 +2117,6 @@ module TB_sienna #(
     localparam int PACK_ENTRIES = 8, WC_TILES = 128;
     `include "sienna_set_side.svh"
     `include "tb_side_pack.svh"
-`define TB_CC_LANES NUM_LANES
-`define TB_CC_MEM(i) dut.G_LAYER.pipe.backend_lanes[i].gpnae.COEF
-    `include "tb_coef_check.svh"
-`undef TB_CC_LANES
-`undef TB_CC_MEM
 
     localparam int STALL_CYCLES = 50_000;  // this long with nothing moving is a hang
     localparam int RCW = $clog2(N + 1);  // a set's N row credits in one cycle
@@ -2129,6 +2124,12 @@ module TB_sienna #(
 
     logic clk_i = 0, rstn_i = 0;
     always #5 clk_i = ~clk_i;
+    // After clk_i: cc_check waits on it (VCS wants the name declared before the task's use).
+`define TB_CC_LANES NUM_LANES
+`define TB_CC_MEM(i) dut.G_LAYER.pipe.backend_lanes[i].gpnae.COEF
+    `include "tb_coef_check.svh"
+`undef TB_CC_LANES
+`undef TB_CC_MEM
     logic por_n = 0;  // the power-on reset only: TB_STALE_HOME's A counter ignores the mid-stream reset
 
     logic cfg_load_i = 0, cfg_residual_i = 0, cfg_bias_i = 0, cfg_train_i = 0;
@@ -3491,11 +3492,6 @@ module TB_sienna #(
     localparam int SW = $clog2(COPIES + 1);
     `include "sienna_set_side.svh"
     `include "tb_side_pack.svh"
-`define TB_CC_LANES COPIES * NUM_LANES
-`define TB_CC_MEM(i) dut.G_SET.G_COPY[(i) / NUM_LANES].pipe.backend_lanes[(i) % NUM_LANES].gpnae.COEF
-    `include "tb_coef_check.svh"
-`undef TB_CC_LANES
-`undef TB_CC_MEM
     // The layer contract's row links (L10), unused at SET_PORT = 1: nothing is ever put on them.
     credit_link_if #(.DATA_W(N * DATA_WIDTH), .CRW($clog2(N + 1))) idle_rows[2] ();
     for (genvar r = 0; r < 2; r++) begin : G_IDLE_ROWS
@@ -3505,6 +3501,12 @@ module TB_sienna #(
 
     logic clk_i = 0, rstn_i = 0;
     always #5 clk_i = ~clk_i;
+    // After clk_i: cc_check waits on it (VCS wants the name declared before the task's use).
+`define TB_CC_LANES COPIES * NUM_LANES
+`define TB_CC_MEM(i) dut.G_SET.G_COPY[(i) / NUM_LANES].pipe.backend_lanes[(i) % NUM_LANES].gpnae.COEF
+    `include "tb_coef_check.svh"
+`undef TB_CC_LANES
+`undef TB_CC_MEM
     logic por_n = 0;  // the power-on reset only: TB_STALE_HOME's copy 0 staging counter ignores the mid-stream reset
 
     logic [N-1:0][ACC_DATA_WIDTH-1:0] bias_i = '0;  // int32 in int8; fp32 bits in floats, the bias row widened exactly

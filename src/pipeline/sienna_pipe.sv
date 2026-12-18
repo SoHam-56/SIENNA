@@ -56,7 +56,8 @@ module sienna_pipe #(
     output logic                    coef_ready_o,  // no set in the pipeline and every lane idle: a load path write is taken
 
     credit_link_if.producer         out[NUM_LANES],  // L9: lane k's pooled, dropped-out results, one word per put, while the consumer's credit is held
-    // L9 lanes drift apart by up to FIFO2's 4 windows + maxpool's 2 windows ahead + the L9 slots: a consumer must not make one lane's credits wait on another lane's later windows.
+    // L9 lanes drift apart by up to a set's windows (pool_stream emits each lane's own windows in its order) + the L9 slots: a consumer must
+    // not make one lane's credits wait on another lane's later windows.
 
     output logic pipeline_complete_o,  // with the put of a set's last word
     output logic [ID_W-1:0] done_set_id_o,  // id of the set pipeline_complete_o reports
@@ -138,7 +139,7 @@ module sienna_pipe #(
   // Activation stage: read a mesh result into FIFO1, fill the lanes, write gpnae_out_mem.
   // A partial set is summed in the mesh's PEs and leaves no result; it passes this stage in G_IDLE as a null.
   typedef enum logic [1:0] {G_IDLE, G_FEED, G_LATCH, G_ROUND} g_state_t;
-  // Pooling stage: dispatch windows into FIFO2, then wait for maxpool and dropout to drain.
+  // Pooling stage: dispatch (identity) or stream (pool_stream) the set, then wait for dropout to drain.
   typedef enum logic [1:0] {P_IDLE, P_DISPATCH, P_WAIT} p_state_t;
 
   // A packed set's lanes each take one column: N must divide the lanes; the mesh packs only collapsed; pooling must be the identity.
@@ -429,7 +430,14 @@ module sienna_pipe #(
   logic [31:0] seed_x1;
 `endif
   logic p_accept_q, p_accept_qq;  // the accept one and two cycles on: the LFSR loads at the second, as the first beat can reach dropout (the dispatcher's put is registered; dropout takes a beat with its reseed)
-  // ── The window dispatcher ──
+  // ── C14b: pool_stream (any pool but the identity): each lane streams its own activation bank, its windows out in its own order ──
+  localparam int PS_LAW = (PER_LANE > 1) ? $clog2(PER_LANE) : 1;  // a block's element address
+  logic                             ps_start, ps_idle, ps_done;
+  logic [NUM_LANES-1:0]             ps_rd_en, ps_out_valid, ps_out_ready;
+  logic [NUM_LANES-1:0][PS_LAW-1:0] ps_rd_idx;
+  logic [NUM_LANES-1:0][DATA_WIDTH-1:0] ps_out_data;
+  logic [NUM_LANES-1:0][31:0]       ps_win_cnt;  // constants: each lane's windows per set
+  // ── The window dispatcher (the identity pool) ──
   logic [        $clog2(NUM_GROUPS+1)-1:0] disp_g;
   logic [           $clog2(POOL_H+1)-1:0] disp_pr;
   logic [           $clog2(POOL_W+1)-1:0] disp_pc;
@@ -483,27 +491,30 @@ module sienna_pipe #(
   assign act_rd_base = int'(act_rd) * SRAM_DEPTH;
 
   // Intermediate Memory Buffer
-  // The identity pool (1x1, stride 1, no padding; every model's build): pooling lane k passes GPNAE lane k's own block, in order, so the
-  // activation banks are one array per (lane, bank) of PER_LANE words, written by that lane's fill or collector port and read by that lane:
-  // one write and one read port each, an FPGA RAM or an OpenRAM macro for any N, T and lane count. Lane k's j-th output word is element j of
-  // its block (am_entry), not window j*NUM_LANES + k: the consumers (TB_sienna, regression.py, the FPGA driver) reorder by that.
-  // Any other pool shape keeps one array (act_mem) with a write port per lane for the fill or the requantized bypass beat and one per lane
-  // for the L5 collector, and a read port per pooling lane, read by the window dispatcher.
-  // Both read synchronously (an SRAM's): the dispatcher presents next cycle's addresses, so each word is there the cycle its position is
-  // current (step C of the memory plan: no latency change).
-  if (POOL_BYPASS) begin : G_ACT_LANES
-    localparam int LAW = (PER_LANE > 1) ? $clog2(PER_LANE) : 1;  // a block's element address
+  // Every build keeps the activation banks as one array per (lane, bank) of PER_LANE words, written by that lane's fill or collector port
+  // and read by that lane only: one write and one read port each, an FPGA RAM or an OpenRAM macro for any N, T and lane count.
+  // The identity pool (1x1, stride 1, no padding; every model's build): pooling lane k passes GPNAE lane k's own block, in order. Lane k's
+  // j-th output word is element j of its block (am_entry), not window j*NUM_LANES + k: the consumers (TB_sienna, regression.py, the FPGA
+  // driver) reorder by that. Any other pool (C14b): pool_stream's lane k reads its own block, the words some window uses, in order, and
+  // emits the windows it owns (their last element is in its block) in raster order; the consumers reorder by that too.
+  // Both read synchronously (an SRAM's): the word is there the cycle after its address.
+  if (1) begin : G_ACT_LANES
+    localparam int LAW = PS_LAW;
     logic [ABW-1:0] rbank_q;  // the bank read last cycle: its words are this cycle's
-    always_ff @(posedge clk_i) if (am_re_n) rbank_q <= am_rbank_n;  // no reset: read only with the dispatcher's words
+    always_ff @(posedge clk_i) if (am_re_n) rbank_q <= am_rbank_n;  // no reset: read only with the readers' words
     for (genvar k = 0; k < NUM_LANES; k++) begin : LANE
       logic [ACT_BANKS-1:0][DATA_WIDTH-1:0] rd;
+      logic             re_k;  // the lane's read this cycle, at its block index ri_k
+      logic [LAW-1:0]   ri_k;
+      assign re_k = POOL_BYPASS ? am_re_n : ps_rd_en[k];
+      assign ri_k = POOL_BYPASS ? LAW'(am_ridx_n) : ps_rd_idx[k];
       for (genvar b = 0; b < ACT_BANKS; b++) begin : BANK
         logic fw, cw;  // the fill (or bypass beat) port and the collector port write this bank
         assign fw = am_we_q[k] && am_wbank_q[k] == ABW'(b);
         assign cw = am_we_q[NUM_LANES+k] && am_wbank_q[NUM_LANES+k] == ABW'(b);
         mem_array #(.DEPTH(PER_LANE), .WIDTH(DATA_WIDTH), .NW(1), .NR(1), .SYNC_READ(1'b1)) mem (
             .clk_i(clk_i), .we_i(fw || cw), .waddr_i(LAW'(cw ? am_widx_q[NUM_LANES+k] : am_widx_q[k])), .wmask_i(1'b1),
-            .wdata_i(cw ? am_wdata_q[NUM_LANES+k] : am_wdata_q[k]), .re_i(am_re_n && am_rbank_n == ABW'(b)), .raddr_i(LAW'(am_ridx_n)),
+            .wdata_i(cw ? am_wdata_q[NUM_LANES+k] : am_wdata_q[k]), .re_i(re_k && am_rbank_n == ABW'(b)), .raddr_i(ri_k),
             .rdata_o(rd[b]));
 `ifndef SYNTHESIS
         // The collector writes a set's results and the fill another set's words: never the same bank of a lane in one cycle.
@@ -513,10 +524,6 @@ module sienna_pipe #(
       end
       assign am_rdata[k] = rd[rbank_q];
     end
-  end else begin : G_ACT_FLAT
-    mem_array #(.DEPTH(ACT_BANKS * SRAM_DEPTH), .WIDTH(DATA_WIDTH), .NW(2 * NUM_LANES), .NR(NUM_LANES), .SYNC_READ(1'b1)) act_mem (
-        .clk_i(clk_i), .we_i(am_we_q), .waddr_i(am_waddr_q), .wmask_i('1), .wdata_i(am_wdata_q), .re_i({NUM_LANES{am_re_n}}),
-        .raddr_i(am_raddr_n), .rdata_o(am_rdata));
   end
 `ifndef SYNTHESIS
   // The banks' words in image order (bank * SRAM_DEPTH + element), whichever mapping holds them: the truth dump's view (TB_sienna).
@@ -770,6 +777,7 @@ module sienna_pipe #(
       localparam int PIN_CRW = POOL_BYPASS ? OUT_CRW : 1;
       localparam logic [31:0] LANE_C = 32'h9E3779B9 * (g + 1);  // the lane's seed mix constant
       logic [$clog2(PIN_MAX + 1)-1:0] pin_n;
+      logic [$clog2(OUT_MAX + 1)-1:0] drp_n;  // C14b: dropout's credits pool_stream's lane holds (the pooling input's credits)
       // The lane's seed: (seed ^ C_g) * 0x85EBCA6B, folded, mixed at the id's write (w_*) into lane_tab, then read as the id is accepted.
       logic [31:0]           w_xq;  // the written seed ^ C_g
       logic [127:0]          w_rows;  // three compressor levels: four words
@@ -836,7 +844,7 @@ module sienna_pipe #(
       assign pin_cr[g] = pin.credit != '0;
       credit_counter #(.MAX(PIN_MAX), .CRW(PIN_CRW)) pin_cc (.clk_i(clk_i), .rstn_i(rstn_i), .put_i(pin.put), .credit_i(pin.credit),
                                                              .has_credit_o(), .count_o(pin_n));
-      assign pin_cnt[g]  = 16'(pin_n);
+      assign pin_cnt[g]  = POOL_BYPASS ? 16'(pin_n) : 16'(drp_n);  // the pooling input's credits: L9's through dropout either way
       assign pin_room[g] = int'(pin_n) > int'(pin.put);  // the dispatcher's put is registered: one credit is already spoken for
 
       if (POOL_BYPASS) begin : G_NOPOOL
@@ -848,43 +856,24 @@ module sienna_pipe #(
         assign fifo2_rd_data[g]     = '0;
         assign fifo2_count[g]       = '0;
         assign maxpool_out_valid[g] = 1'b0;
+        assign drp_n = '0;
       end else begin : G_POOL
-        credit_link_if #(.DATA_W(DATA_WIDTH), .CRW(MP_CRW)) l8 ();  // FIFO2 -> maxpool, a window's credits at once
-        fwft #(
-            .DATA_WIDTH(DATA_WIDTH),
-            .FIFO_DEPTH(FIFO2_DEPTH),
-            .OUT_MAX   (MP_AHEAD * MP_WIN),
-            .OUT_CRW   (MP_CRW)
-        ) fifo2_inst (
-            .clk_i  (clk_i),
-            .rstn_i (rstn_i),
-            .in     (pin),
-            .out    (l8),
-            .count_o(fifo2_count[g])
-        );
-        assign fifo2_rd_valid[g] = l8.put;
-        assign fifo2_rd_ready[g] = l8.put;
-        assign fifo2_rd_data[g]  = l8.data;
-
-        Maxpool_2D #(
-            .DATA_WIDTH (DATA_WIDTH),
-            .IN_ROWS    (POOL_H),
-            .IN_COLS    (POOL_W),
-            .SEG_ROWS   (POOL_H),
-            .SEG_COLS   (POOL_W),
-            .STRIDE_ROWS(POOL_H),
-            .STRIDE_COLS(POOL_W),
-            .PADDING    (0),
-            .AHEAD      (MP_AHEAD),
-            .OUT_MAX    (OUT_MAX),
-            .OUT_CRW    (OUT_CRW),
-            .IN_CRW     (MP_CRW)
-        ) maxpool_inst (
-            .clk  (clk_i),
-            .rst_n(rstn_i),
-            .in   (l8),
-            .out  (drp)
-        );
+        // C14b: pool_stream's lane puts its windows into dropout on dropout's credits (L9's, passed through), one per credit.
+        credit_counter #(.MAX(OUT_MAX), .CRW(OUT_CRW)) drp_cc (.clk_i(clk_i), .rstn_i(rstn_i), .put_i(drp.put), .credit_i(drp.credit),
+                                                               .has_credit_o(), .count_o(drp_n));
+        assign ps_out_ready[g] = drp_n != '0;
+        assign drp.put  = ps_out_valid[g] && ps_out_ready[g];
+        assign drp.data = ps_out_data[g];
+        assign pin.credit = '0;  // no pooling input link: pool_stream reads the lane's bank
+        // The trace's pooling input: the bank words pool_stream reads (on rd_data the cycle after the read).
+        logic rd_q;
+        always_ff @(posedge clk_i or negedge rstn_i)
+          if (!rstn_i) rd_q <= 1'b0;
+          else rd_q <= ps_rd_en[g];
+        assign fifo2_rd_valid[g] = rd_q;
+        assign fifo2_rd_ready[g] = rd_q;
+        assign fifo2_rd_data[g]  = am_rdata[g];
+        assign fifo2_count[g]    = '0;
         assign maxpool_out_valid[g] = drp.put;
       end
 
@@ -955,9 +944,6 @@ module sienna_pipe #(
 `ifndef SYNTHESIS
       credit_link_checker #(.SLOTS(GPNAE_FIFO_DEPTH)) l4_chk (.clk_i(clk_i), .rstn_i(rstn_i), .drained_i(drained), .lnk(l4));
       credit_link_checker #(.SLOTS(LANE_OUT_SLOTS)) l5_chk (.clk_i(clk_i), .rstn_i(rstn_i), .drained_i(drained), .lnk(l5));
-      if (!POOL_BYPASS) begin : G_L7_CHK
-        credit_link_checker #(.SLOTS(FIFO2_DEPTH)) l7_chk (.clk_i(clk_i), .rstn_i(rstn_i), .drained_i(drained), .lnk(pin));
-      end
 `endif
     end
   endgenerate
@@ -1027,138 +1013,194 @@ module sienna_pipe #(
   // cycle instead of one per cycle. act_mem has a combinational read port per lane, so the parallel
   // reads are free. Row and column are carried per lane rather than divided out of a window index,
   // which would cost NUM_LANES dividers by a non-power-of-two.
-  always_comb  // the addresses apart from the values read at them: one block for both would read as a loop to Verilator
-    for (int L = 0; L < NUM_LANES; L++) begin
-      automatic logic signed [31:0] ir = signed'(lane_r[L] * STRIDE_ROWS + disp_pr) - signed'(PADDING);
-      automatic logic signed [31:0] ic = signed'(lane_c[L] * STRIDE_COLS + disp_pc) - signed'(PADDING);
-      lane_in_img[L] = (ir >= 0) && (ir < IN_ROWS) && (ic >= 0) && (ic < IN_COLS);
-      am_raddr[L] = lane_in_img[L] ? AM_AW'(act_rd_base + ir * IN_COLS + ic) : '0;
-    end
-  // The dispatcher's next position, as its update below makes it (a_disp_next ties the two), and the addresses read there.
-  always_comb begin
-    automatic logic adv_n, init_n;
-    automatic logic [ABW-1:0] act_rd_n;  // the bank pooling reads next cycle: act_rd as its update makes it (next_bank on a release)
-    automatic logic [$clog2(POOL_H+1)-1:0] pr_n;
-    automatic logic [$clog2(POOL_W+1)-1:0] pc_n;
-    automatic logic g_step;
-    init_n   = (p_state == P_IDLE);
-    adv_n    = (p_state == P_DISPATCH) && !disp_done && disp_can_write;
-    act_rd_n = p_release ? next_bank(act_rd) : act_rd;
-    pr_n     = disp_pr;
-    pc_n     = disp_pc;
-    g_step   = 1'b0;
-    if (init_n) begin
-      pr_n = '0;
-      pc_n = '0;
-    end else if (adv_n) begin
-      if (disp_pc < POOL_W - 1) pc_n = disp_pc + 1;
-      else begin
-        pc_n = '0;
-        if (disp_pr < POOL_H - 1) pr_n = disp_pr + 1;
-        else begin
-          pr_n   = '0;
-          g_step = (disp_g < NUM_GROUPS - 1);
-        end
-      end
-    end
-    am_re_n = (p_state == P_DISPATCH) || p_accept;
-    am_rbank_n = act_rd_n;
-    am_ridx_n  = FCNT_W'(init_n ? 0 : (g_step ? int'(disp_g) + 1 : int'(disp_g)));  // the identity build's groups are the blocks' elements
-    for (int L = 0; L < NUM_LANES; L++) begin
-      automatic int r_n, c_n;
-      automatic logic signed [31:0] ir, ic;
-      r_n = init_n ? (L / POOL_OUT_COLS) : int'(lane_r[L]);
-      c_n = init_n ? (L % POOL_OUT_COLS) : int'(lane_c[L]);
-      if (g_step) begin
-        c_n = int'(lane_c[L]) + ADV_C;
-        r_n = int'(lane_r[L]) + ADV_R + ((c_n >= POOL_OUT_COLS) ? 1 : 0);
-        if (c_n >= POOL_OUT_COLS) c_n = c_n - POOL_OUT_COLS;
-      end
-      ir = signed'(r_n * STRIDE_ROWS + int'(pr_n)) - signed'(PADDING);
-      ic = signed'(c_n * STRIDE_COLS + int'(pc_n)) - signed'(PADDING);
-      am_raddr_n[L] = ((ir >= 0) && (ir < IN_ROWS) && (ic >= 0) && (ic < IN_COLS)) ? AM_AW'(int'(act_rd_n) * SRAM_DEPTH + ir * IN_COLS + ic) : '0;
-    end
-  end
-  always_comb
-    for (int L = 0; L < NUM_LANES; L++) begin
-      lane_active[L] = (lane_win[L] < MAXPOOL_OUT_COUNT);
-      lane_val[L] = lane_in_img[L] ? am_rdata[L] : sienna_fmt_pkg::LOWEST_VALUE;  // the pad: -infinity in floats, -128 in int8
-    end
-
-`ifndef SYNTHESIS
-  // The synchronous read's address is the position's: what was read last cycle (am_raddr_n) is what the current position addresses.
-  logic [NUM_LANES-1:0][AM_AW-1:0] am_raddr_q;
-  always_ff @(posedge clk_i) am_raddr_q <= am_raddr_n;
-  a_disp_next: assert property (@(posedge clk_i) disable iff (!rstn_i) p_state == P_DISPATCH && !disp_done |-> am_raddr_q == am_raddr)
-    else $error("sienna_top: a_disp_next: the act_mem read was addressed for another position than the dispatcher's");
-`endif
-  // One active lane without an L7 credit (L9 with a 1x1 pool) stalls the whole group, which keeps every lane on the same element.
-  always_comb begin
-    disp_can_write = 1'b1;
-    for (int L = 0; L < NUM_LANES; L++)
-      if (lane_active[L] && !pin_room[L]) disp_can_write = 1'b0;
-  end
-
-  always_ff @(posedge clk_i or negedge rstn_i) begin
-    if (!rstn_i || p_state == P_IDLE) begin
-      disp_g   <= '0;
-      disp_pr  <= '0;
-      disp_pc  <= '0;
-      disp_done <= '0;
+  if (POOL_BYPASS) begin : G_DISP
+    assign ps_start = 1'b0;
+    assign ps_rd_en = '0;
+    assign ps_rd_idx = '0;
+    assign ps_out_ready = '0;
+    assign {ps_idle, ps_done, ps_out_valid, ps_out_data, ps_win_cnt} = '0;
+    always_comb  // the addresses apart from the values read at them: one block for both would read as a loop to Verilator
       for (int L = 0; L < NUM_LANES; L++) begin
-        lane_win[L] <= L[$clog2(MAXPOOL_OUT_COUNT+1)-1:0];
-        lane_r[L]   <= (L / POOL_OUT_COLS);
-        lane_c[L]   <= (L % POOL_OUT_COLS);
+        automatic logic signed [31:0] ir = signed'(lane_r[L] * STRIDE_ROWS + disp_pr) - signed'(PADDING);
+        automatic logic signed [31:0] ic = signed'(lane_c[L] * STRIDE_COLS + disp_pc) - signed'(PADDING);
+        lane_in_img[L] = (ir >= 0) && (ir < IN_ROWS) && (ic >= 0) && (ic < IN_COLS);
+        am_raddr[L] = lane_in_img[L] ? AM_AW'(act_rd_base + ir * IN_COLS + ic) : '0;
       end
-      for (int i = 0; i < NUM_LANES; i++) fifo2_wr_valid[i] <= 1'b0;
-      byp_valid <= '0;
-    end else if (p_state == P_DISPATCH) begin
-      for (int i = 0; i < NUM_LANES; i++) fifo2_wr_valid[i] <= 1'b0;
-      byp_valid <= '0;
-
-      if (!disp_done && disp_can_write) begin
-        for (int L = 0; L < NUM_LANES; L++) begin
-          if (lane_active[L]) begin
-            if (POOL_BYPASS) begin
-              byp_data[L]  <= lane_val[L];
-              byp_valid[L] <= 1'b1;
-            end else begin
-              fifo2_wr_data[L]  <= lane_val[L];
-              fifo2_wr_valid[L] <= 1'b1;
-            end
-          end
-        end
-
-        if (disp_pc < POOL_W - 1) begin
-          disp_pc <= disp_pc + 1;
-        end else begin
-          disp_pc <= '0;
-          if (disp_pr < POOL_H - 1) begin
-            disp_pr <= disp_pr + 1;
-          end else begin
-            disp_pr <= '0;
-            if (disp_g < NUM_GROUPS - 1) begin
-              disp_g <= disp_g + 1;
-              // Advance every lane by NUM_LANES windows: whole rows plus a column step, wrapping at most once
-              // since a lane's column is below POOL_OUT_COLS; one add and compare, not a loop of subtractions.
-              for (int L = 0; L < NUM_LANES; L++) begin
-                automatic int c_tmp = lane_c[L] + ADV_C;
-                automatic int r_tmp = lane_r[L] + ADV_R + ((c_tmp >= POOL_OUT_COLS) ? 1 : 0);
-                if (c_tmp >= POOL_OUT_COLS) c_tmp = c_tmp - POOL_OUT_COLS;
-                lane_c[L]   <= c_tmp[$clog2(POOL_OUT_COLS+1)-1:0];
-                lane_r[L]   <= r_tmp[$clog2(POOL_OUT_ROWS+1)-1:0];
-                lane_win[L] <= lane_win[L] + NUM_LANES;
-              end
-            end else begin
-              disp_done <= 1'b1;
-            end
+    // The dispatcher's next position, as its update below makes it (a_disp_next ties the two), and the addresses read there.
+    always_comb begin
+      automatic logic adv_n, init_n;
+      automatic logic [ABW-1:0] act_rd_n;  // the bank pooling reads next cycle: act_rd as its update makes it (next_bank on a release)
+      automatic logic [$clog2(POOL_H+1)-1:0] pr_n;
+      automatic logic [$clog2(POOL_W+1)-1:0] pc_n;
+      automatic logic g_step;
+      init_n   = (p_state == P_IDLE);
+      adv_n    = (p_state == P_DISPATCH) && !disp_done && disp_can_write;
+      act_rd_n = p_release ? next_bank(act_rd) : act_rd;
+      pr_n     = disp_pr;
+      pc_n     = disp_pc;
+      g_step   = 1'b0;
+      if (init_n) begin
+        pr_n = '0;
+        pc_n = '0;
+      end else if (adv_n) begin
+        if (disp_pc < POOL_W - 1) pc_n = disp_pc + 1;
+        else begin
+          pc_n = '0;
+          if (disp_pr < POOL_H - 1) pr_n = disp_pr + 1;
+          else begin
+            pr_n   = '0;
+            g_step = (disp_g < NUM_GROUPS - 1);
           end
         end
       end
-    end else begin
-      for (int i = 0; i < NUM_LANES; i++) fifo2_wr_valid[i] <= 1'b0;
-      byp_valid <= '0;
+      am_re_n = (p_state == P_DISPATCH) || p_accept;
+      am_rbank_n = act_rd_n;
+      am_ridx_n  = FCNT_W'(init_n ? 0 : (g_step ? int'(disp_g) + 1 : int'(disp_g)));  // the identity build's groups are the blocks' elements
+      for (int L = 0; L < NUM_LANES; L++) begin
+        automatic int r_n, c_n;
+        automatic logic signed [31:0] ir, ic;
+        r_n = init_n ? (L / POOL_OUT_COLS) : int'(lane_r[L]);
+        c_n = init_n ? (L % POOL_OUT_COLS) : int'(lane_c[L]);
+        if (g_step) begin
+          c_n = int'(lane_c[L]) + ADV_C;
+          r_n = int'(lane_r[L]) + ADV_R + ((c_n >= POOL_OUT_COLS) ? 1 : 0);
+          if (c_n >= POOL_OUT_COLS) c_n = c_n - POOL_OUT_COLS;
+        end
+        ir = signed'(r_n * STRIDE_ROWS + int'(pr_n)) - signed'(PADDING);
+        ic = signed'(c_n * STRIDE_COLS + int'(pc_n)) - signed'(PADDING);
+        am_raddr_n[L] = ((ir >= 0) && (ir < IN_ROWS) && (ic >= 0) && (ic < IN_COLS)) ? AM_AW'(int'(act_rd_n) * SRAM_DEPTH + ir * IN_COLS + ic) : '0;
+      end
     end
+    always_comb
+      for (int L = 0; L < NUM_LANES; L++) begin
+        lane_active[L] = (lane_win[L] < MAXPOOL_OUT_COUNT);
+        lane_val[L] = lane_in_img[L] ? am_rdata[L] : sienna_fmt_pkg::LOWEST_VALUE;  // the pad: -infinity in floats, -128 in int8
+      end
+
+  `ifndef SYNTHESIS
+    // The synchronous read's address is the position's: what was read last cycle (am_raddr_n) is what the current position addresses.
+    logic [NUM_LANES-1:0][AM_AW-1:0] am_raddr_q;
+    always_ff @(posedge clk_i) am_raddr_q <= am_raddr_n;
+    a_disp_next: assert property (@(posedge clk_i) disable iff (!rstn_i) p_state == P_DISPATCH && !disp_done |-> am_raddr_q == am_raddr)
+      else $error("sienna_top: a_disp_next: the act_mem read was addressed for another position than the dispatcher's");
+  `endif
+    // One active lane without an L7 credit (L9 with a 1x1 pool) stalls the whole group, which keeps every lane on the same element.
+    always_comb begin
+      disp_can_write = 1'b1;
+      for (int L = 0; L < NUM_LANES; L++)
+        if (lane_active[L] && !pin_room[L]) disp_can_write = 1'b0;
+    end
+
+    always_ff @(posedge clk_i or negedge rstn_i) begin
+      if (!rstn_i || p_state == P_IDLE) begin
+        disp_g   <= '0;
+        disp_pr  <= '0;
+        disp_pc  <= '0;
+        disp_done <= '0;
+        for (int L = 0; L < NUM_LANES; L++) begin
+          lane_win[L] <= L[$clog2(MAXPOOL_OUT_COUNT+1)-1:0];
+          lane_r[L]   <= (L / POOL_OUT_COLS);
+          lane_c[L]   <= (L % POOL_OUT_COLS);
+        end
+        for (int i = 0; i < NUM_LANES; i++) fifo2_wr_valid[i] <= 1'b0;
+        byp_valid <= '0;
+      end else if (p_state == P_DISPATCH) begin
+        for (int i = 0; i < NUM_LANES; i++) fifo2_wr_valid[i] <= 1'b0;
+        byp_valid <= '0;
+
+        if (!disp_done && disp_can_write) begin
+          for (int L = 0; L < NUM_LANES; L++) begin
+            if (lane_active[L]) begin
+              if (POOL_BYPASS) begin
+                byp_data[L]  <= lane_val[L];
+                byp_valid[L] <= 1'b1;
+              end else begin
+                fifo2_wr_data[L]  <= lane_val[L];
+                fifo2_wr_valid[L] <= 1'b1;
+              end
+            end
+          end
+
+          if (disp_pc < POOL_W - 1) begin
+            disp_pc <= disp_pc + 1;
+          end else begin
+            disp_pc <= '0;
+            if (disp_pr < POOL_H - 1) begin
+              disp_pr <= disp_pr + 1;
+            end else begin
+              disp_pr <= '0;
+              if (disp_g < NUM_GROUPS - 1) begin
+                disp_g <= disp_g + 1;
+                // Advance every lane by NUM_LANES windows: whole rows plus a column step, wrapping at most once
+                // since a lane's column is below POOL_OUT_COLS; one add and compare, not a loop of subtractions.
+                for (int L = 0; L < NUM_LANES; L++) begin
+                  automatic int c_tmp = lane_c[L] + ADV_C;
+                  automatic int r_tmp = lane_r[L] + ADV_R + ((c_tmp >= POOL_OUT_COLS) ? 1 : 0);
+                  if (c_tmp >= POOL_OUT_COLS) c_tmp = c_tmp - POOL_OUT_COLS;
+                  lane_c[L]   <= c_tmp[$clog2(POOL_OUT_COLS+1)-1:0];
+                  lane_r[L]   <= r_tmp[$clog2(POOL_OUT_ROWS+1)-1:0];
+                  lane_win[L] <= lane_win[L] + NUM_LANES;
+                end
+              end else begin
+                disp_done <= 1'b1;
+              end
+            end
+          end
+        end
+      end else begin
+        for (int i = 0; i < NUM_LANES; i++) fifo2_wr_valid[i] <= 1'b0;
+        byp_valid <= '0;
+      end
+    end
+  end else begin : G_PSTREAM
+    // C14b: pool_stream replaces the dispatcher, FIFO2 and Maxpool_2D. It starts as pooling accepts a set, reads the bank act_rd (which
+    // holds until the release), and is done once every lane's windows have gone into dropout: the release, then P_WAIT for dropout.
+    assign am_re_n    = 1'b1;   // the banks' read register follows act_rd: a lane's word is the bank's read a cycle before
+    assign am_rbank_n = act_rd;
+    assign am_ridx_n  = '0;     // the identity pool's index; unused here
+    assign ps_start   = p_accept;
+    always_ff @(posedge clk_i or negedge rstn_i)
+      if (!rstn_i) disp_done <= 1'b0;
+      else if (p_state == P_IDLE) disp_done <= 1'b0;
+      else if (p_state == P_DISPATCH && ps_done) disp_done <= 1'b1;
+    always_comb
+      for (int i = 0; i < NUM_LANES; i++) begin  // the dispatcher's put to FIFO2 has no counterpart: the trace shows the bank reads instead
+        fifo2_wr_valid[i] = 1'b0;
+        fifo2_wr_data[i]  = '0;
+        byp_data[i]       = '0;
+      end
+    assign byp_valid = '0;
+    pool_stream #(
+        .N          (N),
+        .NUM_LANES  (NUM_LANES),
+        .IN_ROWS    (IN_ROWS),
+        .IN_COLS    (IN_COLS),
+        .POOL_H     (POOL_H),
+        .POOL_W     (POOL_W),
+        .STRIDE_ROWS(STRIDE_ROWS),
+        .STRIDE_COLS(STRIDE_COLS),
+        .PADDING    (PADDING),
+        .DATA_WIDTH (DATA_WIDTH)
+    ) pstream (
+        .clk_i      (clk_i),
+        .rstn_i     (rstn_i),
+        .start_i    (ps_start),
+        .idle_o     (ps_idle),
+        .done_o     (ps_done),
+        .rd_en_o    (ps_rd_en),
+        .rd_idx_o   (ps_rd_idx),
+        .rd_data_i  (am_rdata),
+        .out_valid_o(ps_out_valid),
+        .out_data_o (ps_out_data),
+        .out_ready_i(ps_out_ready),
+        .win_cnt_o  (ps_win_cnt)
+    );
+`ifndef SYNTHESIS
+    a_ps_start_idle: assert property (@(posedge clk_i) disable iff (!rstn_i) ps_start |-> ps_idle)
+      else $error("sienna_top: a_ps_start_idle: pooling accepted a set while pool_stream still held the last");
+    a_ps_done_dispatch: assert property (@(posedge clk_i) disable iff (!rstn_i) ps_done |-> p_state == P_DISPATCH)
+      else $error("sienna_top: a_ps_done_dispatch: pool_stream finished a set pooling was not running");
+`endif
   end
 
   // =========================================================================
@@ -1172,7 +1214,7 @@ module sienna_pipe #(
   // Pooling completes sets in id order: a partial in one cycle, never right after another completion, so pulses stay one cycle.
   assign p_null = (p_state == P_IDLE) && (gp_sets != 0) && (set_accum[p_next_id] || set_hold[p_next_id]) && !complete_q;
   assign p_accept = (p_state == P_IDLE) && (gp_sets != 0) && !set_accum[p_next_id] && !set_hold[p_next_id] && act_full[act_rd];
-  assign p_release = (p_state == P_DISPATCH) && disp_done;  // the bank is copied into FIFO2
+  assign p_release = (p_state == P_DISPATCH) && disp_done;  // the bank is read out: dispatched, or every window into dropout
   assign pool_done = (p_state == P_WAIT) && streaming_complete;
 
   always_ff @(posedge clk_i or negedge rstn_i) begin
@@ -1722,12 +1764,12 @@ module sienna_pipe #(
     end
 
   // =========================================================================
-  // POOLING LANES: FIFO2 -> maxpool -> dropout on credit links (L8); each lane counts its set's windows out of maxpool and dropout
+  // POOLING LANES: the dispatcher -> dropout (identity) or pool_stream -> dropout on credit links; each lane counts its set's windows out
   // =========================================================================
   always_comb begin
     for (int i = 0; i < NUM_LANES; i++) begin
-      lane_windows_total[i] = (MAXPOOL_OUT_COUNT[TOT_W-1:0] / NUM_LANES) +
-                              ((i < (MAXPOOL_OUT_COUNT % NUM_LANES)) ? 1'b1 : 1'b0);
+      lane_windows_total[i] = POOL_BYPASS ? (MAXPOOL_OUT_COUNT[TOT_W-1:0] / NUM_LANES) + ((i < (MAXPOOL_OUT_COUNT % NUM_LANES)) ? 1'b1 : 1'b0)
+                                          : TOT_W'(ps_win_cnt[i]);  // pool_stream: the windows the lane owns
     end
   end
 

@@ -48,6 +48,8 @@ GPNAE/src/lane/gpnae_post.sv
 GPNAE/src/lane/gpnae_tail.sv
 GPNAE/src/lane/gpnae.sv
 src/pool/Maxpool_2D.sv
+src/pool/ps_mq.sv
+src/pool/pool_stream.sv
 src/dropout/dropout.sv
 src/fifo/fwft.sv
 src/lanes/requant_lanes.sv

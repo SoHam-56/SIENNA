@@ -176,15 +176,31 @@ def identity_pool(ph: int, pw: int, pad: int, sr: int = None, sc: int = None) ->
     return ph == 1 and pw == 1 and pad == 0 and (sr or 1) == 1 and (sc or 1) == 1
 
 
-def out_order(W: int, lanes: int, N: int, identity: bool, packed: bool = False) -> tuple:
+def out_order(W: int, lanes: int, N: int, identity: bool, packed: bool = False, pool: tuple = None) -> tuple:
     """(lane, j) of each of a set's W windows: the pipeline lane that outputs it and its place in that lane's words. With the identity pool
     each pooling lane passes its own GPNAE lane's block (sienna_pipe's per-lane activation banks): lane w // PER, word w % PER, or for a
-    packed set lane (row // PER) * N + col, word row % PER (sienna_pipe's am_entry). With any other pool the dispatcher's round robin:
-    lane w % lanes, word w // lanes. TB_sienna's tb_out_win is the inverse."""
+    packed set lane (row // PER) * N + col, word row % PER (sienna_pipe's am_entry). With any other pool (pool = (ph, pw, pad[, sr, sc]),
+    the stride the pool's unless given, on the N x N image) pool_stream's order (C14b): the lane holding the window's last in-image element
+    (element r * N + c of the row-major image, lane element // PER), its windows in raster order. TB_sienna's tb_out_win is the inverse."""
     w = np.arange(W)
-    if not identity:
-        return w % lanes, w // lanes
     per = N * N // lanes
+    if not identity:
+        if pool is None:
+            raise ValueError("out_order: a pool other than the identity needs its geometry (pool=(ph, pw, pad[, sr, sc]))")
+        ph, pw, pad = pool[:3]
+        sr, sc = (pool[3], pool[4]) if len(pool) > 3 else (ph, pw)
+        oh, ow = (N + 2 * pad - ph) // sr + 1, (N + 2 * pad - pw) // sc + 1
+        if oh * ow != W:
+            raise ValueError(f"out_order: {W} windows, but the pool {pool} on {N} x {N} gives {oh} x {ow}")
+        lr = np.minimum((w // ow) * sr - pad + ph - 1, N - 1)
+        lc = np.minimum((w % ow) * sc - pad + pw - 1, N - 1)
+        lane = (lr * N + lc) // per
+        j = np.zeros(W, dtype=np.int64)
+        seen = {}
+        for i in range(W):  # raster order: each lane's windows count up
+            j[i] = seen.get(int(lane[i]), 0)
+            seen[int(lane[i])] = j[i] + 1
+        return lane, j
     if packed:
         r, c = w // N, w % N
         return (r // per) * N + c, r % per
@@ -192,10 +208,9 @@ def out_order(W: int, lanes: int, N: int, identity: bool, packed: bool = False) 
 
 
 def cfg_out_lanes(cfg: dict, W: int, packed: bool = False):
-    """out_order's lanes for a test cfg's pool (its defaults as the goldens take them: 2x2, padding 1), or None for the round robin."""
-    if not identity_pool(cfg.get("pool_h", 2), cfg.get("pool_w", 2), cfg.get("padding", 1)):
-        return None
-    return out_order(W, cfg.get("lanes", 32), cfg.get("n", 16), True, packed)[0]
+    """out_order's lanes for a test cfg's pool (its defaults as the goldens take them: 2x2, padding 1, the stride the pool's)."""
+    ph, pw, pad = cfg.get("pool_h", 2), cfg.get("pool_w", 2), cfg.get("padding", 1)
+    return out_order(W, cfg.get("lanes", 32), cfg.get("n", 16), identity_pool(ph, pw, pad), packed, (ph, pw, pad))[0]
 
 
 def dropout_keep(n: int, p: float, seed: int, num_lanes: int, lane_of=None) -> np.ndarray:
@@ -278,7 +293,8 @@ def _is_greater_bits(a: int, b: int, f) -> bool:
 
 
 def _maxpool_bits(x, ph: int, pw: int, pad: int, f) -> np.ndarray:
-    """sienna_top's dispatcher order: window rows outer, columns inner, -infinity outside, a running max from -infinity."""
+    """Window rows outer, columns inner, -infinity outside, a running max from -infinity, the earlier on a tie (the dispatcher's order;
+    pool_stream's separable fold keeps the earlier element on ties too, so it gives the same bits, the zero's sign included)."""
     H, W = x.shape
     ninf = (1 << (f.w - 1)) | (f.emax << f.m)
     oh, ow = (H + 2 * pad - ph) // ph + 1, (W + 2 * pad - pw) // pw + 1
@@ -1436,7 +1452,7 @@ def truth_test(N: int, fmt: str, lanes: int) -> dict:
                     add(f"activation {func}", truth.gate("int8", func, X[m], Aw[m], quant=q8[e], bound=_act_bound(func)))
                 else:
                     add(f"activation {func}", truth.gate(fmt, func, X[m], Aw[m], bound=_act_bound(func)))
-            ol, oj = out_order(W, lanes, N, ident, sw["sh"] != 0)  # each window's lane and word: the dump's (lane, j) to window order
+            ol, oj = out_order(W, lanes, N, ident, sw["sh"] != 0, (ph, pw, pad))  # each window's lane and word: the dump's (lane, j) to window order
             win = {(int(a), int(b)): w for w, (a, b) in enumerate(zip(ol, oj))}
             pk_ = g["P"].get(k, {})
             Pw = _full({win.get(lj, -1 - i): v for i, (lj, v) in enumerate(pk_.items())}, W, f"pass {tag} set {k}'s dropout inputs")
@@ -4241,6 +4257,36 @@ def pkg_guard(pkg: str, *args) -> tuple:
 
 
 @selftest
+def test_pool_stream_order():
+    """out_order for a pool other than the identity is pool_stream's (C14b): each window on the lane holding the last in-image element its
+    raster fold visits, each lane's windows in raster order; checked against that walk, element by element, over shapes and lane counts."""
+    for N, lanes in ((8, 2), (8, 8), (8, 32), (16, 4), (16, 64), (32, 128)):
+        for ph, pw, pad in ((2, 2, 1), (2, 2, 0), (3, 3, 1), (1, 1, 0), (3, 2, 1)):
+            if pad >= ph or pad >= pw:
+                continue
+            per, oh, ow = N * N // lanes, (N + 2 * pad - ph) // ph + 1, (N + 2 * pad - pw) // pw + 1
+            W = oh * ow
+            ident = reg.identity_pool(ph, pw, pad)
+            ol, oj = reg.out_order(W, lanes, N, ident, False, (ph, pw, pad))
+            want, nxt = [], {}
+            for w in range(W):
+                last = None
+                for pr in range(ph):
+                    for pc in range(pw):
+                        r, c = (w // ow) * ph + pr - pad, (w % ow) * pw + pc - pad
+                        if 0 <= r < N and 0 <= c < N:
+                            last = r * N + c
+                lane = last // per
+                want.append((lane, nxt.get(lane, 0)))
+                nxt[lane] = nxt.get(lane, 0) + 1
+            got = list(zip(ol.tolist(), oj.tolist()))
+            assert got == want, (N, lanes, ph, pw, pad, [i for i in range(W) if got[i] != want[i]][:5])
+            assert sorted(got) == sorted(set(got)), (N, lanes, ph, pw, pad)  # no (lane, word) twice
+            if not ident:
+                assert reg.cfg_out_lanes({"n": N, "lanes": lanes, "pool_h": ph, "pool_w": pw, "padding": pad}, W).tolist() == ol.tolist()
+
+
+@selftest
 def test_busy_writes_hit_the_running_activation():
     g = gpnae_model  # a landed +coef_busy write must change the running activation's own words, so a bypassed interlock shows in its outputs
     for fmt in reg.FORMATS:
@@ -4322,14 +4368,14 @@ def _synthetic_truth(mod=None) -> dict:
                     C = np.asarray(C, np.int64).ravel()
                     arrs = {"pre": C << 16, "post": C.copy(), "X": C.copy(), "A": np.asarray(Aout, np.int64).ravel(),
                             "P": np.asarray(Pool, np.int64).ravel(),
-                            "keep": dropout_keep(W, p, seed, lanes, out_order(W, lanes, N, identity_pool(pkg["POOL_H"], pkg["POOL_W"], pkg["PADDING"]))[0]).astype(int),
+                            "keep": dropout_keep(W, p, seed, lanes, out_order(W, lanes, N, identity_pool(pkg["POOL_H"], pkg["POOL_W"], pkg["PADDING"]), pool=(pkg["POOL_H"], pkg["POOL_W"], pkg["PADDING"]))[0]).astype(int),
                             "D": np.asarray(Dw, np.int64).ravel(), "Ab": Ab, "Bb": Bb}
                     if mod:
                         mod(tag, k, arrs)
                     out += [f"M {tag} {r} {e} {int(arrs['pre'][e]) & 0xFFFFFFFF:08x} {int(arrs['post'][e]):04x}" for e in range(N * N)]
                     out += [f"X {tag} {k} {e} {int(arrs['X'][e]):04x}" for e in range(N * N)]
                     out += [f"A {tag} {k} {e} {int(arrs['A'][e]):04x}" for e in range(N * N)]
-                    ol, oj = out_order(W, lanes, N, identity_pool(pkg["POOL_H"], pkg["POOL_W"], pkg["PADDING"]))
+                    ol, oj = out_order(W, lanes, N, identity_pool(pkg["POOL_H"], pkg["POOL_W"], pkg["PADDING"]), pool=(pkg["POOL_H"], pkg["POOL_W"], pkg["PADDING"]))
                     out += [f"P {tag} {k} {ol[w]} {oj[w]} {int(arrs['P'][w]):04x} {int(arrs['keep'][w])}" for w in range(W)]
                     out += [f"D {tag} {k} {i} {int(arrs['D'][i]):04x}" for i in range(W)]
             with open(TRUTH_DUMP, "w") as fh:
@@ -4732,7 +4778,7 @@ def _residual_syn_dump(name: str, fault=None) -> list:
                 out.extend(f"A {tag} {k} {e} {int(Aout[e]) & 0xFF:02x}" for e in range(N * N))
                 Pl = _maxpool_int(np.asarray(Aout).reshape(N, N), ph, pw, pad).ravel()
                 W = Pl.size
-                ol, oj = out_order(W, lanes, N, identity_pool(ph, pw, pad))
+                ol, oj = out_order(W, lanes, N, identity_pool(ph, pw, pad), pool=(ph, pw, pad))
                 kp = dropout_keep(W, p, set_dropout_seed(kn["dropout_seed"], k), lanes, ol) if kn["training_mode"] else np.ones(W, bool)
                 Dv = np.where(kp, Pl, drop_zp(act, act_rq))
                 out.extend(f"P {tag} {k} {ol[w]} {oj[w]} {int(Pl[w]) & 0xFF:02x} {int(kp[w])}" for w in range(W))

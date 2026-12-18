@@ -20,11 +20,26 @@ module TB_sienna #(
 );
   // The window a pipeline's lane l carries as its j-th output word of a set (every mode's output capture). With the identity pool (1x1,
   // stride 1, no padding) each pooling lane passes its own GPNAE lane's block (sienna_pipe's per-lane activation banks): element j of
-  // lane l's block, as am_entry places it (packed: down column l % N). With any other pool the dispatcher's round robin: j*NUM_LANES + l.
+  // lane l's block, as am_entry places it (packed: down column l % N). With any other pool pool_stream's order (C14b): lane l emits the
+  // windows whose last in-image element is in its block (element k * PER .. of the row-major image), in raster order.
   localparam bit TB_IDENTITY_POOL = (POOL_H == 1) && (POOL_W == 1) && (STRIDE_ROWS == 1) && (STRIDE_COLS == 1) && (PADDING == 0);
+  localparam int TB_POOL_OR = (IN_ROWS + 2 * PADDING - POOL_H) / STRIDE_ROWS + 1;
+  localparam int TB_POOL_OC = (IN_COLS + 2 * PADDING - POOL_W) / STRIDE_COLS + 1;
+  int tb_pool_win[NUM_LANES][$];  // pool_stream's order: lane l's j-th window
+  initial
+    if (!TB_IDENTITY_POOL)
+      for (int o = 0; o < TB_POOL_OR; o++)
+        for (int c = 0; c < TB_POOL_OC; c++) begin
+          automatic int lr, lc;
+          lr = o * STRIDE_ROWS - PADDING + POOL_H - 1;
+          lc = c * STRIDE_COLS - PADDING + POOL_W - 1;
+          if (lr > IN_ROWS - 1) lr = IN_ROWS - 1;
+          if (lc > IN_COLS - 1) lc = IN_COLS - 1;
+          tb_pool_win[(lr * IN_COLS + lc) / (N * N / NUM_LANES)].push_back(o * TB_POOL_OC + c);
+        end
   function automatic int tb_out_win(input int l, input int j, input bit pk);
     automatic int per = N * N / NUM_LANES;
-    if (!TB_IDENTITY_POOL) return j * NUM_LANES + l;
+    if (!TB_IDENTITY_POOL) return (j < tb_pool_win[l].size()) ? tb_pool_win[l][j] : 1 << 30;  // past any set: the capture reports it
     return pk ? ((l / N) * per + j) * N + (l % N) : l * per + j;
   endfunction
   if (MODE == 0) begin : g_pipeline
@@ -360,8 +375,7 @@ module TB_sienna #(
                                                   .drained_i(drained && out_adv == OUT_CAP && out_owed[l] == 0 && !out_cr[l]), .lnk(out_lnk[l]));
     end
 
-    // The window lane L's j-th word of a set carries: with the identity pool, element j of lane L's block (sienna_pipe's am_entry: each lane
-    // passes its own GPNAE lane's block); with any other pool, window j*NUM_LANES + L (the dispatcher's round robin).
+    // The window lane L's j-th word of a set carries: tb_out_win's (the identity pool's block order, or pool_stream's).
     function automatic int out_win(input int l, input int j, input bit pk);
       return tb_out_win(l, j, pk);
     endfunction
@@ -446,9 +460,9 @@ module TB_sienna #(
       end
     end
 
-    // Every lane link holds all its slots: L4 32, L5 the collector's, the pooling input (FIFO2, or L9 with a 1x1 pool) and L9 out_adv.
+    // Every lane link holds all its slots: L4 32, L5 the collector's, the pooling input (L9's credits through dropout) and L9 out_adv.
     function automatic bit lanes_home(output string why);
-      automatic int pin = TB_POOL_BYPASS ? out_adv : 16;
+      automatic int pin = out_adv;  // the pooling input's credits are L9's through dropout (the dispatcher's, or pool_stream's)
       for (int l = 0; l < NUM_LANES; l++)
         if (g_pipeline.dut.G_SET.G_COPY[0].pipe.l4_cnt[l] !== 32 || g_pipeline.dut.G_SET.G_COPY[0].pipe.l5_out[l] !== TB_L5 || g_pipeline.dut.G_SET.G_COPY[0].pipe.pin_cnt[l] !== pin || out_held[l] !== out_adv ||
             out_owed[l] !== 0) begin
@@ -2417,8 +2431,7 @@ module TB_sienna #(
       end
     end
 
-    // Results per set in window order, whatever each lane's stalls; empty for partial sums. Lane L's j-th word is element j of lane L's
-    // block with the identity pool (each pooling lane passes its own GPNAE lane's block), window j*NUM_LANES + L with any other pool.
+    // Results per set in window order, whatever each lane's stalls; empty for partial sums. Lane L's j-th word is tb_out_win's window.
     function automatic int ly_win(input int l, input int j, input bit pk);
       return tb_out_win(l, j, pk);
     endfunction

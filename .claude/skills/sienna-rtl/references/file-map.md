@@ -27,14 +27,15 @@ The repo has two git submodules, `GPNAE` and `SystolicMesh`, each with its own n
 | `lanes/requant_lanes.sv` | 53 | live (int8) | One `int8Requantizer` per lane on the mesh's int32 sums, with each beat's tag (destination, hold or add) beside it for `req_lat()` cycles |
 | `lanes/add_lanes.sv` | 54 | live (int8) | The residual ADD: one `int8QuantizedAdder` per lane on an add set's requantized beat and the `hold_mem` beat of the same index, the tag riding beside it for `qadd_lat()` cycles; `busy_o` while a beat is inside |
 | `sienna_add_pkg.sv` | 18 | live | `add_words_t`, an add set's 110-bit ADD words (zp1, zp2, m1, m2, shift, zpo, amin, amax), shared by `set_side_t`, `sienna_top` and `add_lanes` |
-| `fifo/fwft.sv` | — | live | First-word-fall-through FIFO on credit links (L7 in, L8 out) since 2026-10-07; no overwrite |
+| `fifo/fwft.sv` | — | live | First-word-fall-through FIFO on credit links; FIFO2 (L7 in, L8 out) is gone from sienna_pipe since C14b; no overwrite |
 | `top/sienna_set_side.svh` | 24 | live | `set_side_t`, the L0 host link's per-set sideband, included by sienna_top, sienna_layer, sienna_multi and their TBs |
 
 ### `src/pool/`, `src/dropout/`
 
 | File | Lines | Status | What it is |
 |---|---|---|---|
-| `src/pool/Maxpool_2D.sv` | — | live | 2-D max pooling with FP32-aware comparison, on credit links since 2026-10-07 |
+| `src/pool/Maxpool_2D.sv` | — | unused by sienna_pipe since C14b | 2-D max pooling with FP32-aware comparison, on credit links since 2026-10-07; its unit benches still run |
+| `src/pool/pool_stream.sv`, `src/pool/ps_mq.sv` | — | live (C14b) | Streaming separable max pool for every pool but the identity: each lane reads its own 1W1R activation bank in order, row-segment maxima cross lanes on +1 links, column folds on +V (row lanes) or +1 vectors (block lanes); a lane emits the windows it owns (last in-image element in its block) in raster order, on dropout's credits. Unit bench `testbenches/unit/TB_pool_stream.sv` with `scripts/pool_stream_vectors.py` |
 | `src/dropout/dropout.sv` | — | live | LFSR dropout on credit links since 2026-10-07 (passes its output credits through). `training_mode` is tied low at the top level, so it is a pass-through |
 
 ### `testbenches/`

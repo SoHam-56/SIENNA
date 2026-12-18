@@ -131,7 +131,9 @@ GPNAE_FILES = \
 	lane/gpnae.sv
 
 MAXPOOL_FILES = \
-	Maxpool_2D.sv
+	Maxpool_2D.sv \
+	ps_mq.sv \
+	pool_stream.sv
 
 DROPOUT_FILES = \
 	dropout.sv

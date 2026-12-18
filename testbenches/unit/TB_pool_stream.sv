@@ -30,11 +30,12 @@ module TB_pool_stream #(
   logic [NUM_LANES-1:0]          rd_en, out_v, out_rdy;
   logic [NUM_LANES-1:0][LAW-1:0] rd_idx;
   logic [NUM_LANES-1:0][DW-1:0]  rd_data, out_d;
+  logic [NUM_LANES-1:0][31:0]    win_cnt;
 
   pool_stream #(.N(N), .NUM_LANES(NUM_LANES), .IN_ROWS(IN_ROWS), .IN_COLS(IN_COLS), .POOL_H(POOL_H), .POOL_W(POOL_W),
                 .STRIDE_ROWS(STRIDE_ROWS), .STRIDE_COLS(STRIDE_COLS), .PADDING(PADDING)) dut (
       .clk_i(clk), .rstn_i(rstn), .start_i(start), .idle_o(idle), .done_o(done), .rd_en_o(rd_en), .rd_idx_o(rd_idx), .rd_data_i(rd_data),
-      .out_valid_o(out_v), .out_data_o(out_d), .out_ready_i(out_rdy));
+      .out_valid_o(out_v), .out_data_o(out_d), .out_ready_i(out_rdy), .win_cnt_o(win_cnt));
 
   logic [DW-1:0] img[N*N];
   logic [DW-1:0] exp_w[W];
@@ -113,6 +114,11 @@ module TB_pool_stream #(
         $display("[FAIL] set %0d: no done after %0d cycles", s, cyc);
         bad++;
       end
+      for (int k = 0; k < NUM_LANES; k++)
+        if (win_cnt[k] != cnt[k]) begin
+          if (bad < 20) $display("[FAIL] lane %0d: win_cnt_o %0d, expected %0d", k, win_cnt[k], cnt[k]);
+          bad++;
+        end
       for (int k = 0; k < NUM_LANES; k++)
         if (got[k] != int'(cnt[k])) begin
           if (bad < 20) $display("[FAIL] set %0d lane %0d: %0d windows out of %0d", s, k, got[k], cnt[k]);

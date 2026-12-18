@@ -40,7 +40,8 @@ module pool_stream #(
     input  logic [NUM_LANES-1:0][DATA_WIDTH-1:0] rd_data_i,
     output logic [NUM_LANES-1:0]                 out_valid_o,
     output logic [NUM_LANES-1:0][DATA_WIDTH-1:0] out_data_o,
-    input  logic [NUM_LANES-1:0]                 out_ready_i
+    input  logic [NUM_LANES-1:0]                 out_ready_i,
+    output logic [NUM_LANES-1:0][31:0]           win_cnt_o    // a constant: the windows lane k emits per set (it owns)
 );
   // ── geometry ──
   localparam int PAD = PADDING, PH = POOL_H, PW = POOL_W, SR = STRIDE_ROWS, SC = STRIDE_COLS;
@@ -429,6 +430,7 @@ module pool_stream #(
     assign out_valid_o[k] = ord_v;
     assign out_data_o[k]  = rb_q;
     assign lane_done[k]   = int'(eptr) == MO && (!ord_v || out_ready_i[k]);
+    assign win_cnt_o[k]   = 32'(MO);
 
     if (ROWL) begin : G_ROW
       // ── row lanes: H spans cross lanes; V partials come down the +V link ──

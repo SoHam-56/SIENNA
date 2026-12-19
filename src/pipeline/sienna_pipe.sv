@@ -99,7 +99,7 @@ module sienna_pipe #(
   localparam int MP_CRW = $clog2(MP_WIN + 1);
   localparam int MP_AHEAD = 2;  // windows maxpool grants ahead, so FIFO2 streams one element a cycle
   localparam int LANE_K = 32;
-  // gpnae_pkg::lane_join (which this file is compiled ahead of): sets per barrel group, ceil((LOOP + 1) / n) capped at K / n and the FIFO's.
+  // A copy of gpnae_pkg::lane_join (this file once compiled ahead of the package): sets per barrel group, ceil((LOOP + 1) / n) capped at K / n and the FIFO's.
   function automatic int join_of(input int n, input int k, input int fifo, input int loop);
     int j;
     if (n <= 0 || n >= k) return 1;

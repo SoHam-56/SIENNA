@@ -145,13 +145,16 @@ CREDIT_FILES = \
 	credit_link_checker.sv \
 	../mem/mem_array.sv
 
+# gpnae_pkg compiles right after the format package: sienna_pipe declares gpnae_pkg types (C14's descriptor tables), and VCS and xsim
+# take a package only once it is compiled (Verilator resolves the order itself, so its lint passed): as src/sienna_rtl.f has it.
 DESIGN_FILES = \
 	$(SM_LIB_DIR)/src/fmt/sienna_fmt_pkg.sv \
+	$(GPNAE_DIR)/lane/gpnae_pkg.sv \
 	$(addprefix $(SM_LIB_DIR)/src/credit/,$(CREDIT_FILES)) \
 	$(addprefix $(SRC_DIR)/,$(TOP_FILES)) \
 	$(addprefix $(SM_DIR)/,$(SM_FILES)) \
 	$(addprefix $(SM_LIB_DIR)/,$(SM_LIB_FILES)) \
-	$(addprefix $(GPNAE_DIR)/,$(GPNAE_FILES)) \
+	$(addprefix $(GPNAE_DIR)/,$(filter-out lane/gpnae_pkg.sv,$(GPNAE_FILES))) \
 	$(addprefix $(MAXPOOL_DIR)/,$(MAXPOOL_FILES)) \
 	$(addprefix $(DROPOUT_DIR)/,$(DROPOUT_FILES))
 

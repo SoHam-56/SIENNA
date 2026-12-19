@@ -248,8 +248,10 @@ module TB_sienna #(
     int total_elements = 0, exact_passed = 0, tol_passed = 0, failed = 0;
 
     // ── Cycle counter (free-running, for heartbeat timestamps) ────────────
+    // The TB's counters with an initializer (here and below) are written by plain always @(posedge): an initializer is a second writer,
+    // which IEEE 1800 9.2.2.4 forbids for an always_ff variable (VCS ICPD_INIT).
     longint cycle_count = 0;
-    always_ff @(posedge clk_i) cycle_count <= cycle_count + 1;
+    always @(posedge clk_i) cycle_count <= cycle_count + 1;
 
     // ── Clock ─────────────────────────────────────────────────────────────
     initial begin
@@ -1776,7 +1778,7 @@ module TB_sienna #(
     // ── Review Focus 4: four partial sets of zeros, then set k_accum_passes-1's own passes ─────
     // Only the last set has a result: one L3 set of beats and one L6 bank; the partial sets spend no L3 or L6 credit.
     int acc_beats = 0, acc_banks = 0;
-    always_ff @(posedge clk_i) begin
+    always @(posedge clk_i) begin
       if (acc_on) begin  // its words and boundaries come from the L9 consumer
         if (dut.G_SET.G_COPY[0].pipe.wide_rd_valid) acc_beats <= acc_beats + 1;
         if (dut.G_SET.G_COPY[0].pipe.bank_done) acc_banks <= acc_banks + 1;
@@ -2367,7 +2369,7 @@ module TB_sienna #(
     logic sd_fadd = 1'b0, sd_ain = 1'b0;
     logic [SDW-1:0] sd_hid = '0, sd_gnid = '0, sd_gsid = '0;
     logic [NUM_LANES-1:0][7:0] sd_hd = '0, sd_fd = '0, sd_q1 = '0, sd_q2 = '0;
-    always_ff @(posedge clk_i) begin
+    always @(posedge clk_i) begin
       sd_rst <= !rstn_i || restream;  // +between's second run numbers its sets from 0 again
       {sd_hacc, sd_gacc, sd_rd, sd_ghold, sd_gpack, sd_hwr, sd_fv, sd_fadd, sd_ain} <=
           {dut.G_LAYER.pipe.host_accept, dut.G_LAYER.pipe.g_accept, dut.G_LAYER.pipe.wide_rd_valid, dut.G_LAYER.pipe.g_hold, dut.G_LAYER.pipe.g_pack, dut.G_LAYER.pipe.hold_wr_s,
@@ -2453,7 +2455,7 @@ module TB_sienna #(
     logic [DATA_WIDTH-1:0] res_q[$];
     int bounds[$];
     longint t_done = 0;
-    always_ff @(posedge clk_i) begin
+    always @(posedge clk_i) begin
       if (!rstn_i || restream) begin  // a mid-stream reset drops the cut pass's results; +between's first run was written out
         for (int l = 0; l < NUM_LANES; l++) lane_q[l].delete();
         res_q.delete();
@@ -3149,7 +3151,7 @@ module TB_sienna #(
     longint last_done = 0;
     longint busy_mesh = 0, busy_act = 0;
 
-    always_ff @(posedge clk_i) begin
+    always @(posedge clk_i) begin
       if (rstn_i) begin
         for (int lane = 0; lane < NUM_LANES; lane++) if (result_valid_o[lane]) lane_q[lane].push_back(final_result_o[lane]);
         if (pipeline_complete_o) begin
@@ -3716,7 +3718,7 @@ module TB_sienna #(
     endfunction
 
     longint cyc = 0;
-    always_ff @(posedge clk_i) cyc <= cyc + 1;  // nonblocking, as in the layer mode: a blocking ++ raced its readers under --threads
+    always @(posedge clk_i) cyc <= cyc + 1;  // nonblocking, as in the layer mode: a blocking ++ raced its readers under --threads
 
     // Per copy: the sets it was given, in order; per lane of each copy, the words of its current set.
     // Keyed by int: Verilator dropped updates to a one-element fixed array of queues.

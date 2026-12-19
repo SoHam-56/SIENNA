@@ -57,7 +57,7 @@ module TB_pool_stream #(
 
   // Random back-pressure.
   int unsigned rs = SEED;
-  always_ff @(posedge clk) begin
+  always @(posedge clk) begin
     for (int k = 0; k < NUM_LANES; k++) begin
       rs = rs * 1103515245 + 12345;
       out_rdy[k] <= ((rs >> 16) % 100) < READY_PCT;

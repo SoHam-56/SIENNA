@@ -111,13 +111,6 @@ module sienna_axi_core #(
   localparam int RPB        = WPB / LPB;      // words per lane in a beat: R consecutive words of every lane when there are fewer lanes than words
   localparam int GROUPS     = NUM_LANES / LPB;
   localparam int OAW        = $clog2(OUT_DEPTH);
-`ifdef FMT_INT8
-  localparam logic [7:0] FMT_CODE = 8'd2;
-`elsif FMT_BF16
-  localparam logic [7:0] FMT_CODE = 8'd1;
-`else
-  localparam logic [7:0] FMT_CODE = 8'd0;
-`endif
 
   if (AXIS_W != N * DW) begin : G_BAD_AXIS_W
     $fatal(1, "sienna_axi_core: AXIS_W %0d must be one row, N * DATA_WIDTH = %0d", AXIS_W, N * DW);
@@ -483,7 +476,7 @@ module sienna_axi_core #(
       AXIL_AW'('h10): rd = out_sent;
       AXIL_AW'('h14): rd = {23'd0, coef_addr};
       AXIL_AW'('h1C): rd = sets;
-      AXIL_AW'('h20): rd = {FMT_CODE, 8'(N), 8'(NUM_LANES), 8'(TILE_SIZE)};
+      AXIL_AW'('h20): rd = {sienna_fmt_pkg::FORMAT_CODE, 8'(N), 8'(NUM_LANES), 8'(TILE_SIZE)};
       AXIL_AW'('h24): rd = {16'(AXIS_W), 16'(CFG_WORDS)};
       AXIL_AW'('h28): rd = {16'(BIAS_BEATS), 16'(WC_TILES)};
 `ifdef SIENNA_LANE_BLOCKS

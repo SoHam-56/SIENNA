@@ -2339,7 +2339,7 @@ module TB_sienna #(
     );
 
     longint cycle = 0;
-    always_ff @(posedge clk_i) cycle <= cycle + 1;
+    always @(posedge clk_i) cycle <= cycle + 1;
     longint t0 = 0;  // the pass's configure: +mid_reset and first_hold count from it
     bit streaming = 0;
     bit meas_clr = 0;  // set over each pass's configure edge: the measurements below restart with the pass
@@ -2491,7 +2491,7 @@ module TB_sienna #(
 
     // int8: the epilogue beside the next bias row; the layer says which W row it took as a block's bias.
     int ei = 0;
-    always_ff @(posedge clk_i)
+    always @(posedge clk_i)
       if (!rstn_i || restream) ei <= 0;
       else if (sienna_fmt_pkg::HAS_REQUANT_EPILOGUE && dut.G_LAYER.sched.wl_take_bias) ei <= ei + 1;
 
@@ -3141,7 +3141,7 @@ module TB_sienna #(
         .dropout_busy_o             (dropout_busy_tb)
     );
 
-    always_ff @(posedge clk_i) cycle <= cycle + 1;
+    always @(posedge clk_i) cycle <= cycle + 1;
 
     // ── Output capture: per lane, then a set at a time in window order (lane L's j-th word to tb_out_win's window; these sets are unpacked) ──
     logic [DATA_WIDTH-1:0] lane_q[NUM_LANES][$];

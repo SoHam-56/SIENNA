@@ -57,7 +57,7 @@ module TB_sienna #(
   logic clk_i = 0, rstn_i = 0;
   always #5 clk_i = ~clk_i;
   longint cycle = 0;
-  always_ff @(posedge clk_i) cycle <= cycle + 1;
+  always @(posedge clk_i) cycle <= cycle + 1;
 
   // ── K wrapper instances and their bus signals ──
   logic [11:0] awaddr[K], araddr[K];
@@ -186,7 +186,7 @@ module TB_sienna #(
     logic [SDW-1:0] sd_hid = '0, sd_gnid = '0, sd_gsid = '0;
     logic [NUM_LANES-1:0][7:0] sd_hd = '0, sd_fd = '0, sd_q1 = '0, sd_q2 = '0;
     if (sienna_fmt_pkg::HAS_REQUANT_EPILOGUE) begin : G_DUMP
-      always_ff @(posedge clk_i) begin
+      always @(posedge clk_i) begin
         sd_rst <= !rstn_i || sd_restart;
         {sd_hacc, sd_gacc, sd_rd, sd_ghold, sd_gpack, sd_hwr, sd_fv, sd_fadd, sd_ain} <=
             {ax.dut.G_LAYER.pipe.host_accept, ax.dut.G_LAYER.pipe.g_accept, ax.dut.G_LAYER.pipe.wide_rd_valid, ax.dut.G_LAYER.pipe.g_hold,

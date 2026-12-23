@@ -4,7 +4,7 @@
 
 **Goal:** An int8 build of SIENNA whose conv and fully connected results are bit-exact against TFLite's own int8 kernels, with fp32 and bf16 builds bit- and cycle-identical to today.
 
-**Architecture:** int8 is one more format of the uniform-format design (`EXP_W = 0, MAN_W = 7`). New AriL integer units (`intMultiplier`, `intAdder`, `fxMac`, `tfliteRequant`) and a numpy model of them (`ipu.py`) replace the float units under generate branches. The mesh multiplies int8 and accumulates int32 (`ACC_W`); a TFLite-exact requantize stage at the GPNAE lane feed turns int32 back into int8; GPNAE evaluates its polynomial in 16-bit fixed point; pooling and dropout stay int8. TensorFlow's interpreter (reference kernels) is the oracle for everything TFLite defines; bit-exact numpy models are the golden for the rest. Verification goes bottom up in gated levels: G0 oracle, G1 AriL, G2 GPNAE, G3 mesh, G4 SIENNA.
+**Architecture:** int8 is one more format of the uniform-format design (`EXP_W = 0, MAN_W = 7`). New library integer units (`intMultiplier`, `intAdder`, `fxMac`, `tfliteRequant`) and a numpy model of them (`ipu.py`) replace the float units under generate branches. The mesh multiplies int8 and accumulates int32 (`ACC_W`); a TFLite-exact requantize stage at the GPNAE lane feed turns int32 back into int8; GPNAE evaluates its polynomial in 16-bit fixed point; pooling and dropout stay int8. TensorFlow's interpreter (reference kernels) is the oracle for everything TFLite defines; bit-exact numpy models are the golden for the rest. Verification goes bottom up in gated levels: G0 oracle, G1 library, G2 GPNAE, G3 mesh, G4 SIENNA.
 
 **Tech Stack:** SystemVerilog, Verilator (farm, via `snap_launch_tree.sh`), Python 3 with numpy, TensorFlow (TFLite converter and interpreter, reference kernels).
 
@@ -12,23 +12,23 @@
 
 ## Global Constraints
 
-- Format selection: `EXP_W = 0, MAN_W = 7` is int8; `DATA_WIDTH = 1 + EXP_W + MAN_W = 8`; `sienna_fmt_pkg::is_int(exp_w)`; `supported()` accepts (0, 7); anything else fails elaboration with `$fatal`.
+- Format selection: `EXP_W = 0, MAN_W = 7` is int8; `DATA_WIDTH = 1 + EXP_W + MAN_W = 8`; `fmt_pkg::is_int(exp_w)`; `supported()` accepts (0, 7); anything else fails elaboration with `$fatal`.
 - Accumulate width `ACC_W` = 32 for int8, `DATA_WIDTH` for floats: PE partial sums, reducer tree, bias input, mesh result memory, wide read into requantize.
 - Mesh: int8 x int8 -> int16 sign-extended into an int32 two's-complement accumulate (wraps like TFLite); no zero-point hardware (the input zero-point term is folded into the int32 bias by software; conv padding with z_a in the software im2col).
 - Requantize: TFLite's conv / FC epilogue exactly (`MultiplyByQuantizedMultiplier`, + z_out, clamp to [act_min, act_max]); the rounding variant is whichever TFLite's reference kernels use, found and pinned by a test in Task 2, never assumed; one unit per GPNAE lane at the lane feed; result memory stays int32.
 - GPNAE in int8: the same Horner polynomial and barrel_mac / gpnae_poly structure on 16-bit fixed point (Q4.11), coefficients re-encoded into `poly_coeffs_int8.mem`, the float lane's fitted ranges (SELU x >= -4, sigmoid abs(x) <= 3.5, tanh abs(x) <= 4) with the saturated int8 value beyond them, `gpnae_tail` not instantiated; tanh y*128 zp 0, sigmoid y*256 zp -128 (TFLite's fixed output quantization); SELU per-layer output rescale; fp32 / bf16 coefficient files never change. Accuracy is judged by GPNAE's regression tolerance (relative error <= 6.25% or absolute error <= 1 output LSB, L2-4), reported and never a stop; the RTL lane must equal the model bit for bit on every input.
 - Pooling: Maxpool_2D's integer compare, pad -128. Dropout: inference bypass; training keeps values, dropped ones become the output zero point of the set's activation (D-5), 1/keep folded into the output scale.
 - One MAC per PE per cycle, as today (MAC packing is out of scope).
-- Verification order: G0 oracle, G1 AriL, G2 GPNAE, G3 mesh, G4 SIENNA; a gate passes and is reported before the next level starts; every gate reruns the fp32 and bf16 suites, requiring identical results and cycle counts (G3 reruns the ruled subset, Task 15).
+- Verification order: G0 oracle, G1 library, G2 GPNAE, G3 mesh, G4 SIENNA; a gate passes and is reported before the next level starts; every gate reruns the fp32 and bf16 suites, requiring identical results and cycle counts (G3 reruns the ruled subset, Task 15).
 - The oracle is TensorFlow's interpreter with `experimental_op_resolver_type = tf.lite.experimental.OpResolverType.BUILTIN_REF` (reference kernels, never the optimized ones).
 - Work in `/proj/work/spramanik/SIENNA_int8` on branch `int8` (off `bf16`) in all four repos; the bf16 checkout `/proj/work/spramanik/SIENNA` stays clean for fp32 / bf16 reruns.
 - Every build and simulation runs on the farm: `TREE=/proj/work/spramanik/SIENNA_int8 $J/snap_launch_tree.sh NAME MEM_GB HOURS cmd...` with `J=/proj/work/spramanik/sienna_jobs` (output in `$J/runs/NAME/`); 32 GB minimum; multi-command jobs are scripts in `$J/cmds/`, never `bash -c "..."`. N >= 32 builds use `TRACE=0 OPT_FAST=-O0`: SIENNA launches through `$J/cmds/int8_O0.sh` (Task 0) or `int8_ck0_O0.sh`, mesh launches through `mesh_notrace_O0.sh`.
 - Every level's commands assume `J=/proj/work/spramanik/sienna_jobs`, `T=/proj/work/spramanik/SIENNA_int8` and `export TREE=$T` (Level 4 wraps the launch in `L` and `B`). A launch meant for the bf16 tree (a reference run) sets `TREE=/proj/work/spramanik/SIENNA` on its own command line. A launch without `TREE` snapshots the bf16 tree and silently re-tests bf16.
 - Nothing a later job reads lives under a `results/` directory: `snap_launch_tree.sh` leaves every path component named `results` out of a snapshot, and `run_snap.sh` copies the snapshot's `testbenches/results/` back to `$J/runs/NAME/results/`. Files a later task needs are copied from there into the tree by hand, after checking the target does not exist.
-- Unit latencies come from `sienna_fmt_pkg` (`mul_lat`, `add_lat`, `fx_lat()` = 2, `req_lat()` = 3) and the requantize rounding from `sienna_fmt_pkg::REQ_ROUNDING` in RTL and from `testbenches/tflite_int8/rounding.txt` in Python (`ipu.REQ_ROUNDING`, `tflite_ref.ROUNDING`); outside the package no RTL writes either as a literal.
-- Both AriL checkouts, `SystolicMesh/ArithmeticLibrary` and `GPNAE/ArithmeticLibrary`, are on the same commit from Task 9 on; every gate from G2 checks it.
+- Unit latencies come from `fmt_pkg` (`mul_lat`, `add_lat`, `fx_lat()` = 2, `req_lat()` = 3) and the requantize rounding from `fmt_pkg::REQ_ROUNDING` in RTL and from `testbenches/tflite_int8/rounding.txt` in Python (`ipu.REQ_ROUNDING`, `tflite_ref.ROUNDING`); outside the package no RTL writes either as a literal.
+- Both library checkouts, `SystolicMesh/commonLib` and `GPNAE/commonLib`, are on the same commit from Task 9 on; every gate from G2 checks it.
 - In shell checks use `command grep` / `command diff` (the interactive shell aliases them to other tools).
-- Commits: one change per commit, RTL before testbench and scripts, and push innermost first: AriL (`git push git@github.com:SoHam-56/ArithmeticLibrary.git int8`), then GPNAE and SystolicMesh (`git push origin int8`), then SIENNA; check each push. No Co-Authored-By or generated-by lines.
+- Commits: one change per commit, RTL before testbench and scripts, and push innermost first: library (`git push git@github.com:SoHam-56/commonLib.git int8`), then GPNAE and SystolicMesh (`git push origin int8`), then SIENNA; check each push. No Co-Authored-By or generated-by lines.
 - Comments are one line. Generated reports are `.log`. Never delete a file without Soham's go-ahead. GPNAE is published work: report math bugs, do not change them silently. Keep line endings (dropout.sv is CRLF).
 
 ## Review Focus
@@ -43,7 +43,7 @@
 
 Cited as D-1 .. D-8 in the tasks; flag them at review.
 
-- **D-1: fxMac floors.** `fxMac` shifts the product right with floor (an arithmetic shift), matching AriL's truncating
+- **D-1: fxMac floors.** `fxMac` shifts the product right with floor (an arithmetic shift), matching the library's truncating
   convention; `ipu.fx_mac` mirrors it (Tasks 1, 6).
 - **D-2: requantize and GPNAE parameters travel per set.** `sienna_top` (and `sienna_multi`) take, with each accepted
   start, `req_mult_i [N-1:0][31:0]` and `req_shift_i [N-1:0][7:0]` (per output channel, beside `bias_i`), and the
@@ -55,7 +55,7 @@ Cited as D-1 .. D-8 in the tasks; flag them at review.
   (Tasks 11, 16, 19).
 - **D-3: requantize sits at the GPNAE lane feed.** `requant_lanes`: one `tfliteRequant` per lane on the mesh's wide
   read; lane k's word at beat b is requantized with channel `(k * PER_LANE + b) % N` (the element's column); latency
-  `req_lat()`; rounding `sienna_fmt_pkg::REQ_ROUNDING`; the result memory stays int32 (Task 16).
+  `req_lat()`; rounding `fmt_pkg::REQ_ROUNDING`; the result memory stays int32 (Task 16).
 - **D-4: GPNAE int8 output.** tanh `y * 128`, zero point 0; sigmoid `y * 256`, zero point -128; SELU
   `tfliteRequant(v, gp_mout, gp_shout, gp_zout)` with v in units of 2^-25 and `(gp_mout, gp_shout)` =
   QuantizeMultiplier(2^-25 / s_out); ReLU and linear pass the requantized input through. Beyond the fitted range the
@@ -80,8 +80,8 @@ Cited as D-1 .. D-8 in the tasks; flag them at review.
 
 ## Level 0: setup, the integer models and the oracle (gate G0 in Task 2)
 
-All paths are relative to `/proj/work/spramanik/SIENNA_int8` (branch `int8` in all four repos, created by Task 0). AriL
-paths inside AriL tasks are relative to `SystolicMesh/ArithmeticLibrary`. Every command below starts from:
+All paths are relative to `/proj/work/spramanik/SIENNA_int8` (branch `int8` in all four repos, created by Task 0). library
+paths inside library tasks are relative to `SystolicMesh/commonLib`. Every command below starts from:
 
 ```bash
 J=/proj/work/spramanik/sienna_jobs
@@ -107,7 +107,7 @@ there and copied into the tree by hand afterwards, after checking the target doe
   - `$J/cmds/int8_tree.sh NAME MEM HOURS cmd...`: launches `cmd` on a snapshot of the int8 tree (a one-line wrapper of
     `snap_launch_tree.sh` with TREE set).
   - `$J/cmds/int8_aril.sh UNIT TARGET [PLUSARGS]` (env `TAG` names the log, env `EXTRA_FLAGS` reaches the Makefile):
-    runs `make TARGET PLUSARGS=...` in `SystolicMesh/ArithmeticLibrary/UNIT` of a snapshot, tees the output to
+    runs `make TARGET PLUSARGS=...` in `SystolicMesh/commonLib/UNIT` of a snapshot, tees the output to
     `testbenches/results/int8/<UNIT with / as _>_<TARGET>[_<TAG>].log`, copies the unit's `Verilator/*/*.txt` dumps
     beside it, and fails when the log holds `RESULT: FAILED` or, for a target other than `lint*`, no `RESULT: PASSED`.
   - `$J/cmds/int8_fpref.sh`: the five fp32 / bf16 GPNAE runs (poly, poly range 8, Taylor, bf16 hw, bf16 hw range 8) into
@@ -132,13 +132,13 @@ Expected: at least 8 GB free (the clone is ~1.5 GB with submodules, TensorFlow ~
 cd /proj/work/spramanik
 git -c url."git@github.com:".insteadOf="https://github.com/" clone --recurse-submodules -b bf16 git@github.com:SoHam-56/SIENNA.git SIENNA_int8
 cd SIENNA_int8 && git switch -c int8
-for d in GPNAE SystolicMesh SystolicMesh/ArithmeticLibrary GPNAE/ArithmeticLibrary; do git -C $d switch -c int8; done  # each at the commit bf16 pins
-git -C SystolicMesh/ArithmeticLibrary remote set-url --push origin git@github.com:SoHam-56/ArithmeticLibrary.git
-git -C GPNAE/ArithmeticLibrary remote set-url --push origin git@github.com:SoHam-56/ArithmeticLibrary.git
-git submodule status; for d in . GPNAE SystolicMesh SystolicMesh/ArithmeticLibrary GPNAE/ArithmeticLibrary; do echo "$d: $(git -C $d rev-parse --abbrev-ref HEAD) $(git -C $d rev-parse --short HEAD)"; done
+for d in GPNAE SystolicMesh SystolicMesh/commonLib GPNAE/commonLib; do git -C $d switch -c int8; done  # each at the commit bf16 pins
+git -C SystolicMesh/commonLib remote set-url --push origin git@github.com:SoHam-56/commonLib.git
+git -C GPNAE/commonLib remote set-url --push origin git@github.com:SoHam-56/commonLib.git
+git submodule status; for d in . GPNAE SystolicMesh SystolicMesh/commonLib GPNAE/commonLib; do echo "$d: $(git -C $d rev-parse --abbrev-ref HEAD) $(git -C $d rev-parse --short HEAD)"; done
 ```
 
-Expected: every repo on `int8`, at the commits the `bf16` branch pins (SIENNA 7a13a93 or later, SystolicMesh e6fa73c, GPNAE 41cad2d, AriL d97e270). Push the new branches: AriL first (`git -C SystolicMesh/ArithmeticLibrary push -u origin int8`), then GPNAE and SystolicMesh, then SIENNA; check each.
+Expected: every repo on `int8`, at the commits the `bf16` branch pins (SIENNA 7a13a93 or later, SystolicMesh e6fa73c, GPNAE 41cad2d, library d97e270). Push the new branches: library first (`git -C SystolicMesh/commonLib push -u origin int8`), then GPNAE and SystolicMesh, then SIENNA; check each.
 
 - [ ] **Step 3: Install TensorFlow into the job venv**
 
@@ -165,10 +165,10 @@ otherwise passes silently), except for the `lint*` targets, which print none:
 
 ```bash
 #!/bin/bash
-# AriL unit checks on a snapshot for the int8 work: make TARGET in SystolicMesh/ArithmeticLibrary/UNIT, log in testbenches/results/int8; args: UNIT TARGET [PLUSARGS]; env TAG names the log.
+# library unit checks on a snapshot for the int8 work: make TARGET in SystolicMesh/commonLib/UNIT, log in testbenches/results/int8; args: UNIT TARGET [PLUSARGS]; env TAG names the log.
 export VERILATOR_ROOT="$HOME/.local/share/verilator"
 ROOT=$(pwd); UNIT=$1; TARGET=$2; shift 2
-A=SystolicMesh/ArithmeticLibrary; R=$ROOT/testbenches/results/int8
+A=SystolicMesh/commonLib; R=$ROOT/testbenches/results/int8
 mkdir -p $R
 LOG=$R/$(echo $UNIT | tr / _)_$TARGET${TAG:+_$TAG}.log
 (cd $A/$UNIT && make $TARGET PLUSARGS="$*") 2>&1 | tee $LOG
@@ -229,7 +229,7 @@ Expected: `i0_sienna_*` 29/29 each, per-test cycles identical to `fx_suite_fp32`
 
 - [ ] **Step 6: Record the fp32 / bf16 reference results every gate compares against**
 
-The reference runs, all in `$J/runs/`: AriL, the bf16 G1 gate run `g1b` (one snapshot with every AriL log the int8
+The reference runs, all in `$J/runs/`: library, the bf16 G1 gate run `g1b` (one snapshot with every library log the int8
 G1 gate reruns); GPNAE, `i0_fpref` (Step 5) and the bf16 gate's `g2_*`; mesh, the bf16 branch's G3 runs with the
 prefixes `g3_`, `g3m_`, `g3n_`, `g3x_`, `g3y_`, `g3z_`; SIENNA, `fx_suite_*`, `g4r_N32_*`, `g4ri_*`, perf `g4p_*`, GEMM
 `s22_gemm_*`, models `ms_N16_T4_*`, lint `g4lint2`, and Step 5's `i0_sienna_*`, `i0_reg32_*`, `i0_multi_fp32`. Write
@@ -250,7 +250,7 @@ Report to Soham: the int8 tree and branches (commits), TensorFlow version, the r
 
 **Interfaces:**
 - Consumes (Task 0): the `SIENNA_int8` clone; `$J/cmds/int8_aril.sh UNIT TARGET [PLUSARGS]`, which runs
-  `make TARGET PLUSARGS=...` in `SystolicMesh/ArithmeticLibrary/UNIT` of a snapshot, tees the output to
+  `make TARGET PLUSARGS=...` in `SystolicMesh/commonLib/UNIT` of a snapshot, tees the output to
   `testbenches/results/int8/<UNIT with / as _>_<TARGET>[_<TAG>].log`, and fails when the log holds `RESULT: FAILED` or,
   for a target other than `lint*`, no `RESULT: PASSED`.
 - Produces (all vectorized over int64 numpy arrays, numpy broadcasting; operands are signed values or raw bit patterns,
@@ -269,7 +269,7 @@ Report to Soham: the int8 tree and branches (commits), TensorFlow version, the r
   - `ipu.round_half_away(v) -> int` (TfLiteRound, `std::round` on a double) and `ipu.quantize_multiplier(real,
     rounding="DOUBLE") -> (mult, shift)` (TFLite's QuantizeMultiplier, whose C Task 2 quotes; SINGLE caps the shift at 30),
     plain Python on scalars: the one copy, which `tflite_ref` (SIENNA) re-exports and `gpnae_model` (GPNAE, through its
-    own `ArithmeticLibrary` submodule) imports
+    own `commonLib` submodule) imports
 
 The C sources these transcribe, so a reviewer can check them line by line:
 
@@ -567,20 +567,20 @@ if __name__ == "__main__":
 
 ```make
 SHELL := /bin/bash
-# Common AriL checks: the format package, the fp32 units dumped for the Python model, and the integer model ipu.py.
+# Common library checks: the format package, the fp32 units dumped for the Python model, and the integer model ipu.py.
 PRJ_DIR = $(shell pwd)
-ARIL    = $(PRJ_DIR)/..
+LIB    = $(PRJ_DIR)/..
 TB_DIR  = $(PRJ_DIR)/testbenches
 FLAGS   = --binary --timing --assert --sv -I$(TB_DIR) --Wno-WIDTHTRUNC --Wno-WIDTHEXPAND --Wno-WIDTHCONCAT --Wno-INITIALDLY $(EXTRA_FLAGS)
 PLUSARGS ?=
 $(shell mkdir -p $(PRJ_DIR)/Verilator)  # Verilator makes --Mdir but not its parent
 
 pkg:
-	verilator $(FLAGS) --top-module TB_sienna_fmt_pkg --Mdir $(PRJ_DIR)/Verilator/pkg $(PRJ_DIR)/src/sienna_fmt_pkg.sv $(TB_DIR)/TB_sienna_fmt_pkg.sv -o sim
+	verilator $(FLAGS) --top-module TB_fmt_pkg --Mdir $(PRJ_DIR)/Verilator/pkg $(PRJ_DIR)/src/fmt_pkg.sv $(TB_DIR)/TB_fmt_pkg.sv -o sim
 	$(PRJ_DIR)/Verilator/pkg/sim
 
-FP32_UNITS = $(ARIL)/Multipliers/Radix4Booth/src/R4Booth.sv $(ARIL)/Multipliers/Karatsuba/src/karatsubaUnsigned.sv \
-             $(ARIL)/Multipliers/FP32/src/fp32Multiplier.sv $(ARIL)/Adders/FP32/src/LZC.sv $(ARIL)/Adders/FP32/src/fp32Adder.sv
+FP32_UNITS = $(LIB)/Multipliers/Radix4Booth/src/R4Booth.sv $(LIB)/Multipliers/Karatsuba/src/karatsubaUnsigned.sv \
+             $(LIB)/Multipliers/FP32/src/fp32Multiplier.sv $(LIB)/Adders/FP32/src/LZC.sv $(LIB)/Adders/FP32/src/fp32Adder.sv
 
 dump32:
 	verilator $(FLAGS) --top-module TB_fp32Dump --Mdir $(PRJ_DIR)/Verilator/dump32 $(FP32_UNITS) $(TB_DIR)/TB_fp32Dump.sv -o sim
@@ -605,7 +605,7 @@ target `ipu`; `$J/runs/i1_ipu.out` shows `exit=1` (the make error, and no verdic
 `Common/models/ipu.py`:
 
 ```python
-"""Bit-exact numpy models of AriL's integer units and TFLite's int8 requantize; int64 arrays, int32 intermediates wrap as TFLite's C does."""
+"""Bit-exact numpy models of the library's integer units and TFLite's int8 requantize; int64 arrays, int32 intermediates wrap as TFLite's C does."""
 import math
 
 import numpy as np
@@ -715,13 +715,13 @@ TfLiteRound) and `RESULT: PASSED` in
 wrong: recompute that case by hand from the C above before touching either. A random mismatch against the scalar
 transcription is a numpy issue (an int64 overflow or a broadcast), since the transcription is the C line for line.
 
-- [ ] **Step 5: Commit (AriL, branch int8)**
+- [ ] **Step 5: Commit (library, branch int8)**
 
 ```bash
-cd /proj/work/spramanik/SIENNA_int8/SystolicMesh/ArithmeticLibrary
+cd /proj/work/spramanik/SIENNA_int8/SystolicMesh/commonLib
 git add Common/models/ipu.py && git commit -m "ipu.py: bit-exact models of the integer units and TFLite's requantize, both roundings; QuantizeMultiplier"
 git add Common/models/test_ipu.py Common/Makefile && git commit -m "test_ipu.py: hand-derived TFLite values and scalar transcriptions of the C"
-git push git@github.com:SoHam-56/ArithmeticLibrary.git int8
+git push git@github.com:SoHam-56/commonLib.git int8
 ```
 
 Leave the untracked `Common/models/__pycache__/` alone.
@@ -733,7 +733,7 @@ Leave the untracked `Common/models/__pycache__/` alone.
 - Create (SIENNA, generated by G0): `testbenches/tflite_int8/{fc64x16_linear, fc64x16_relu, conv3x3_8x8x16_linear,
   conv3x3_8x8x16_relu6}.{tflite, npz}`, `testbenches/tflite_int8/rounding.txt`
 - Create (untracked report): `testbenches/results/int8/g0_oracle.log`
-- Modify: `SystolicMesh` (ArithmeticLibrary pointer), SIENNA (SystolicMesh pointer)
+- Modify: `SystolicMesh` (commonLib pointer), SIENNA (SystolicMesh pointer)
 
 **Interfaces:**
 - Consumes: `ipu.sx`, `ipu.requant`, `ipu.ROUNDINGS`, `ipu.round_half_away`, `ipu.quantize_multiplier` (Task 1); TensorFlow in `$J/venv` (Task 0: `$J/venv/bin/python3 -c
@@ -761,7 +761,7 @@ Leave the untracked `Common/models/__pycache__/` alone.
     `mults`, `shifts` (int64 per output channel, for the pinned rounding), `x_test` (int8, 64 inputs), `y_test` (int8,
     the BUILTIN_REF interpreter's outputs for them), `rounding`, `tf_version`.
   - `testbenches/tflite_int8/rounding.txt`: one line, `SINGLE` or `DOUBLE`. Task 3 copies it into
-    `sienna_fmt_pkg::REQ_ROUNDING`, which every `tfliteRequant` instance takes; `ipu.REQ_ROUNDING` (Task 3) and
+    `fmt_pkg::REQ_ROUNDING`, which every `tfliteRequant` instance takes; `ipu.REQ_ROUNDING` (Task 3) and
     `tflite_ref.ROUNDING` read this file. It lives outside `results/`, so every snapshot carries it.
 
 What `tflite_ref` transcribes, beyond Task 1's epilogue (TFLite `quantization_util.cc`, `kernel_util.cc`, `conv.cc`,
@@ -887,9 +887,9 @@ import sys
 
 import numpy as np
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "SystolicMesh", "ArithmeticLibrary", "Common", "models"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "SystolicMesh", "commonLib", "Common", "models"))
 import ipu  # noqa: E402
-from ipu import quantize_multiplier, round_half_away  # noqa: E402,F401  re-exported: TFLite's QuantizeMultiplier and TfLiteRound, one copy in AriL
+from ipu import quantize_multiplier, round_half_away  # noqa: E402,F401  re-exported: TFLite's QuantizeMultiplier and TfLiteRound, one copy in library
 
 ROUNDING_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testbenches", "tflite_int8", "rounding.txt")
 ROUNDING = open(ROUNDING_FILE).read().strip() if os.path.exists(ROUNDING_FILE) else None  # G0's pinned variant; None before G0
@@ -1248,9 +1248,9 @@ and `rounding.txt`; the variant matches the report's `ROUNDING:` line.
 
 ```bash
 cd /proj/work/spramanik/SIENNA_int8/SystolicMesh
-git add ArithmeticLibrary && git commit -m "ArithmeticLibrary: ipu.py, the integer and requantize models" && git push origin int8
+git add commonLib && git commit -m "commonLib: ipu.py, the integer and requantize models" && git push origin int8
 cd /proj/work/spramanik/SIENNA_int8
-git add SystolicMesh && git commit -m "SystolicMesh: ArithmeticLibrary with ipu.py"
+git add SystolicMesh && git commit -m "SystolicMesh: commonLib with ipu.py"
 git add tflite_ref.py && git commit -m "tflite_ref.py: int8 FC and conv as TFLite's reference kernels compute them, on ipu.requant"
 git add test_tflite_ref.py && git commit -m "test_tflite_ref.py: QuantizeMultiplier, activation ranges, hand-computed FC and conv"
 git add tflite_oracle.py && git commit -m "tflite_oracle.py: gate G0, tflite_ref against the TFLite interpreter's reference kernels"
@@ -1268,14 +1268,14 @@ only after Soham has seen G0.
 
 ---
 
-## Level 1: AriL (gate G1 in Task 8)
+## Level 1: library (gate G1 in Task 8)
 
-Paths in this level are relative to `SystolicMesh/ArithmeticLibrary` in `/proj/work/spramanik/SIENNA_int8` (branch `int8`), unless they start with `$J`, `$T` or `/`. Every command assumes this shell setup:
+Paths in this level are relative to `SystolicMesh/commonLib` in `/proj/work/spramanik/SIENNA_int8` (branch `int8`), unless they start with `$J`, `$T` or `/`. Every command assumes this shell setup:
 
 ```bash
 J=/proj/work/spramanik/sienna_jobs
 T=/proj/work/spramanik/SIENNA_int8
-A=$T/SystolicMesh/ArithmeticLibrary
+A=$T/SystolicMesh/commonLib
 export TREE=$T
 ```
 
@@ -1295,10 +1295,10 @@ Each TB also checks the C reference on values worked by hand before it judges th
 
 Conventions the three units share (D-8 for the reset): ports `clk_i, rstn_i, valid_i, done_o`; valid_i sampled at edge t gives done_o seen at edge t + latency (the TBs measure it as the bf16 TBs do: edges from the one that took valid_i to the one that sees done_o); only the valid bits are reset. `result_o` is loaded only on a valid cycle and holds otherwise; it is random from power-up until the first valid result, so consumers must qualify it with `done_o`.
 
-### Task 3: `sienna_fmt_pkg` int8
+### Task 3: `fmt_pkg` int8
 
 **Files:**
-- Modify: `Common/src/sienna_fmt_pkg.sv`, `Common/testbenches/TB_sienna_fmt_pkg.sv`, `Common/models/ipu.py`
+- Modify: `Common/src/fmt_pkg.sv`, `Common/testbenches/TB_fmt_pkg.sv`, `Common/models/ipu.py`
 - Modify: `Multipliers/FP/src/fpMultiplier.sv`, `Adders/FP/src/fpAdder.sv` (the D-7 guard)
 - Create (no repo): `$J/cmds/int8_fpguard.sh`
 
@@ -1307,32 +1307,32 @@ Conventions the three units share (D-8 for the reset): ports `clk_i, rstn_i, val
   `testbenches/tflite_int8/rounding.txt` (Task 2); `$J/cmds/int8_aril.sh` (Task 0); the bf16 G1 gate run `$J/runs/g1b`
   and `$J/cmd_aril_gate.sh` (the bf16 gate script, unchanged).
 - Produces (all `function automatic`, usable in constant expressions):
-  - `bit sienna_fmt_pkg::is_int(int exp_w)`: `exp_w == 0`
-  - `bit sienna_fmt_pkg::supported(int exp_w, int man_w)`: true for (8, 23), (8, 7), (0, 7) only
-  - `int sienna_fmt_pkg::acc_w(int exp_w, int man_w)`: 32 if `is_int(exp_w)`, else `1 + exp_w + man_w`
-  - `int sienna_fmt_pkg::mul_lat(int exp_w, int man_w)`: 1 for int8, else 8 above 12 significand bits, else 3
-  - `int sienna_fmt_pkg::add_lat(int exp_w, int man_w)`: 1 for int8, else 5
-  - `int sienna_fmt_pkg::fx_lat()`: 2 (fxMac, Task 6); `int sienna_fmt_pkg::req_lat()`: 3 (tfliteRequant, Task 7)
-  - `localparam string sienna_fmt_pkg::REQ_ROUNDING`: G0's variant, copied from `rounding.txt`; every `tfliteRequant`
-    instance takes `.ROUNDING(sienna_fmt_pkg::REQ_ROUNDING)`
+  - `bit fmt_pkg::is_int(int exp_w)`: `exp_w == 0`
+  - `bit fmt_pkg::supported(int exp_w, int man_w)`: true for (8, 23), (8, 7), (0, 7) only
+  - `int fmt_pkg::acc_w(int exp_w, int man_w)`: 32 if `is_int(exp_w)`, else `1 + exp_w + man_w`
+  - `int fmt_pkg::mul_lat(int exp_w, int man_w)`: 1 for int8, else 8 above 12 significand bits, else 3
+  - `int fmt_pkg::add_lat(int exp_w, int man_w)`: 1 for int8, else 5
+  - `int fmt_pkg::fx_lat()`: 2 (fxMac, Task 6); `int fmt_pkg::req_lat()`: 3 (tfliteRequant, Task 7)
+  - `localparam string fmt_pkg::REQ_ROUNDING`: G0's variant, copied from `rounding.txt`; every `tfliteRequant`
+    instance takes `.ROUNDING(fmt_pkg::REQ_ROUNDING)`
   - `is_fp32` and `from_fp32` unchanged; every (8, 23) and (8, 7) result unchanged.
   - `ipu.REQ_ROUNDING`: the same variant, read from the SIENNA tree's `testbenches/tflite_int8/rounding.txt` (four
-    directories above `ipu.py` in either AriL checkout); None outside a SIENNA tree.
+    directories above `ipu.py` in either library checkout); None outside a SIENNA tree.
   - D-7: `fpMultiplier` and `fpAdder` fail elaboration with `<unit>: EXP_W=<n> is an integer format` when `EXP_W < 2`;
     `$J/cmds/int8_fpguard.sh` checks both.
-- The GPNAE repo's own AriL checkout (`GPNAE/ArithmeticLibrary`) sees this only when Level 2 moves its pointer; SIENNA's
+- The GPNAE repo's own library checkout (`GPNAE/commonLib`) sees this only when Level 2 moves its pointer; SIENNA's
   Makefile compiles SystolicMesh's copy of the package.
 
 - [ ] **Step 1: Write the failing test**
 
-`Common/testbenches/TB_sienna_fmt_pkg.sv` (whole file; the int8 checks and the constant-expression localparams are new):
+`Common/testbenches/TB_fmt_pkg.sv` (whole file; the int8 checks and the constant-expression localparams are new):
 
 ```systemverilog
 `timescale 1ns / 100ps
 
-// Checks sienna_fmt_pkg: supported formats, accumulator widths, unit latencies, and constants narrowed from fp32.
-module TB_sienna_fmt_pkg;
-  import sienna_fmt_pkg::*;
+// Checks fmt_pkg: supported formats, accumulator widths, unit latencies, and constants narrowed from fp32.
+module TB_fmt_pkg;
+  import fmt_pkg::*;
   int errs = 0;
 
   // The functions must work in constant expressions, as generate blocks use them.
@@ -1385,7 +1385,7 @@ module TB_sienna_fmt_pkg;
     expect_eq("tie to even down", from_fp32(32'h3F808000, 7), 32'h3F80);
     expect_eq("tie to even up", from_fp32(32'h3F818000, 7), 32'h3F82);
     expect_eq("fp32 unchanged", from_fp32(32'h3F867D5F, 23), 32'h3F867D5F);
-    $display("TB_sienna_fmt_pkg: %0d errors", errs);
+    $display("TB_fmt_pkg: %0d errors", errs);
     $display("RESULT: %s", errs == 0 ? "PASSED" : "FAILED");
     $finish;
   end
@@ -1399,13 +1399,13 @@ Expected: a Verilator build error, `Can't find definition of task/function: 'acc
 
 - [ ] **Step 3: Extend the package**
 
-`Common/src/sienna_fmt_pkg.sv` (whole file):
+`Common/src/fmt_pkg.sv` (whole file):
 
 ```systemverilog
 `timescale 1ns / 100ps
 
-// Number formats a SIENNA build may use and the latencies of their AriL units; generate blocks reject any format not listed.
-package sienna_fmt_pkg;
+// Number formats a SIENNA build may use and the latencies of their library units; generate blocks reject any format not listed.
+package fmt_pkg;
 
   // fp32: 8 exponent bits, 23 mantissa bits.
   function automatic bit is_fp32(input int exp_w, input int man_w);
@@ -1465,9 +1465,9 @@ The block writes `"DOUBLE"`; this command replaces it with G0's variant, so the 
 `rounding.txt` says:
 
 ```bash
-cd $T/SystolicMesh/ArithmeticLibrary
-sed -i "s/localparam string REQ_ROUNDING = \"[A-Z]*\"/localparam string REQ_ROUNDING = \"$(cat $T/testbenches/tflite_int8/rounding.txt)\"/" Common/src/sienna_fmt_pkg.sv
-command grep -n 'REQ_ROUNDING =' Common/src/sienna_fmt_pkg.sv; cat $T/testbenches/tflite_int8/rounding.txt
+cd $T/SystolicMesh/commonLib
+sed -i "s/localparam string REQ_ROUNDING = \"[A-Z]*\"/localparam string REQ_ROUNDING = \"$(cat $T/testbenches/tflite_int8/rounding.txt)\"/" Common/src/fmt_pkg.sv
+command grep -n 'REQ_ROUNDING =' Common/src/fmt_pkg.sv; cat $T/testbenches/tflite_int8/rounding.txt
 ```
 
 Expected: the package line names the variant `rounding.txt` holds.
@@ -1475,7 +1475,7 @@ Expected: the package line names the variant `rounding.txt` holds.
 - [ ] **Step 4: Run it to see it pass**
 
 Run: `$J/snap_launch_tree.sh i3_pkg 32 1 $J/cmds/int8_aril.sh Common pkg`
-Expected: `TB_sienna_fmt_pkg: 0 errors` and `RESULT: PASSED`.
+Expected: `TB_fmt_pkg: 0 errors` and `RESULT: PASSED`.
 
 - [ ] **Step 5: `ipu.REQ_ROUNDING`**
 
@@ -1487,15 +1487,15 @@ _ROUNDING_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", 
 REQ_ROUNDING = open(_ROUNDING_FILE).read().strip() if os.path.exists(_ROUNDING_FILE) else None  # G0's variant, from the SIENNA tree around this checkout
 ```
 
-Both AriL checkouts sit four directories below the SIENNA root (`SystolicMesh/ArithmeticLibrary/Common/models` and
-`GPNAE/ArithmeticLibrary/Common/models`), in the tree and in every snapshot. Check that the three sources agree (login
+Both library checkouts sit four directories below the SIENNA root (`SystolicMesh/commonLib/Common/models` and
+`GPNAE/commonLib/Common/models`), in the tree and in every snapshot. Check that the three sources agree (login
 node; this imports numpy and reads two small files, no build):
 
 ```bash
 cd $T
-python3 -c "import sys; sys.path.insert(0, 'SystolicMesh/ArithmeticLibrary/Common/models'); import ipu; print('ipu', ipu.REQ_ROUNDING)"
+python3 -c "import sys; sys.path.insert(0, 'SystolicMesh/commonLib/Common/models'); import ipu; print('ipu', ipu.REQ_ROUNDING)"
 python3 -c "import tflite_ref; print('tflite_ref', tflite_ref.ROUNDING)"
-command grep -o 'REQ_ROUNDING = "[A-Z]*"' SystolicMesh/ArithmeticLibrary/Common/src/sienna_fmt_pkg.sv
+command grep -o 'REQ_ROUNDING = "[A-Z]*"' SystolicMesh/commonLib/Common/src/fmt_pkg.sv
 ```
 
 Expected: the same variant three times, the one `rounding.txt` holds.
@@ -1534,10 +1534,10 @@ At (8, 23) and (8, 7) the condition is false and nothing is generated, so the fp
 #!/bin/bash
 # fpMultiplier and fpAdder at EXP_W = 0 must fail elaboration with their integer-format message (D-7); run from a snapshot root.
 export VERILATOR_ROOT="$HOME/.local/share/verilator"
-A=SystolicMesh/ArithmeticLibrary; R=$(pwd)/testbenches/results/int8; mkdir -p $R; rc=0
+A=SystolicMesh/commonLib; R=$(pwd)/testbenches/results/int8; mkdir -p $R; rc=0
 chk() {  # module, then its sources after the package
   local m=$1; shift
-  verilator --lint-only -Wno-fatal -Werror-USERFATAL --top-module $m -GEXP_W=0 -GMAN_W=7 $A/Common/src/sienna_fmt_pkg.sv "$@" \
+  verilator --lint-only -Wno-fatal -Werror-USERFATAL --top-module $m -GEXP_W=0 -GMAN_W=7 $A/Common/src/fmt_pkg.sv "$@" \
     > $R/fpguard_$m.txt 2>&1
   if [ $? -ne 0 ] && command grep -q "$m: EXP_W=0 is an integer format" $R/fpguard_$m.txt; then echo "REJECTED $m"
   else echo "NOT-REJECTED $m"; rc=1; fi
@@ -1547,7 +1547,7 @@ chk fpAdder $A/Adders/FP/src/fpAdder.sv
 exit $rc
 ```
 
-Run the rejection check and the whole bf16 AriL gate (its fp32 / bf16 unit suites) from one snapshot each:
+Run the rejection check and the whole bf16 library gate (its fp32 / bf16 unit suites) from one snapshot each:
 
 ```bash
 TREE=$T $J/snap_launch_tree.sh i3_guard 32 1 $J/cmds/int8_fpguard.sh
@@ -1574,16 +1574,16 @@ line: the fp32 / bf16 unit suites are identical to the bf16 gate. If Verilator s
 before the `$fatal` (the line then reads `NOT-REJECTED` although the lint failed), read `fpguard_<unit>.txt` and move
 the guard above the first declaration that errors; the guard must be what stops the build.
 
-- [ ] **Step 7: Commit (AriL), RTL first**
+- [ ] **Step 7: Commit (library), RTL first**
 
 ```bash
-cd /proj/work/spramanik/SIENNA_int8/SystolicMesh/ArithmeticLibrary
-git add Common/src/sienna_fmt_pkg.sv && git commit -m "sienna_fmt_pkg: int8 (0, 7) supported, is_int, acc_w, integer unit latencies, fx_lat, req_lat, G0's REQ_ROUNDING"
+cd /proj/work/spramanik/SIENNA_int8/SystolicMesh/commonLib
+git add Common/src/fmt_pkg.sv && git commit -m "fmt_pkg: int8 (0, 7) supported, is_int, acc_w, integer unit latencies, fx_lat, req_lat, G0's REQ_ROUNDING"
 git add Multipliers/FP/src/fpMultiplier.sv && git commit -m "fpMultiplier: reject integer formats (EXP_W < 2) at elaboration"
 git add Adders/FP/src/fpAdder.sv && git commit -m "fpAdder: reject integer formats (EXP_W < 2) at elaboration"
-git add Common/testbenches/TB_sienna_fmt_pkg.sv && git commit -m "TB_sienna_fmt_pkg: int8 format, accumulator widths, fx_lat, req_lat, REQ_ROUNDING, constant-expression use"
+git add Common/testbenches/TB_fmt_pkg.sv && git commit -m "TB_fmt_pkg: int8 format, accumulator widths, fx_lat, req_lat, REQ_ROUNDING, constant-expression use"
 git add Common/models/ipu.py && git commit -m "ipu.py: REQ_ROUNDING, G0's variant from the SIENNA tree's rounding.txt"
-git push git@github.com:SoHam-56/ArithmeticLibrary.git int8
+git push git@github.com:SoHam-56/commonLib.git int8
 ```
 
 From here on every consumer task (9, 11, 13, 18) puts its `is_int` branch before the float branches (D-7).
@@ -1598,7 +1598,7 @@ From here on every consumer task (9, 11, 13, 18) puts its `is_int` branch before
 - Create (no repo): `$J/cmds/int8_aril_ri.sh`, `$J/cmds/int8_vectors.sh`
 
 **Interfaces:**
-- Consumes: `ipu.int_mul(a, b, w)`, `ipu.int_add(a, b, w=32)`, `ipu.fx_mac(a, x, c, w=16, frac=11)` (Task 1), called with signed values in int64 arrays (`ipu` reads the low `w` bits of values or bit patterns alike); `sienna_fmt_pkg::mul_lat(0, 7) = 1` (Task 3); `$J/cmds/int8_aril.sh` (Task 0).
+- Consumes: `ipu.int_mul(a, b, w)`, `ipu.int_add(a, b, w=32)`, `ipu.fx_mac(a, x, c, w=16, frac=11)` (Task 1), called with signed values in int64 arrays (`ipu` reads the low `w` bits of values or bit patterns alike); `fmt_pkg::mul_lat(0, 7) = 1` (Task 3); `$J/cmds/int8_aril.sh` (Task 0).
 - Produces:
   - `module intMultiplier #(parameter int W = 8) (input clk_i, rstn_i, valid_i, input logic signed [W-1:0] A, B, output logic signed [2*W-1:0] result_o, output logic done_o)`: full signed product, latency 1; verified at W = 8 (every pair) and at W = 16, GPNAE's width (every corner pair and 10^6 random pairs).
   - DPI: `import "DPI-C" function int c_int_mul(input int a, input int b, input int w)`, `c_int_add(input int a, input int b, input int w)`, `c_fx_mac(input int a, input int x, input int c, input int w, input int frac)`; each takes signed values (only the low `w` bits are read) and returns the signed result.
@@ -1614,7 +1614,7 @@ From here on every consumer task (9, 11, 13, 18) puts its `is_int` branch before
 
 ```bash
 #!/bin/bash
-# int8 AriL unit TB with every unreset register powering up random; args: UNIT SEED; run from a snapshot root.
+# int8 library unit TB with every unreset register powering up random; args: UNIT SEED; run from a snapshot root.
 export EXTRA_FLAGS="-DNO_ZERO_INIT --x-initial unique --x-assign unique" TAG=randinit$2
 exec /proj/work/spramanik/sienna_jobs/cmds/int8_aril.sh "$1" verilator +verilator+rand+reset+2 +verilator+seed+$2
 ```
@@ -1624,7 +1624,7 @@ exec /proj/work/spramanik/sienna_jobs/cmds/int8_aril.sh "$1" verilator +verilato
 ```bash
 #!/bin/bash
 # Writes the integer units' Vivado vectors on a snapshot and keeps one file; args: UNIT FILE (Multipliers/Int vectors_int8.mem); run from a snapshot root.
-A=SystolicMesh/ArithmeticLibrary; R=testbenches/results/int8
+A=SystolicMesh/commonLib; R=testbenches/results/int8
 mkdir -p $R
 $A/Common/testbenches/generate_int_vectors.sh || exit 1
 cp $A/$1/testbenches/$2 $R/$2 || exit 1
@@ -1924,9 +1924,9 @@ module TB_intMultiplier #(
       errs++;
       $display("[FAIL] %0d results for %0d pairs", checked, n_expect);
     end
-    if (lat != sienna_fmt_pkg::mul_lat(0, 7)) begin
+    if (lat != fmt_pkg::mul_lat(0, 7)) begin
       errs++;
-      $display("[FAIL] latency %0d, sienna_fmt_pkg::mul_lat(0, 7) says %0d", lat, sienna_fmt_pkg::mul_lat(0, 7));
+      $display("[FAIL] latency %0d, fmt_pkg::mul_lat(0, 7) says %0d", lat, fmt_pkg::mul_lat(0, 7));
     end
     $display("intMultiplier W=%0d: %0d products against the C reference, %0d errors, latency %0d, %0d idle cycles", W, checked,
              errs, lat, idles);
@@ -1942,13 +1942,13 @@ endmodule
 SHELL := /bin/bash
 # intMultiplier: verilator (C reference through DPI, every int8 pair), check (against ipu.py), verilator16 / check16 (W = 16), vivado_tb, vectors, lint.
 PRJ_DIR = $(shell pwd)
-ARIL    = $(PRJ_DIR)/../..
-COMMON  = $(ARIL)/Common
+LIB    = $(PRJ_DIR)/../..
+COMMON  = $(LIB)/Common
 TB_DIR  = $(PRJ_DIR)/testbenches
 PLUSARGS ?=
 $(shell mkdir -p $(PRJ_DIR)/Verilator)  # Verilator makes --Mdir but not its parent
 RTL     = $(PRJ_DIR)/src/intMultiplier.sv
-DESIGN  = $(COMMON)/src/sienna_fmt_pkg.sv $(RTL)
+DESIGN  = $(COMMON)/src/fmt_pkg.sv $(RTL)
 FLAGS   = --binary --timing --assert --sv -I$(COMMON)/testbenches -I$(TB_DIR) \
           --Wno-WIDTHTRUNC --Wno-WIDTHEXPAND --Wno-WIDTHCONCAT --Wno-INITIALDLY $(EXTRA_FLAGS)
 
@@ -2121,11 +2121,11 @@ int main(int argc, char **argv) {
 #!/bin/bash
 # Builds gen_int_vectors and writes the vectors for the integer units' Vivado testbenches (intMultiplier, intAdder, fxMac).
 cd "$(dirname "$0")" || exit 1
-ARIL=../..
+LIB=../..
 g++ -O2 -std=c++17 -o gen_int_vectors gen_int_vectors.cpp || exit 1
-[ -d $ARIL/Multipliers/Int/testbenches ] && { ./gen_int_vectors mul 10000 $ARIL/Multipliers/Int/testbenches/vectors_int8.mem || exit 1; }
-[ -d $ARIL/Adders/Int/testbenches ] && { ./gen_int_vectors add 10000 $ARIL/Adders/Int/testbenches/vectors_int32.mem || exit 1; }
-[ -d $ARIL/Multipliers/Fx/testbenches ] && { ./gen_int_vectors fxmac 10000 $ARIL/Multipliers/Fx/testbenches/vectors_q4_11.mem || exit 1; }
+[ -d $LIB/Multipliers/Int/testbenches ] && { ./gen_int_vectors mul 10000 $LIB/Multipliers/Int/testbenches/vectors_int8.mem || exit 1; }
+[ -d $LIB/Adders/Int/testbenches ] && { ./gen_int_vectors add 10000 $LIB/Adders/Int/testbenches/vectors_int32.mem || exit 1; }
+[ -d $LIB/Multipliers/Fx/testbenches ] && { ./gen_int_vectors fxmac 10000 $LIB/Multipliers/Fx/testbenches/vectors_q4_11.mem || exit 1; }
 exit 0
 ```
 
@@ -2208,7 +2208,7 @@ command grep -cE "^%(Warning|Error)" $J/runs/i4_lint/results/int8/Multipliers_In
 
 Expected: `0` (W = 8 and W = 16). Any warning is read and fixed in the RTL; none is silenced with `lint_off`.
 
-- [ ] **Step 11: Commit (AriL, branch int8), RTL first**
+- [ ] **Step 11: Commit (library, branch int8), RTL first**
 
 ```bash
 cd $A
@@ -2218,8 +2218,8 @@ git add Common/models/check_ipu.py && git commit -m "check_ipu.py: integer-unit 
 git add Multipliers/Int/testbenches/TB_intMultiplier.sv Multipliers/Int/Makefile && git commit -m "TB_intMultiplier: every int8 pair, and W = 16 corners and random pairs, against the C reference, dump for ipu.py"
 git add Common/testbenches/gen_int_vectors.cpp Common/testbenches/generate_int_vectors.sh && git commit -m "gen_int_vectors: vectors files for the integer units' Vivado testbenches"
 git add Multipliers/Int/testbenches/TB_intMultiplierVIVADO.sv Multipliers/Int/testbenches/vectors_int8.mem && git commit -m "TB_intMultiplierVIVADO and its int8 vectors"
-git push git@github.com:SoHam-56/ArithmeticLibrary.git int8
-test "$(git ls-remote git@github.com:SoHam-56/ArithmeticLibrary.git refs/heads/int8 | cut -f1)" = "$(git rev-parse HEAD)" && echo PUSHED
+git push git@github.com:SoHam-56/commonLib.git int8
+test "$(git ls-remote git@github.com:SoHam-56/commonLib.git refs/heads/int8 | cut -f1)" = "$(git rev-parse HEAD)" && echo PUSHED
 ```
 
 Expected: `PUSHED`.
@@ -2230,7 +2230,7 @@ Expected: `PUSHED`.
 - Create: `Adders/Int/src/intAdder.sv`, `Adders/Int/Makefile`, `Adders/Int/testbenches/TB_intAdder.sv`, `Adders/Int/testbenches/TB_intAdderVIVADO.sv`, `Adders/Int/testbenches/vectors_int32.mem` (generated)
 
 **Interfaces:**
-- Consumes: `c_int_add`, `check_ipu.py --unit add`, `generate_int_vectors.sh`, `int8_aril_ri.sh`, `int8_vectors.sh` (Task 4); `int8_aril.sh` (Task 0); `ipu.int_add` (Task 1); `sienna_fmt_pkg::add_lat(0, 7) = 1` (Task 3).
+- Consumes: `c_int_add`, `check_ipu.py --unit add`, `generate_int_vectors.sh`, `int8_aril_ri.sh`, `int8_vectors.sh` (Task 4); `int8_aril.sh` (Task 0); `ipu.int_add` (Task 1); `fmt_pkg::add_lat(0, 7) = 1` (Task 3).
 - Produces: `module intAdder #(parameter int W = 32) (input clk_i, rstn_i, valid_i, input logic signed [W-1:0] A, B, output logic signed [W-1:0] result_o, output logic done_o)`: `A + B` modulo 2^W, latency 1.
 
 - [ ] **Step 1: Write the failing testbench and the Makefile**
@@ -2362,9 +2362,9 @@ module TB_intAdder #(
       errs++;
       $display("[FAIL] %0d results for %0d inputs", checked, va.size());
     end
-    if (lat != sienna_fmt_pkg::add_lat(0, 7)) begin
+    if (lat != fmt_pkg::add_lat(0, 7)) begin
       errs++;
-      $display("[FAIL] latency %0d, sienna_fmt_pkg::add_lat(0, 7) says %0d", lat, sienna_fmt_pkg::add_lat(0, 7));
+      $display("[FAIL] latency %0d, fmt_pkg::add_lat(0, 7) says %0d", lat, fmt_pkg::add_lat(0, 7));
     end
     $display("intAdder W=%0d: %0d sums against the C reference, %0d errors, latency %0d, %0d idle cycles", W, checked, errs, lat,
              idles);
@@ -2380,13 +2380,13 @@ endmodule
 SHELL := /bin/bash
 # intAdder: verilator (C reference through DPI: wrap corners, carry chains, random), check (against ipu.py), vivado_tb, vectors, lint.
 PRJ_DIR = $(shell pwd)
-ARIL    = $(PRJ_DIR)/../..
-COMMON  = $(ARIL)/Common
+LIB    = $(PRJ_DIR)/../..
+COMMON  = $(LIB)/Common
 TB_DIR  = $(PRJ_DIR)/testbenches
 PLUSARGS ?=
 $(shell mkdir -p $(PRJ_DIR)/Verilator)  # Verilator makes --Mdir but not its parent
 RTL     = $(PRJ_DIR)/src/intAdder.sv
-DESIGN  = $(COMMON)/src/sienna_fmt_pkg.sv $(RTL)
+DESIGN  = $(COMMON)/src/fmt_pkg.sv $(RTL)
 FLAGS   = --binary --timing --assert --sv -I$(COMMON)/testbenches -I$(TB_DIR) \
           --Wno-WIDTHTRUNC --Wno-WIDTHEXPAND --Wno-WIDTHCONCAT --Wno-INITIALDLY $(EXTRA_FLAGS)
 
@@ -2535,15 +2535,15 @@ command grep -cE "^%(Warning|Error)" $J/runs/i5_lint/results/int8/Adders_Int_lin
 
 Expected: `0`.
 
-- [ ] **Step 7: Commit (AriL)**
+- [ ] **Step 7: Commit (library)**
 
 ```bash
 cd $A
 git add Adders/Int/src/intAdder.sv && git commit -m "intAdder: signed W-bit sum wrapping modulo 2^W, one registered stage"
 git add Adders/Int/testbenches/TB_intAdder.sv Adders/Int/Makefile && git commit -m "TB_intAdder: int32 wrap corners, carry chains and random pairs against the C reference, dump for ipu.py"
 git add Adders/Int/testbenches/TB_intAdderVIVADO.sv Adders/Int/testbenches/vectors_int32.mem && git commit -m "TB_intAdderVIVADO and its int32 vectors"
-git push git@github.com:SoHam-56/ArithmeticLibrary.git int8
-test "$(git ls-remote git@github.com:SoHam-56/ArithmeticLibrary.git refs/heads/int8 | cut -f1)" = "$(git rev-parse HEAD)" && echo PUSHED
+git push git@github.com:SoHam-56/commonLib.git int8
+test "$(git ls-remote git@github.com:SoHam-56/commonLib.git refs/heads/int8 | cut -f1)" = "$(git rev-parse HEAD)" && echo PUSHED
 ```
 
 ### Task 6: `fxMac` (Q4.11 multiply-add, one Horner step)
@@ -2552,8 +2552,8 @@ test "$(git ls-remote git@github.com:SoHam-56/ArithmeticLibrary.git refs/heads/i
 - Create: `Multipliers/Fx/src/fxMac.sv`, `Multipliers/Fx/Makefile`, `Multipliers/Fx/testbenches/TB_fxMac.sv`, `Multipliers/Fx/testbenches/TB_fxMacVIVADO.sv`, `Multipliers/Fx/testbenches/vectors_q4_11.mem` (generated)
 
 **Interfaces:**
-- Consumes: `c_fx_mac`, `check_ipu.py --unit fx` and `--digest`, `generate_int_vectors.sh`, `int8_aril_ri.sh`, `int8_vectors.sh` (Task 4); `int8_aril.sh` (Task 0); `ipu.fx_mac` (Task 1), which floors (D-1); `sienna_fmt_pkg::fx_lat()` (Task 3).
-- Produces: `module fxMac #(parameter int W = 16, parameter int FRAC = 11) (input clk_i, rstn_i, valid_i, input logic signed [W-1:0] A, X, C, output logic signed [W-1:0] result_o, output logic done_o)`: `result_o = sat_W(floor(A * X / 2^FRAC) + C)`, latency `sienna_fmt_pkg::fx_lat()` = 2. Saturation is applied once, after the add. The TB sweep interface `+MODE=AX|XC +FIXED=<hex> +LO= +HI= [+DIGEST=]` and the digest format (header `# fxMac digest MODE= FIXED= LO= HI=`, then `outer s1 s2` per outer pattern, decimal).
+- Consumes: `c_fx_mac`, `check_ipu.py --unit fx` and `--digest`, `generate_int_vectors.sh`, `int8_aril_ri.sh`, `int8_vectors.sh` (Task 4); `int8_aril.sh` (Task 0); `ipu.fx_mac` (Task 1), which floors (D-1); `fmt_pkg::fx_lat()` (Task 3).
+- Produces: `module fxMac #(parameter int W = 16, parameter int FRAC = 11) (input clk_i, rstn_i, valid_i, input logic signed [W-1:0] A, X, C, output logic signed [W-1:0] result_o, output logic done_o)`: `result_o = sat_W(floor(A * X / 2^FRAC) + C)`, latency `fmt_pkg::fx_lat()` = 2. Saturation is applied once, after the add. The TB sweep interface `+MODE=AX|XC +FIXED=<hex> +LO= +HI= [+DIGEST=]` and the digest format (header `# fxMac digest MODE= FIXED= LO= HI=`, then `outer s1 s2` per outer pattern, decimal).
 
 **What "exhaustive" means here, and why.** The unit has three 16-bit inputs (2^48 triples), which no simulator covers. The datapath is a 16 x 16 product, a floor shift, a 32-bit add and one saturation. The plan covers each part exhaustively, with 6 sweeps of 2^32 triples each (2.6 x 10^10 in all), plus corners and random triples:
 
@@ -2584,7 +2584,7 @@ module TB_fxMac #(
     parameter int RANDOM = 200000,
     parameter int BOUND  = 5000
 );
-  localparam int LAT = sienna_fmt_pkg::fx_lat();  // fxMac's latency
+  localparam int LAT = fmt_pkg::fx_lat();  // fxMac's latency
   localparam int ONE = 1 << FRAC;
   localparam int MAXV = (1 << (W - 1)) - 1;
   localparam int MINV = -(1 << (W - 1));
@@ -2780,13 +2780,13 @@ Checked by hand: `-2048 * -32768 = 2^26`, shifted by 11 gives 32768, one past in
 SHELL := /bin/bash
 # fxMac: verilator (C reference through DPI), check (against ipu.py), sweep (exhaustive slice, ipu.py digest), vivado_tb, vectors, lint.
 PRJ_DIR = $(shell pwd)
-ARIL    = $(PRJ_DIR)/../..
-COMMON  = $(ARIL)/Common
+LIB    = $(PRJ_DIR)/../..
+COMMON  = $(LIB)/Common
 TB_DIR  = $(PRJ_DIR)/testbenches
 PLUSARGS ?=
 $(shell mkdir -p $(PRJ_DIR)/Verilator)  # Verilator makes --Mdir but not its parent
 RTL     = $(PRJ_DIR)/src/fxMac.sv
-DESIGN  = $(COMMON)/src/sienna_fmt_pkg.sv $(RTL)
+DESIGN  = $(COMMON)/src/fmt_pkg.sv $(RTL)
 FLAGS   = --binary --timing --assert --sv -I$(COMMON)/testbenches -I$(TB_DIR) \
           --Wno-WIDTHTRUNC --Wno-WIDTHEXPAND --Wno-WIDTHCONCAT --Wno-INITIALDLY $(EXTRA_FLAGS)
 
@@ -2957,7 +2957,7 @@ TREE=$T $J/snap_launch_tree.sh i6_viv 32 1 $J/cmds/int8_aril.sh Multipliers/Fx v
 
 Expected: `10000` lines; the (-32768, -32768, 0) corner line reads `8000800000007fff` (2^30 >> 11 saturates to 32767); `fxMac vectors vectors_q4_11.mem: 10000 checked, 0 errors`, `RESULT: PASSED`.
 
-- [ ] **Step 6: Lint, then commit (AriL)**
+- [ ] **Step 6: Lint, then commit (library)**
 
 ```bash
 TREE=$T $J/snap_launch_tree.sh i6_lint 32 1 $J/cmds/int8_aril.sh Multipliers/Fx lint
@@ -2971,8 +2971,8 @@ cd $A
 git add Multipliers/Fx/src/fxMac.sv && git commit -m "fxMac: Q4.11 multiply-add, floor shift, one saturation after the add, two stages"
 git add Multipliers/Fx/testbenches/TB_fxMac.sv Multipliers/Fx/Makefile && git commit -m "TB_fxMac: corners, saturation bounds, random and exhaustive sweeps against the C reference, dump and digest for ipu.py"
 git add Multipliers/Fx/testbenches/TB_fxMacVIVADO.sv Multipliers/Fx/testbenches/vectors_q4_11.mem && git commit -m "TB_fxMacVIVADO and its Q4.11 vectors"
-git push git@github.com:SoHam-56/ArithmeticLibrary.git int8
-test "$(git ls-remote git@github.com:SoHam-56/ArithmeticLibrary.git refs/heads/int8 | cut -f1)" = "$(git rev-parse HEAD)" && echo PUSHED
+git push git@github.com:SoHam-56/commonLib.git int8
+test "$(git ls-remote git@github.com:SoHam-56/commonLib.git refs/heads/int8 | cut -f1)" = "$(git rev-parse HEAD)" && echo PUSHED
 git log -1 --format=%h -- Multipliers/Fx/src/fxMac.sv   # the commit the sweeps prove, for the G1 report
 ```
 
@@ -3015,15 +3015,15 @@ Report the six sweeps' totals (6 x 4,294,967,296 results, errors, digest mismatc
 
 **Interfaces:**
 - Consumes: `ipu.requant`, `ipu.bits`, `ipu.ROUNDINGS`, `ipu.INT32_MIN/MAX` (Task 1); `$J/cmds/int8_aril.sh` (Task 0);
-  `sienna_fmt_pkg::req_lat()` (Task 3), which the testbench checks the latency against.
+  `fmt_pkg::req_lat()` (Task 3), which the testbench checks the latency against.
 - Produces:
-  - `module tfliteRequant #(parameter string ROUNDING = sienna_fmt_pkg::REQ_ROUNDING) (input clk_i, rstn_i, valid_i, input signed [31:0]
+  - `module tfliteRequant #(parameter string ROUNDING = fmt_pkg::REQ_ROUNDING) (input clk_i, rstn_i, valid_i, input signed [31:0]
     acc_i, mult_i, input signed [7:0] shift_i, zp_i, act_min_i, act_max_i, output [7:0] result_o, output done_o)`;
     `result_o = clamp(MultiplyByQuantizedMultiplier(acc_i, mult_i, shift_i) + zp_i, act_min_i, act_max_i)` as
-    `ipu.requant`; one result per cycle; valid_i at t, done_o at t + `sienna_fmt_pkg::req_lat()` (3); only the valid
+    `ipu.requant`; one result per cycle; valid_i at t, done_o at t + `fmt_pkg::req_lat()` (3); only the valid
     bits are reset (D-8); `shift_i` in [-31, 30] (a simulation assertion checks it); `ROUNDING` other than "SINGLE" or
-    "DOUBLE" fails elaboration. The default is `sienna_fmt_pkg::REQ_ROUNDING`, so every compile of the unit lists the
-    package first; its users still write `.ROUNDING(sienna_fmt_pkg::REQ_ROUNDING)`; the DV overrides it to run both.
+    "DOUBLE" fails elaboration. The default is `fmt_pkg::REQ_ROUNDING`, so every compile of the unit lists the
+    package first; its users still write `.ROUNDING(fmt_pkg::REQ_ROUNDING)`; the DV overrides it to run both.
   - Vector line format (TB input and the committed `.mem` files): `acc mult shift zp act_min act_max expected`, hex,
     8 8 2 2 2 2 2 digits, the low bits of each value.
   - `gen_requant_vectors.py OUT --rounding SINGLE|DOUBLE [--random N] [--seed S]`: 33,718 corners, up to 2,000 vectors
@@ -3136,7 +3136,7 @@ if __name__ == "__main__":
 module TB_tfliteRequant #(
     parameter string ROUNDING = "DOUBLE"
 );
-  localparam int LAT = sienna_fmt_pkg::req_lat();  // tfliteRequant's latency
+  localparam int LAT = fmt_pkg::req_lat();  // tfliteRequant's latency
   logic clk = 0, rstn = 0;
   always #5 clk = ~clk;
   logic valid = 0;
@@ -3246,7 +3246,7 @@ RANDOM   ?= 1000000
 $(shell mkdir -p $(PRJ_DIR)/Verilator)  # Verilator makes --Mdir but not its parent
 RLOW     = $(shell echo $(ROUNDING) | tr A-Z a-z)
 DESIGN   = $(PRJ_DIR)/src/tfliteRequant.sv
-PKG      = $(PRJ_DIR)/../Common/src/sienna_fmt_pkg.sv
+PKG      = $(PRJ_DIR)/../Common/src/fmt_pkg.sv
 FLAGS    = --binary --timing --assert --sv -I$(TB_DIR) --Wno-WIDTHTRUNC --Wno-WIDTHEXPAND --Wno-WIDTHCONCAT --Wno-INITIALDLY $(EXTRA_FLAGS)
 GEN      = python3 $(TB_DIR)/gen_requant_vectors.py
 
@@ -3297,7 +3297,7 @@ Expected: the generator prints `... 33718 corners, ...`, then a Verilator error 
 
 // TFLite's int8 requantize, bit-exact (DOUBLE: SRDHM then RoundingDivideByPOT; SINGLE: TFLITE_SINGLE_ROUNDING), 3 stages.
 module tfliteRequant #(
-    parameter string ROUNDING = sienna_fmt_pkg::REQ_ROUNDING  // G0's variant; the DV overrides it to run both
+    parameter string ROUNDING = fmt_pkg::REQ_ROUNDING  // G0's variant; the DV overrides it to run both
 ) (
     input  logic               clk_i,
     input  logic               rstn_i,
@@ -3430,12 +3430,12 @@ and `REJECTED`.
 #!/bin/bash
 # Writes tfliteRequant's committed vector files on a snapshot and copies them to testbenches/results/int8; run from a snapshot root.
 R=$(pwd)/testbenches/results/int8; mkdir -p $R
-cd SystolicMesh/ArithmeticLibrary/Requant && make vectors && cp testbenches/vectors_double.mem testbenches/vectors_single.mem $R/
+cd SystolicMesh/commonLib/Requant && make vectors && cp testbenches/vectors_double.mem testbenches/vectors_single.mem $R/
 ```
 
 ```bash
 $J/snap_launch_tree.sh i7_vec 32 1 $J/cmds/int8_req_vec.sh
-V=/proj/work/spramanik/SIENNA_int8/SystolicMesh/ArithmeticLibrary/Requant/testbenches
+V=/proj/work/spramanik/SIENNA_int8/SystolicMesh/commonLib/Requant/testbenches
 for f in vectors_double.mem vectors_single.mem; do test ! -e $V/$f && cp $J/runs/i7_vec/results/int8/$f $V/ || echo "EXISTS: $V/$f, look before copying"; done
 wc -l $V/vectors_*.mem
 $J/snap_launch_tree.sh i7_viv 32 1 $J/cmds/int8_aril.sh Requant vivado_tb
@@ -3445,19 +3445,19 @@ Expected: no `EXISTS` line; each file has 33,718 + discriminators + 10,000 lines
 `tfliteRequant ROUNDING=DOUBLE: N vectors from vectors_double.mem, 0 errors, latency 3` and the same for SINGLE, both
 `RESULT: PASSED`.
 
-- [ ] **Step 7: Commit (AriL)**
+- [ ] **Step 7: Commit (library)**
 
 ```bash
-cd /proj/work/spramanik/SIENNA_int8/SystolicMesh/ArithmeticLibrary
+cd /proj/work/spramanik/SIENNA_int8/SystolicMesh/commonLib
 git add Requant/src/tfliteRequant.sv && git commit -m "tfliteRequant: TFLite's int8 requantize, bit-exact, SINGLE or DOUBLE rounding, 3 stages"
 git add Requant/testbenches/gen_requant_vectors.py Requant/testbenches/TB_tfliteRequant.sv Requant/Makefile && \
   git commit -m "TB_tfliteRequant: corners and 10^6 random vectors from ipu.requant, both roundings, lint"
 git add Requant/testbenches/vectors_double.mem Requant/testbenches/vectors_single.mem && \
   git commit -m "tfliteRequant vector files for the Vivado testbench"
-git push git@github.com:SoHam-56/ArithmeticLibrary.git int8
+git push git@github.com:SoHam-56/commonLib.git int8
 ```
 
-GPNAE's and SystolicMesh's ArithmeticLibrary pointers move in Tasks 9 and 13, after G1.
+GPNAE's and SystolicMesh's commonLib pointers move in Tasks 9 and 13, after G1.
 
 #### Limits of Tasks 1, 2 and 7
 
@@ -3470,15 +3470,15 @@ GPNAE's and SystolicMesh's ArithmeticLibrary pointers move in Tasks 9 and 13, af
 - `mult_i` is signed, as TFLite's `int32_t` multiplier: QuantizeMultiplier only produces 0 or [2^30, 2^31 - 1], and the
   negative multipliers (needed for SRDHM's `INT32_MIN` saturation) are tested only for agreement with the formulas.
 
-### Task 8: Gate G1, AriL int8
+### Task 8: Gate G1, library int8
 
 **Files:**
 - Create (no repo): `$J/cmds/int8_aril_gate.sh`, `$J/cmds/int8_g1_compare.sh`
-- Create: `$T/testbenches/results/int8/aril_gate.log` (generated report; `testbenches/results/` is gitignored in SIENNA, so the report is not committed here; Task 24 copies it into the `sienna-report` history as the bf16 G1 report was)
+- Create: `$T/testbenches/results/int8/fl_gate.log` (generated report; `testbenches/results/` is gitignored in SIENNA, so the report is not committed here; Task 24 copies it into the `sienna-report` history as the bf16 G1 report was)
 
 **Interfaces:**
 - Consumes: everything in Tasks 3 to 7: the unit Makefiles (Int: `verilator`, `check`, `verilator16`, `check16`, `vivado_tb`, `lint`; Adders/Int and Fx: `verilator`, `check`, `vivado_tb`, `lint`; Requant: `both`, `vivado_tb`, `lint`, `lint_bad`), `$J/cmds/int8_aril.sh` (Task 0), `int8_aril_ri.sh` (Task 4), `int8_fpguard.sh` (Task 3). The bf16 G1 gate run `$J/runs/g1b` (Task 0's record) is the fp32 / bf16 reference, and `$J/cmd_aril_gate.sh` is the bf16 gate script, reused unchanged.
-- Produces: the G1 verdict and report; the AriL `int8` head, pushed, that Level 2 (GPNAE's AriL pointer) and Level 3 (SystolicMesh's) move to.
+- Produces: the G1 verdict and report; the library `int8` head, pushed, that Level 2 (GPNAE's library pointer) and Level 3 (SystolicMesh's) move to.
 
 - [ ] **Step 1: Write the gate script**
 
@@ -3486,9 +3486,9 @@ GPNAE's and SystolicMesh's ArithmeticLibrary pointers move in Tasks 9 and 13, af
 
 ```bash
 #!/bin/bash
-# Gate G1 (int8): the new AriL units' checks, random power-up and lint, then the fp32 / bf16 AriL suites unchanged; run from a snapshot root of the int8 tree.
+# Gate G1 (int8): the new library units' checks, random power-up and lint, then the fp32 / bf16 library suites unchanged; run from a snapshot root of the int8 tree.
 export VERILATOR_ROOT="$HOME/.local/share/verilator"
-J=/proj/work/spramanik/sienna_jobs; R=$(pwd)/testbenches/results/int8; A=SystolicMesh/ArithmeticLibrary
+J=/proj/work/spramanik/sienna_jobs; R=$(pwd)/testbenches/results/int8; A=SystolicMesh/commonLib
 mkdir -p $R
 fail() { echo "GATE-FAIL $*"; }
 [ -f $A/Multipliers/Int/src/intMultiplier.sv ] || { fail "not a snapshot of the int8 tree"; exit 1; }
@@ -3536,7 +3536,7 @@ If anything fails, stop. Find the cause with the systematic-debugging skill, fix
 
 ```bash
 #!/bin/bash
-# Compares the fp32 / bf16 AriL logs of an int8 G1 run with the bf16 G1 run (g1b): summary lines equal, lint warnings equal by type; args: RUN.
+# Compares the fp32 / bf16 library logs of an int8 G1 run with the bf16 G1 run (g1b): summary lines equal, lint warnings equal by type; args: RUN.
 J=/proj/work/spramanik/sienna_jobs; B=$J/runs/g1b/results/uniform; N=$J/runs/$1/results/uniform
 P="RESULT|SUCCESS|FAILURE|mismatches|errors|latency|checked|products|sums"
 n=0; bad=0
@@ -3553,7 +3553,7 @@ done
 echo "compared $n logs with runs/g1b: $bad differ"
 ```
 
-Then check that the float RTL and its DV are those of the bf16 branch (AriL `d97e270`, which the bf16 SIENNA pins) apart from the D-7 guards (Task 3) and Task 1's `ipu` target in `Common/Makefile`, and that the fxMac RTL is the one the sweeps proved:
+Then check that the float RTL and its DV are those of the bf16 branch (library `d97e270`, which the bf16 SIENNA pins) apart from the D-7 guards (Task 3) and Task 1's `ipu` target in `Common/Makefile`, and that the fxMac RTL is the one the sweeps proved:
 
 ```bash
 $J/cmds/int8_g1_compare.sh i8_g1
@@ -3562,18 +3562,18 @@ git diff --stat d97e270 -- Multipliers/FP Multipliers/FP32 Multipliers/FPWiden M
   Adders/FP Adders/FP32 Common/testbenches/fp_stim.svh Common/testbenches/fp_ref_core.h Common/testbenches/fp_ref.cpp \
   Common/testbenches/gen_vectors.cpp Common/testbenches/generate_vectors.sh Common/testbenches/TB_fp32Dump.sv \
   Common/models/fpu.py Common/models/check_fpu.py Common/Makefile
-git diff d97e270 -- Common/src/sienna_fmt_pkg.sv
-for s in $J/snaps/i6_[AX][XC]_*_[0-3].tar; do tar -xOf $s ./SystolicMesh/ArithmeticLibrary/Multipliers/Fx/src/fxMac.sv | command cmp -s - Multipliers/Fx/src/fxMac.sv || echo "fxMac differs from sweep $(basename $s)"; done
+git diff d97e270 -- Common/src/fmt_pkg.sv
+for s in $J/snaps/i6_[AX][XC]_*_[0-3].tar; do tar -xOf $s ./SystolicMesh/commonLib/Multipliers/Fx/src/fxMac.sv | command cmp -s - Multipliers/Fx/src/fxMac.sv || echo "fxMac differs from sweep $(basename $s)"; done
 ```
 
-Expected: `compared 15 logs with runs/g1b: 0 differ`. Both runs use Verilator's default seed, so even the random power-up logs (the D-1 count of the bf16 plan in `Adders_FP_randinit.log`) must match; a difference there is investigated, not waived. The first `git diff --stat` shows exactly three files: `Multipliers/FP/src/fpMultiplier.sv` and `Adders/FP/src/fpAdder.sv`, 5 insertions each (Task 3's guard and the blank line before it), and `Common/Makefile`, 5 insertions and 2 deletions (Task 1: the header comment, the `ipu` target and its `.PHONY` entry); `git diff d97e270 -- Common/Makefile` shows nothing else, so the `pkg` and `dump32` recipes are unchanged. The package diff shows only Task 3's int8 additions (`is_int`, `acc_w`, the int8 latencies, `fx_lat`, `req_lat`, `REQ_ROUNDING`): the fp32 and bf16 branches of `supported`, `mul_lat` and `add_lat` still return what they did, which `Common_pkg.log` confirms. The sweep loop prints nothing: all 24 sweep snapshots hold the fxMac RTL that is being gated. `Common_pkg.log` is among the compared logs, and its summary line (`TB_sienna_fmt_pkg: 0 errors`) must still match. If it prints a line, relaunch the 24 sweeps of Task 6 Step 7 on the new RTL before writing the report.
+Expected: `compared 15 logs with runs/g1b: 0 differ`. Both runs use Verilator's default seed, so even the random power-up logs (the D-1 count of the bf16 plan in `Adders_FP_randinit.log`) must match; a difference there is investigated, not waived. The first `git diff --stat` shows exactly three files: `Multipliers/FP/src/fpMultiplier.sv` and `Adders/FP/src/fpAdder.sv`, 5 insertions each (Task 3's guard and the blank line before it), and `Common/Makefile`, 5 insertions and 2 deletions (Task 1: the header comment, the `ipu` target and its `.PHONY` entry); `git diff d97e270 -- Common/Makefile` shows nothing else, so the `pkg` and `dump32` recipes are unchanged. The package diff shows only Task 3's int8 additions (`is_int`, `acc_w`, the int8 latencies, `fx_lat`, `req_lat`, `REQ_ROUNDING`): the fp32 and bf16 branches of `supported`, `mul_lat` and `add_lat` still return what they did, which `Common_pkg.log` confirms. The sweep loop prints nothing: all 24 sweep snapshots hold the fxMac RTL that is being gated. `Common_pkg.log` is among the compared logs, and its summary line (`TB_fmt_pkg: 0 errors`) must still match. If it prints a line, relaunch the 24 sweeps of Task 6 Step 7 on the new RTL before writing the report.
 
 - [ ] **Step 4: Write the gate report**
 
-Write `$T/testbenches/results/int8/aril_gate.log` by hand from the job outputs, in the layout of the bf16 G1 report (`sienna-report` history `2026-09-28_aril_gate.txt`). Copy every number from a log and give the log's path next to it:
+Write `$T/testbenches/results/int8/fl_gate.log` by hand from the job outputs, in the layout of the bf16 G1 report (`sienna-report` history `2026-09-28_aril_gate.txt`). Copy every number from a log and give the log's path next to it:
 
-- header: AriL `int8` commit (pushed), gate run `sienna_jobs/runs/i8_g1`, Verilator version; `VERDICT: PASS` or `FAIL` with the failing checks;
-- 1, format package (Task 3): `TB_sienna_fmt_pkg` errors, the int8 cases it checks;
+- header: library `int8` commit (pushed), gate run `sienna_jobs/runs/i8_g1`, Verilator version; `VERDICT: PASS` or `FAIL` with the failing checks;
+- 1, format package (Task 3): `TB_fmt_pkg` errors, the int8 cases it checks;
 - 1b, D-7: `int8_fpguard.sh` (`fpMultiplier` and `fpAdder` reject `EXP_W = 0`) and the guard's diff against `d97e270`;
 - 2, intMultiplier: products against the C reference (65,536), errors, latency; `check_ipu` mismatches and distinct pairs; the W = 16 run (1,000,121 products, `check_ipu mul16`); Vivado vectors checked; random power-up (seeds 2 and 7); lint warnings;
 - 3, intAdder: sums, errors, latency, the six wrap corners by name; model mismatches; Vivado; random power-up; lint;
@@ -3581,9 +3581,9 @@ Write `$T/testbenches/results/int8/aril_gate.log` by hand from the job outputs, 
 - 5, tfliteRequant (Task 7): vectors per rounding (corners, discriminators, random), errors, latency; Vivado; random power-up; lint; `lint_bad` rejected;
 - 6, fp32 / bf16 units unchanged: the diff against `d97e270` (the D-7 guards in the RTL, and Task 1's `ipu` target in `Common/Makefile`); `int8_g1_compare.sh` (N logs, 0 differ); the fp32 unit TBs' `SUCCESS` counts (2003 / 2007 in g1b), fpMulWiden;
 - 7, findings in ipu.py or the published units, reported and not changed (none expected);
-- NOT RUN AT THIS LEVEL: VCS; Vivado itself (the Vivado testbenches ran in Verilator); synthesis of the new units; the other AriL copy, `GPNAE/ArithmeticLibrary`, which stays at `d97e270` until Level 2 moves its pointer.
+- NOT RUN AT THIS LEVEL: VCS; Vivado itself (the Vivado testbenches ran in Verilator); synthesis of the new units; the other library copy, `GPNAE/commonLib`, which stays at `d97e270` until Level 2 moves its pointer.
 
-- [ ] **Step 5: Commit and push (AriL)**
+- [ ] **Step 5: Commit and push (library)**
 
 The unit tasks committed their files. Commit here only fixes the gate needed, one per commit, RTL first. Then confirm that the remote head is the tested head:
 
@@ -3591,11 +3591,11 @@ The unit tasks committed their files. Commit here only fixes the gate needed, on
 cd $A
 git status -s          # expect only untracked build output (Verilator/, __pycache__/)
 git log --oneline d97e270..HEAD
-git push git@github.com:SoHam-56/ArithmeticLibrary.git int8
-test "$(git ls-remote git@github.com:SoHam-56/ArithmeticLibrary.git refs/heads/int8 | cut -f1)" = "$(git rev-parse HEAD)" && echo PUSHED
+git push git@github.com:SoHam-56/commonLib.git int8
+test "$(git ls-remote git@github.com:SoHam-56/commonLib.git refs/heads/int8 | cut -f1)" = "$(git rev-parse HEAD)" && echo PUSHED
 ```
 
-Expected: `PUSHED`. `git log` lists Task 1's two commits (`ipu.py`, `test_ipu.py` with `Common/Makefile`), Task 3's five (the package, the two D-7 guards, the package TB, `ipu.py`'s `REQ_ROUNDING`), Task 4's, Task 5's, Task 6's and Task 7's commits, any gate fix from this task, and nothing else. The SystolicMesh and GPNAE pointers to AriL move in Levels 3 and 2, not here.
+Expected: `PUSHED`. `git log` lists Task 1's two commits (`ipu.py`, `test_ipu.py` with `Common/Makefile`), Task 3's five (the package, the two D-7 guards, the package TB, `ipu.py`'s `REQ_ROUNDING`), Task 4's, Task 5's, Task 6's and Task 7's commits, any gate fix from this task, and nothing else. The SystolicMesh and GPNAE pointers to library move in Levels 3 and 2, not here.
 
 - [ ] **Step 6: Report to Soham and wait**
 
@@ -3684,14 +3684,14 @@ hardware check does not change: the RTL lane equals the model bit for bit on eve
 ### Task 9: `barrel_mac` int8 branch on `fxMac`
 
 **Files:**
-- Modify: `ArithmeticLibrary` (submodule pointer to the AriL `int8` tip after G1), `Makefile` (new AriL files)
+- Modify: `commonLib` (submodule pointer to the library `int8` tip after G1), `Makefile` (new library files)
 - Modify: `src/TYTAN/barrel_mac.sv`
 - Create: `testbenches/TB_barrel_mac_int8.sv`, `barrel_mac_int8_vectors.py`
 - Create (no repo): `$J/cmds/int8_cmp_gpnae.sh`, `$J/cmds/int8_lint.sh`, `$J/cmds/int8_bm.sh`
 
 **Interfaces:**
-- Consumes: `sienna_fmt_pkg::is_int`, `supported(0, 7)`, `fx_lat()` = 2 (Task 3); `fxMac #(W, FRAC)` with `clk_i,
-  rstn_i, valid_i, A, X, C, result_o, done_o`, latency `fx_lat()`, valid bits reset (Task 6); `ipu.fx_mac(a, x, c, w, frac)` (Task 1); the AriL `int8`
+- Consumes: `fmt_pkg::is_int`, `supported(0, 7)`, `fx_lat()` = 2 (Task 3); `fxMac #(W, FRAC)` with `clk_i,
+  rstn_i, valid_i, A, X, C, result_o, done_o`, latency `fx_lat()`, valid bits reset (Task 6); `ipu.fx_mac(a, x, c, w, frac)` (Task 1); the library `int8`
   tip that passed G1 (Task 8); `$J/cmds/int8_fpref.sh` and its reference run `$J/runs/i0_fpref/results/int8/fpref/`
   (Task 0).
 - Produces:
@@ -3701,7 +3701,7 @@ hardware check does not change: the RTL lane equals the model bit for bit on eve
   - `$J/cmds/int8_cmp_gpnae.sh REF_DIR NEW_DIR` compares two `int8_fpref.sh` result sets' `RESULT`, `ERRSTAT` and
     `CYCLES` lines tag by tag. `$J/cmds/int8_lint.sh TOP "FMT" [PATTERN]` elaborates one GPNAE block.
     `$J/cmds/int8_bm.sh [SEED]` runs TB_barrel_mac_int8.
-  - `GPNAE/ArithmeticLibrary` on the same AriL commit as `SystolicMesh/ArithmeticLibrary` (the G1 tip), from here on.
+  - `GPNAE/commonLib` on the same library commit as `SystolicMesh/commonLib` (the G1 tip), from here on.
 
 - [ ] **Step 1: Write the job scripts**
 
@@ -3751,27 +3751,27 @@ Task 0 Step 5 ran it on the clean bf16 tree (`TREE=/proj/work/spramanik/SIENNA $
 $J/cmds/int8_fpref.sh`). Before Step 3, check `runs/i0_fpref/stdout.log`: five `RESULT: PASSED` lines and no
 `RUN-FAIL`.
 
-- [ ] **Step 3: Bump the AriL submodule and add the new units to the Makefile**
+- [ ] **Step 3: Bump the library submodule and add the new units to the Makefile**
 
 ```bash
-cd /proj/work/spramanik/SIENNA_int8/GPNAE/ArithmeticLibrary
+cd /proj/work/spramanik/SIENNA_int8/GPNAE/commonLib
 git fetch origin int8 && git checkout FETCH_HEAD
-test "$(git rev-parse HEAD)" = "$(git -C ../../SystolicMesh/ArithmeticLibrary rev-parse HEAD)" && echo SAME-TIP || echo DIFFERENT-TIP
+test "$(git rev-parse HEAD)" = "$(git -C ../../SystolicMesh/commonLib rev-parse HEAD)" && echo SAME-TIP || echo DIFFERENT-TIP
 cd ..
 ```
 
-Expected: `SAME-TIP` (the tip Task 8 passed). From this step on both AriL checkouts, `SystolicMesh/ArithmeticLibrary`
-and `GPNAE/ArithmeticLibrary`, name the same commit: SIENNA compiles both copies of the units (`--Wno-MODDUP` hides
-whichever copy loses) and its goldens import `ipu.py` through both, so a later AriL change moves both pointers
-together. Every later gate checks it (G2 Task 12, G3 Task 15, G4 Task 23). In `Makefile`'s `DESIGN_FILES`, after `../ArithmeticLibrary/Adders/FP/src/fpAdder.sv \`, add:
+Expected: `SAME-TIP` (the tip Task 8 passed). From this step on both library checkouts, `SystolicMesh/commonLib`
+and `GPNAE/commonLib`, name the same commit: SIENNA compiles both copies of the units (`--Wno-MODDUP` hides
+whichever copy loses) and its goldens import `ipu.py` through both, so a later library change moves both pointers
+together. Every later gate checks it (G2 Task 12, G3 Task 15, G4 Task 23). In `Makefile`'s `DESIGN_FILES`, after `../commonLib/Adders/FP/src/fpAdder.sv \`, add:
 
 ```make
-	../ArithmeticLibrary/Multipliers/Int/src/intMultiplier.sv \
-	../ArithmeticLibrary/Multipliers/Fx/src/fxMac.sv \
-	../ArithmeticLibrary/Requant/src/tfliteRequant.sv \
+	../commonLib/Multipliers/Int/src/intMultiplier.sv \
+	../commonLib/Multipliers/Fx/src/fxMac.sv \
+	../commonLib/Requant/src/tfliteRequant.sv \
 ```
 
-If `fxMac.sv` or `tfliteRequant.sv` instantiate another AriL module, add that module's file too; Task 11's lint names
+If `fxMac.sv` or `tfliteRequant.sv` instantiate another library module, add that module's file too; Task 11's lint names
 any missing one (`Cannot find file containing module`).
 
 ```bash
@@ -3782,7 +3782,7 @@ $J/cmds/int8_cmp_gpnae.sh $J/runs/i0_fpref/results/int8/fpref $J/runs/i9_bump/re
 Expected: `IDENTICAL` for all five tags. A difference comes from the submodule move; report it and stop.
 
 ```bash
-git add ArithmeticLibrary && git commit -m "Bump ArithmeticLibrary: int8 format package, intMultiplier, intAdder, fxMac, tfliteRequant"
+git add commonLib && git commit -m "Bump commonLib: int8 format package, intMultiplier, intAdder, fxMac, tfliteRequant"
 git add Makefile && git commit -m "Makefile: intMultiplier, fxMac, tfliteRequant"
 git push origin int8
 ```
@@ -3800,7 +3800,7 @@ import sys
 import numpy as np
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(ROOT, "ArithmeticLibrary", "Common", "models"))
+sys.path.insert(0, os.path.join(ROOT, "commonLib", "Common", "models"))
 import ipu  # noqa: E402
 
 K, NG = 16, 256
@@ -3967,16 +3967,16 @@ In `src/TYTAN/barrel_mac.sv`, add below the header's `// K must be >= 14 ...` li
 Replace the `DATA_WIDTH` parameter line with:
 
 ```systemverilog
-    parameter int DATA_WIDTH = sienna_fmt_pkg::is_int(EXP_W) ? 16 : 1 + EXP_W + MAN_W,  // int8 works in Q4.11
+    parameter int DATA_WIDTH = fmt_pkg::is_int(EXP_W) ? 16 : 1 + EXP_W + MAN_W,  // int8 works in Q4.11
 ```
 
 Replace the four localparams `MUL_LAT` .. `MIN_PER` with:
 
 ```systemverilog
-  localparam bit INT     = sienna_fmt_pkg::is_int(EXP_W);  // int8: Q4.11 on fxMac
-  localparam int FX_LAT  = sienna_fmt_pkg::fx_lat();  // fxMac valid_i -> done_o
-  localparam int MUL_LAT = sienna_fmt_pkg::mul_lat(EXP_W, MAN_W);  // valid_i -> done_o of the format's multiplier
-  localparam int ADD_LAT = sienna_fmt_pkg::add_lat(EXP_W, MAN_W);  // and adder
+  localparam bit INT     = fmt_pkg::is_int(EXP_W);  // int8: Q4.11 on fxMac
+  localparam int FX_LAT  = fmt_pkg::fx_lat();  // fxMac valid_i -> done_o
+  localparam int MUL_LAT = fmt_pkg::mul_lat(EXP_W, MAN_W);  // valid_i -> done_o of the format's multiplier
+  localparam int ADD_LAT = fmt_pkg::add_lat(EXP_W, MAN_W);  // and adder
   localparam int LOOP    = INT ? FX_LAT + 1 : MUL_LAT + ADD_LAT;  // the Horner recurrence: 13 in fp32, 8 in bf16, 3 in int8
   localparam int MIN_PER = LOOP + 1;               // write-back lands a cycle after that
 ```
@@ -3992,7 +3992,7 @@ Replace the `coeff_addr_full` assignment (`assign coeff_addr_full = ... rnd_dly[
   end
 ```
 
-In the unit block, insert this branch between `G_BAD_FORMAT` and `G_FP32` (the `end else if (sienna_fmt_pkg::is_fp32(...))`
+In the unit block, insert this branch between `G_BAD_FORMAT` and `G_FP32` (the `end else if (fmt_pkg::is_fp32(...))`
 line stays as it is):
 
 ```systemverilog
@@ -4064,7 +4064,7 @@ git push origin int8
 **Interfaces:**
 - Consumes: `ipu.fx_mac`, `ipu.int_mul(a, b, w)`, `ipu.requant(acc, mult, shift, zp, amin, amax, rounding)`,
   `ipu.quantize_multiplier` (Task 1), `ipu.REQ_ROUNDING` (Tasks 1 and 3), all through GPNAE's own
-  `ArithmeticLibrary/Common/models`, so the GPNAE clone needs nothing from SIENNA.
+  `commonLib/Common/models`, so the GPNAE clone needs nothing from SIENNA.
 - Produces (in `gpnae_model`):
   - `INT8` (name `"int8"`, `w = 8`, `frac = 11`, `iw = 16`, `eps = 2^-7`); `FORMATS = dict(fpu.FORMATS, int8=INT8)`.
   - `Lane(FORMATS["int8"], rom, sets=None, thresh=None)` returns a `LaneInt8`: `.run(q, code, par) -> np.ndarray`
@@ -4076,7 +4076,7 @@ git push origin int8
     per activation name); `int8_params(case, code)`; `exact_lsb(q, code, case) -> (y, z)` (the exact function in output
     LSB before zero point, rounding and clamp, and the output zero point); `exact_int8(q, code, case)`;
     `rescale_params(s_in) -> (mx, shx)`; `quantize_multiplier(real) -> (mult, shift)` (TFLite's QuantizeMultiplier,
-    `ipu.quantize_multiplier` imported from GPNAE's AriL submodule, not a second copy);
+    `ipu.quantize_multiplier` imported from GPNAE's library submodule, not a second copy);
     `calib_out`, `selu_case`.
   - The tolerance (L2-4): `REL_TOL_INT8` (= `number_formats.suggested_rel_tol(INT8)` = 0.0625), `ABS_TOL_LSB` (= 1);
     `Acc(ok, fail, worst_rel, worst_lsb, real_lsb, differ)`; `accuracy_int8(out, q, code, case) -> Acc` (one case:
@@ -4191,16 +4191,16 @@ Expected: `AttributeError: module 'gpnae_model' has no attribute 'rescale'`.
 
 - [ ] **Step 3: Write the int8 lane model**
 
-In `gpnae_model.py`, extend the docstring's first line with `; the int8 lane (gpnae_poly_int8) on AriL's ipu.py.`,
+In `gpnae_model.py`, extend the docstring's first line with `; the int8 lane (gpnae_poly_int8) on the library's ipu.py.`,
 add `from collections import namedtuple` to the imports, and after `import fpu`:
 
 ```python
 import ipu  # noqa: E402
-from ipu import quantize_multiplier  # noqa: E402,F401  TFLite's QuantizeMultiplier, AriL's one copy
+from ipu import quantize_multiplier  # noqa: E402,F401  TFLite's QuantizeMultiplier, the library's one copy
 from number_formats import suggested_rel_tol  # noqa: E402  GPNAE root, the float regression's tolerance rule
 ```
 
-Both come through the `ArithmeticLibrary/Common/models` path `gpnae_model` already puts on `sys.path` for `fpu`, so
+Both come through the `commonLib/Common/models` path `gpnae_model` already puts on `sys.path` for `fpu`, so
 GPNAE keeps working in its own clone, fp32 included; nothing is imported from the SIENNA root. Add this
 method at the top of `class Lane`:
 
@@ -4696,7 +4696,7 @@ Starts after Task 10 has written `poly_coeffs_int8.mem` and ended with `fit exit
 - Consumes: `barrel_mac` int8 (Task 9); Task 10's constants, layout (`SETS_INT8`) and operation order;
   `intMultiplier #(.W(16))` (Task 4, latency `mul_lat(0, 7)` = 1); `fxMac` (latency `fx_lat()`);
   `tfliteRequant #(.ROUNDING)` (Task 7, latency `req_lat()`), `acc_i, mult_i, shift_i, zp_i, act_min_i, act_max_i,
-  result_o`; `sienna_fmt_pkg::REQ_ROUNDING` (Task 3).
+  result_o`; `fmt_pkg::REQ_ROUNDING` (Task 3).
 - Produces:
   - `gpnae_poly #(EXP_W, MAN_W, DATA_WIDTH, ADDR_LINES, CONTROL_WIDTH, K, TAIL_CONTEXTS)`, existing ports plus
     `gp_mx_i [15:0]` (below 2^15), `gp_shx_i [4:0]`, `gp_zin_i [7:0]`, `gp_mout_i [31:0]`, `gp_shout_i [7:0]`
@@ -4761,9 +4761,9 @@ module gpnae_poly_int8 #(
   localparam int SW = $clog2(K);
   localparam int CAP_LAG = 3;  // as gpnae_poly: a pop's word appears three cycles later
   localparam int W = 16;  // Q4.11
-  localparam int MUL_LAT = sienna_fmt_pkg::mul_lat(0, 7);  // intMultiplier
-  localparam int FX_LAT = sienna_fmt_pkg::fx_lat();  // fxMac: the tanh squarer
-  localparam int RQ_LAT = sienna_fmt_pkg::req_lat();  // tfliteRequant
+  localparam int MUL_LAT = fmt_pkg::mul_lat(0, 7);  // intMultiplier
+  localparam int FX_LAT = fmt_pkg::fx_lat();  // fxMac: the tanh squarer
+  localparam int RQ_LAT = fmt_pkg::req_lat();  // tfliteRequant
   localparam int PS_LAT = MUL_LAT + RQ_LAT;  // SELU post stage: multiply, then requantize
 
   localparam logic signed [W-1:0] T_SELU = -16'sd8192;  // saturation in Q4.11, the float lane's thresholds: SELU x < -4
@@ -4917,7 +4917,7 @@ module gpnae_poly_int8 #(
 
   // SELU requantize: x * P and -lambda*alpha * 1.0 are in 2^-22, x * lambda in 2^-25.
   assign rq_acc = neg_buf[ps_p[MUL_LAT]] ? {pm_res[2*W-4:0], 3'b000} : pm_res;
-  tfliteRequant #(.ROUNDING(sienna_fmt_pkg::REQ_ROUNDING)) POSTQ (
+  tfliteRequant #(.ROUNDING(fmt_pkg::REQ_ROUNDING)) POSTQ (
       .clk_i(clk_i), .rstn_i(rstn_i), .valid_i(ps_v[MUL_LAT]), .acc_i(rq_acc), .mult_i(gp_mout_i), .shift_i(gp_shout_i),
       .zp_i(gp_zout_i), .act_min_i(8'h80), .act_max_i(8'h7F), .result_o(rq_res), .done_o(rq_done)
   );
@@ -5193,11 +5193,11 @@ and add these ports after `control_word_i`:
     input logic [ 7:0] gp_zout_i,   // int8: SELU output zero point
 ```
 
-Directly after the `G_BAD_FORMAT` block (`end` of `if (!sienna_fmt_pkg::supported(...))`), insert:
+Directly after the `G_BAD_FORMAT` block (`end` of `if (!fmt_pkg::supported(...))`), insert:
 
 ```systemverilog
   // int8 builds use the fixed-point lane; the float lane below is unchanged, only wrapped in G_FLOAT.
-  if (sienna_fmt_pkg::is_int(EXP_W)) begin : G_INT8
+  if (fmt_pkg::is_int(EXP_W)) begin : G_INT8
     gpnae_poly_int8 #(
         .DATA_WIDTH   (DATA_WIDTH),
         .ADDR_LINES   (ADDR_LINES),
@@ -5240,7 +5240,7 @@ In `src/gpnae_tail.sv`, change the first generate condition to reject int8, sinc
 `supported(0, 7)` is now true:
 
 ```systemverilog
-  if (!sienna_fmt_pkg::supported(EXP_W, MAN_W) || sienna_fmt_pkg::is_int(EXP_W)) begin : G_BAD_FORMAT
+  if (!fmt_pkg::supported(EXP_W, MAN_W) || fmt_pkg::is_int(EXP_W)) begin : G_BAD_FORMAT
 ```
 
 In `Makefile`'s `DESIGN_FILES`, add `gpnae_poly_int8.sv \` on the line before `gpnae_poly.sv`.
@@ -5275,7 +5275,7 @@ $J/snap_launch_tree.sh i11_fp 32 6 $J/cmds/int8_fpref.sh
 Then `$J/cmds/int8_cmp_gpnae.sh $J/runs/i0_fpref/results/int8/fpref $J/runs/i11_fp/results/int8/fpref`.
 
 Expected:
-- `i11_l8`, `i11_l16`, `i11_l32`: `errors=0` (a `Cannot find file containing module` names an AriL file missing from
+- `i11_l8`, `i11_l16`, `i11_l32`: `errors=0` (a `Cannot find file containing module` names an library file missing from
   `DESIGN_FILES`; add it in the Makefile commit);
 - `i11_bad`, `i11_w16`, `i11_tail`: `REJECTED`;
 - the compare: `IDENTICAL` for all five tags (the wrap and the new ports change nothing in fp32 or bf16).
@@ -5389,8 +5389,8 @@ Replace the coefficient ROM check (`initial begin ... $readmemb(COEFF_FILE, want
                  COEFF_FILE, want[i]);
     end
     // The requantizer in the RTL and the model's must round alike (the variant pinned at G0).
-    initial if (sienna_fmt_pkg::REQ_ROUNDING != REQ_ROUNDING)
-      $fatal(1, "RTL requantize rounds %s, the model %s", sienna_fmt_pkg::REQ_ROUNDING, REQ_ROUNDING);
+    initial if (fmt_pkg::REQ_ROUNDING != REQ_ROUNDING)
+      $fatal(1, "RTL requantize rounds %s, the model %s", fmt_pkg::REQ_ROUNDING, REQ_ROUNDING);
   end else begin : G_ROM_FP
     initial begin
       logic [DATA_WIDTH-1:0] want[32];
@@ -5695,12 +5695,12 @@ Launch: `$J/snap_launch_tree.sh i12_g2 32 12 $J/cmds/int8_gpnae_gate.sh`. Then, 
 
 ```bash
 $J/cmds/int8_cmp_gpnae.sh $J/runs/i0_fpref/results/int8/fpref $J/runs/i12_g2/results/int8/fpref
-a=$(git -C $T/SystolicMesh/ArithmeticLibrary rev-parse HEAD); b=$(git -C $T/GPNAE/ArithmeticLibrary rev-parse HEAD)
-[ "$a" = "$b" ] && echo "SAME-ARIL $a" || echo "DIFFERENT-ARIL $a $b"
+a=$(git -C $T/SystolicMesh/commonLib rev-parse HEAD); b=$(git -C $T/GPNAE/commonLib rev-parse HEAD)
+[ "$a" = "$b" ] && echo "SAME-LIB $a" || echo "DIFFERENT-LIB $a $b"
 ```
 
 Expected:
-- `SAME-ARIL` (both AriL checkouts on the G1 tip, which the snapshot carried);
+- `SAME-LIB` (both library checkouts on the G1 tip, which the snapshot carried);
 - no `RUN-FAIL` in `runs/i12_g2/stdout.log`;
 - the compare: `IDENTICAL` for poly32, poly32_r8, taylor32, bf16_hw, bf16_hw_r8 (results and cycles);
 - the four int8 seeds and `int8_randinit`: `BITEXACT: PASS`, and the same `ACCURACY:` line in all five (the model's
@@ -5714,7 +5714,7 @@ Expected:
 
 Write `testbenches/results/int8/gpnae_gate.log` (SIENNA root) by hand from `runs/i12_g2/`, `runs/i12_tfl/`,
 `runs/i10_fit/` and `runs/i0_fpref/`, in the layout of `2026-09-28_gpnae_gate.txt` (sienna-report history):
-- the commits (GPNAE, its ArithmeticLibrary, SIENNA);
+- the commits (GPNAE, its commonLib, SIENNA);
 - verdict, in the bf16 G2 gate's form: `VERDICT: PASS for correctness` when fp32 and bf16 are unchanged and int8 is
   bit-exact everywhere (else FAIL), followed by the int8 accuracy against the tolerance per activation (within or
   outside); accuracy never turns the verdict to FAIL;
@@ -5785,13 +5785,13 @@ bf16 cycle reference, are the run directories in `$J/runs` with the prefixes `g3
 Why the mesh changes look the way they do: int8 needs a second width. Operands stay `DATA_WIDTH` (8) from the host
 through the staging banks, the weight cache and the arrays' operand banks. Everything that holds a sum (PE partial sums,
 the reducer tree, the bias queue and bias input, the result memory, both read ports) becomes `ACC_W`
-(`sienna_fmt_pkg::acc_w`: 32 in int8, `DATA_WIDTH` in fp32 and bf16). In the float formats `ACC_W == DATA_WIDTH`, so
+(`fmt_pkg::acc_w`: 32 in int8, `DATA_WIDTH` in fp32 and bf16). In the float formats `ACC_W == DATA_WIDTH`, so
 every float netlist keeps the same widths and the same units, and only the int8 branch is new.
 
 ### Task 13: int8 through the mesh RTL
 
 **Files:**
-- Modify: `ArithmeticLibrary` pointer (AriL `int8` tip from Task 8), `Makefile` (`DESIGN_FILES`)
+- Modify: `commonLib` pointer (library `int8` tip from Task 8), `Makefile` (`DESIGN_FILES`)
 - Modify: `src/engine/ProcessingElement.sv`, `src/engine/AccumulationUnit.sv`, `src/top/SystolicArray.sv`, `src/top/SystolicMesh.sv`
 - No change: `src/mem/MeshOutputSram.sv` (already parameterized by `DATA_WIDTH`; the mesh instantiates it with `ACC_W`)
 - Create: `testbenches/TB_PE_int8.sv`
@@ -5799,12 +5799,12 @@ every float netlist keeps the same widths and the same units, and only the int8 
 - Modify (SIENNA, committed in Task 15 with the SystolicMesh pointer bump): `Makefile` (`SM_LIB_FILES`), `synth/sienna_rtl.f`
 
 **Interfaces:**
-- Consumes (Task 3): `sienna_fmt_pkg::is_int(exp_w)`, `supported(0, 7) == 1`, `acc_w(exp_w, man_w)`, `mul_lat(0, 7) == 1`,
+- Consumes (Task 3): `fmt_pkg::is_int(exp_w)`, `supported(0, 7) == 1`, `acc_w(exp_w, man_w)`, `mul_lat(0, 7) == 1`,
   `add_lat(0, 7) == 1`. (Task 4) `intMultiplier #(W = 8)` with `clk_i, rstn_i, valid_i, A, B [W-1:0], result_o [2*W-1:0],
   done_o`, latency 1. (Task 5) `intAdder #(W = 32)` with `clk_i, rstn_i, valid_i, A, B [W-1:0], result_o [W-1:0], done_o`,
-  latency 1. (Task 8) the AriL `int8` tip, pushed.
+  latency 1. (Task 8) the library `int8` tip, pushed.
 - Produces:
-  - `SystolicMesh #(MATRIX_SIZE, TILE_SIZE, EXP_W = 8, MAN_W = 23, DATA_WIDTH = 1 + EXP_W + MAN_W, ACC_W = sienna_fmt_pkg::acc_w(EXP_W, MAN_W), ...)`.
+  - `SystolicMesh #(MATRIX_SIZE, TILE_SIZE, EXP_W = 8, MAN_W = 23, DATA_WIDTH = 1 + EXP_W + MAN_W, ACC_W = fmt_pkg::acc_w(EXP_W, MAN_W), ...)`.
     `ACC_W` wide: `bias_i [MATRIX_SIZE-1:0][ACC_W-1:0]`, `read_data_o [ACC_W-1:0]`, `wide_read_data_o [WIDE_READ-1:0][ACC_W-1:0]`.
     `DATA_WIDTH` wide: `north_write_data_i`, `west_write_data_i` (and the weight cache they fill). int8 is `EXP_W = 0, MAN_W = 7`.
   - `SystolicArray`, `ProcessingElement`: a new `ACC_W` parameter (same default); `SystolicArray.read_data_o` and
@@ -5930,8 +5930,8 @@ export VERILATOR_ROOT="$HOME/.local/share/verilator"
 J=/proj/work/spramanik/sienna_jobs
 ROOT=$(pwd); R=$ROOT/testbenches/results/int8; mkdir -p "$R"
 cd SystolicMesh || exit 1
-A=ArithmeticLibrary
-F="$A/Common/src/sienna_fmt_pkg.sv $A/Multipliers/Radix4Booth/src/R4Booth.sv $A/Multipliers/Karatsuba/src/karatsubaUnsigned.sv
+A=commonLib
+F="$A/Common/src/fmt_pkg.sv $A/Multipliers/Radix4Booth/src/R4Booth.sv $A/Multipliers/Karatsuba/src/karatsubaUnsigned.sv
    $A/Multipliers/FP32/src/fp32Multiplier.sv $A/Multipliers/FP/src/fpMultiplier.sv $A/Adders/FP32/src/LZC.sv
    $A/Adders/FP32/src/fp32Adder.sv $A/Adders/FP/src/fpAdder.sv"
 for u in $A/Multipliers/Int/src/intMultiplier.sv $A/Adders/Int/src/intAdder.sv; do [ -f $u ] && F="$F $u"; done  # absent on the bf16 tree
@@ -5965,7 +5965,7 @@ case $1 in
     python3 test_stim_format.py ;;
   same)
     OLD=../.claude/scratch/mesh_old; W=$(mktemp -d); rc=0
-    ln -sfn "$PWD/ArithmeticLibrary" "$OLD/ArithmeticLibrary"
+    ln -sfn "$PWD/commonLib" "$OLD/commonLib"
     for FMT in fp32 bf16; do for N in 16 32; do for CK in 1 0; do
       python3 $J/cmds/int8_gen_all.py $FMT $N 4 $CK $W/new/$FMT$N$CK > /dev/null || rc=1
       (cd $OLD && python3 $J/cmds/int8_gen_all.py $FMT $N 4 $CK $W/old/$FMT$N$CK > /dev/null) || rc=1
@@ -5987,27 +5987,27 @@ $J/snap_launch_tree.sh m13_pe 32 1 $J/cmds/int8_mesh.sh pe
 Expected: FAIL. The build fails: Verilator reports `%Error-PINNOTFOUND` for the parameter `ACC_W` (the PE has no
 `ACC_W` yet; errors from the float units elaborated at `EXP_W = 0` may follow), and there is no `RESULT:` line.
 
-- [ ] **Step 3: Bump AriL, add the integer units to the file list**
+- [ ] **Step 3: Bump library, add the integer units to the file list**
 
 ```bash
-cd /proj/work/spramanik/SIENNA_int8/SystolicMesh/ArithmeticLibrary
+cd /proj/work/spramanik/SIENNA_int8/SystolicMesh/commonLib
 git log -1 --format=%h   # must be Task 8's gate commit
-git ls-remote git@github.com:SoHam-56/ArithmeticLibrary.git int8   # must print the same commit: the pointer names a pushed commit
+git ls-remote git@github.com:SoHam-56/commonLib.git int8   # must print the same commit: the pointer names a pushed commit
 ls Multipliers/Int/src/intMultiplier.sv Adders/Int/src/intAdder.sv
 ```
 
 In `Makefile` `DESIGN_FILES`, replace the list's last line
 
 ```make
-  ../ArithmeticLibrary/Adders/FP/src/fpAdder.sv
+  ../commonLib/Adders/FP/src/fpAdder.sv
 ```
 
 with
 
 ```make
-  ../ArithmeticLibrary/Adders/FP/src/fpAdder.sv \
-  ../ArithmeticLibrary/Multipliers/Int/src/intMultiplier.sv \
-  ../ArithmeticLibrary/Adders/Int/src/intAdder.sv
+  ../commonLib/Adders/FP/src/fpAdder.sv \
+  ../commonLib/Multipliers/Int/src/intMultiplier.sv \
+  ../commonLib/Adders/Int/src/intAdder.sv
 ```
 
 The fp32 and bf16 builds need these files too: Verilator links every instantiated module before it evaluates generate
@@ -6026,10 +6026,10 @@ module ProcessingElement #(
     parameter int EXP_W      = 8,   // the build's format: fp32 8/23, bf16 8/7, int8 0/7
     parameter int MAN_W      = 23,
     parameter int DATA_WIDTH = 1 + EXP_W + MAN_W,  // operands
-    parameter int ACC_W      = sienna_fmt_pkg::acc_w(EXP_W, MAN_W),  // products and sums: int32 in int8, DATA_WIDTH in the float formats
+    parameter int ACC_W      = fmt_pkg::acc_w(EXP_W, MAN_W),  // products and sums: int32 in int8, DATA_WIDTH in the float formats
     parameter int K          = 4,  // products per set
     parameter int BANKS      = 3,  // sets held at once: one accumulating, the older ones finishing or being read
-    parameter int U          = (K < sienna_fmt_pkg::add_lat(EXP_W, MAN_W) + 1) ? K : sienna_fmt_pkg::add_lat(EXP_W, MAN_W) + 1,  // partial sums per set: the adder latency plus one
+    parameter int U          = (K < fmt_pkg::add_lat(EXP_W, MAN_W) + 1) ? K : fmt_pkg::add_lat(EXP_W, MAN_W) + 1,  // partial sums per set: the adder latency plus one
     parameter int BW         = (BANKS > 1) ? $clog2(BANKS) : 1
 ) (
     input  logic                         clk_i,
@@ -6049,8 +6049,8 @@ module ProcessingElement #(
     input  logic                         release_i,   // the reader is done with rd_bank_i
     output logic [            BANKS-1:0] final_o      // per bank: a finished set, all adds written back
 );
-  localparam int ADD_LAT = sienna_fmt_pkg::add_lat(EXP_W, MAN_W);  // valid_i at t, done_o at t+ADD_LAT
-  localparam int MUL_LAT = sienna_fmt_pkg::mul_lat(EXP_W, MAN_W);  // valid_i at t, done_o at t+MUL_LAT
+  localparam int ADD_LAT = fmt_pkg::add_lat(EXP_W, MAN_W);  // valid_i at t, done_o at t+ADD_LAT
+  localparam int MUL_LAT = fmt_pkg::mul_lat(EXP_W, MAN_W);  // valid_i at t, done_o at t+MUL_LAT
   localparam int S = ADD_LAT + 1;  // a slot is read again S cycles after its add issues, one after the write-back
   localparam int SW = (U > 1) ? $clog2(U) : 1;
   localparam int CW = $clog2(K + 1);
@@ -6113,16 +6113,16 @@ module ProcessingElement #(
   assign add_a = (prod_fresh && n_prod < CW'(U)) ? '0 : acc[cur][slot];
 
   // The multiplier and adder in the build's format; int8 multiplies exactly into int16 and accumulates in int32, wrapping.
-  if (!sienna_fmt_pkg::supported(EXP_W, MAN_W)) begin : G_BAD_FORMAT
+  if (!fmt_pkg::supported(EXP_W, MAN_W)) begin : G_BAD_FORMAT
     $fatal(1, "ProcessingElement: unsupported format EXP_W=%0d MAN_W=%0d", EXP_W, MAN_W);
-  end else if (ACC_W != sienna_fmt_pkg::acc_w(EXP_W, MAN_W)) begin : G_BAD_ACC_W
-    $fatal(1, "ProcessingElement: ACC_W=%0d is not sienna_fmt_pkg::acc_w(%0d, %0d)", ACC_W, EXP_W, MAN_W);
-  end else if (sienna_fmt_pkg::is_fp32(EXP_W, MAN_W)) begin : G_FP32
+  end else if (ACC_W != fmt_pkg::acc_w(EXP_W, MAN_W)) begin : G_BAD_ACC_W
+    $fatal(1, "ProcessingElement: ACC_W=%0d is not fmt_pkg::acc_w(%0d, %0d)", ACC_W, EXP_W, MAN_W);
+  end else if (fmt_pkg::is_fp32(EXP_W, MAN_W)) begin : G_FP32
     fp32Multiplier MUL (.clk_i(clk_i), .rstn_i(rstn_i), .valid_i(v_i), .A(a_i), .B(b_i), .result_o(prod), .done_o(prod_v),
                         .overflow_o(), .underflow_o(), .invalid_o());
     fp32Adder ADD (.clk_i(clk_i), .rstn_i(rstn_i), .valid_i(prod_v), .A(add_a), .B(prod), .result_o(sum), .done_o(sum_v),
                    .overflow_o(), .underflow_o(), .invalid_o());
-  end else if (sienna_fmt_pkg::is_int(EXP_W)) begin : G_INT
+  end else if (fmt_pkg::is_int(EXP_W)) begin : G_INT
     logic [2*DATA_WIDTH-1:0] prod_w;  // the full signed product
     intMultiplier #(.W(DATA_WIDTH)) MUL (.clk_i(clk_i), .rstn_i(rstn_i), .valid_i(v_i), .A(a_i), .B(b_i), .result_o(prod_w),
         .done_o(prod_v));
@@ -6237,7 +6237,7 @@ with
 ```systemverilog
     parameter EXP_W = 8,  // the build's format: fp32 8/23, bf16 8/7, int8 0/7
     parameter MAN_W = 23,
-    parameter ACC_W = sienna_fmt_pkg::acc_w(EXP_W, MAN_W),  // partials, bias and results: int32 in int8, the format's width in floats
+    parameter ACC_W = fmt_pkg::acc_w(EXP_W, MAN_W),  // partials, bias and results: int32 in int8, the format's width in floats
 ```
 
 Then rename every remaining use: `sed -i 's/DATA_WIDTH/ACC_W/g' src/engine/AccumulationUnit.sv`. After it,
@@ -6247,7 +6247,7 @@ Then rename every remaining use: `sed -i 's/DATA_WIDTH/ACC_W/g' src/engine/Accum
 Replace the format check
 
 ```systemverilog
-  if (!sienna_fmt_pkg::supported(EXP_W, MAN_W)) begin : G_BAD_FORMAT
+  if (!fmt_pkg::supported(EXP_W, MAN_W)) begin : G_BAD_FORMAT
     $fatal(1, "AccumulationUnit: unsupported format EXP_W=%0d MAN_W=%0d", EXP_W, MAN_W);
   end
 ```
@@ -6255,10 +6255,10 @@ Replace the format check
 with
 
 ```systemverilog
-  if (!sienna_fmt_pkg::supported(EXP_W, MAN_W)) begin : G_BAD_FORMAT
+  if (!fmt_pkg::supported(EXP_W, MAN_W)) begin : G_BAD_FORMAT
     $fatal(1, "AccumulationUnit: unsupported format EXP_W=%0d MAN_W=%0d", EXP_W, MAN_W);
-  end else if (ACC_W != sienna_fmt_pkg::acc_w(EXP_W, MAN_W)) begin : G_BAD_ACC_W
-    $fatal(1, "AccumulationUnit: ACC_W=%0d is not sienna_fmt_pkg::acc_w(%0d, %0d)", ACC_W, EXP_W, MAN_W);
+  end else if (ACC_W != fmt_pkg::acc_w(EXP_W, MAN_W)) begin : G_BAD_ACC_W
+    $fatal(1, "AccumulationUnit: ACC_W=%0d is not fmt_pkg::acc_w(%0d, %0d)", ACC_W, EXP_W, MAN_W);
   end
 ```
 
@@ -6272,7 +6272,7 @@ In `NODE`'s `ADD` branch, replace
 with
 
 ```systemverilog
-        end else if (sienna_fmt_pkg::is_int(EXP_W)) begin : G_INT
+        end else if (fmt_pkg::is_int(EXP_W)) begin : G_INT
           intAdder #(.W(ACC_W)) adder (.clk_i(clk_i), .rstn_i(rstn_i), .valid_i(lvl_v[l]), .A(lvl_d[l][2*m]), .B(lvl_d[l][2*m+1]),
                                        .result_o(lvl_d[l+1][m]), .done_o(done_bits[m]));
         end else begin : G_FP
@@ -6290,7 +6290,7 @@ the int8 adder (1 cycle) with no other change.
 
 ```systemverilog
     parameter int DATA_WIDTH  = 1 + EXP_W + MAN_W,  // operands
-    parameter int ACC_W       = sienna_fmt_pkg::acc_w(EXP_W, MAN_W),  // partial sums: int32 in int8, the format's width in floats
+    parameter int ACC_W       = fmt_pkg::acc_w(EXP_W, MAN_W),  // partial sums: int32 in int8, the format's width in floats
 ```
 
 - `output logic [U-1:0][DATA_WIDTH-1:0]       read_data_o,    // the pixel's U partial sums, one cycle later` becomes
@@ -6309,7 +6309,7 @@ Then `command grep -n "DATA_WIDTH" src/top/SystolicArray.sv` shows only the para
 
     parameter DATA_WIDTH  = 1 + EXP_W + MAN_W,  // every word: operands, sums, bias, results
     parameter DATA_WIDTH  = 1 + EXP_W + MAN_W,  // operands: host writes, staging banks, weight cache
-    parameter ACC_W       = sienna_fmt_pkg::acc_w(EXP_W, MAN_W),  // sums, bias and results: int32 in int8, the format's width in floats
+    parameter ACC_W       = fmt_pkg::acc_w(EXP_W, MAN_W),  // sums, bias and results: int32 in int8, the format's width in floats
 
     input logic [MATRIX_SIZE-1:0][DATA_WIDTH-1:0] bias_i,
     input logic [MATRIX_SIZE-1:0][ACC_W-1:0]      bias_i,
@@ -6361,8 +6361,8 @@ insert `	Multipliers/Int/src/intMultiplier.sv \`, and replace the list's last li
 two lines, `	Adders/FP/src/fpAdder.sv \` and `	Adders/Int/src/intAdder.sv`.
 
 In `/proj/work/spramanik/SIENNA_int8/synth/sienna_rtl.f`, insert
-`SystolicMesh/ArithmeticLibrary/Multipliers/Int/src/intMultiplier.sv` after the `fpMultiplier.sv` line and
-`SystolicMesh/ArithmeticLibrary/Adders/Int/src/intAdder.sv` after the `fpAdder.sv` line.
+`SystolicMesh/commonLib/Multipliers/Int/src/intMultiplier.sv` after the `fpMultiplier.sv` line and
+`SystolicMesh/commonLib/Adders/Int/src/intAdder.sv` after the `fpAdder.sv` line.
 
 Without them, every SIENNA build (fp32 and bf16 too) fails to link the PE and reducer, for the reason in Step 3. No
 SIENNA lint or build runs before Task 16: GPNAE's working tree (Tasks 9 and 11) instantiates `fxMac`, `tfliteRequant`
@@ -6414,7 +6414,7 @@ first; do not continue to Task 14.
 
 ```bash
 cd /proj/work/spramanik/SIENNA_int8/SystolicMesh
-git add ArithmeticLibrary && git commit -m "Bump ArithmeticLibrary: int8 format, intMultiplier, intAdder"
+git add commonLib && git commit -m "Bump commonLib: int8 format, intMultiplier, intAdder"
 git add src/engine/ProcessingElement.sv src/engine/AccumulationUnit.sv src/top/SystolicArray.sv src/top/SystolicMesh.sv \
   && git commit -m "int8 through the mesh: int8 operands on intMultiplier, int32 sums on intAdder; ACC_W for partials, bias, result memory and reads"
 git add Makefile && git commit -m "Makefile: the integer units"
@@ -6673,7 +6673,7 @@ import mesh_model
 from mesh_model import fpu
 
 FORMAT, TILE, COLLAPSE_K = "fp32", 4, 1
-INT_FORMATS = {"int8": (8, 32)}  # operand bits, accumulator bits (sienna_fmt_pkg::acc_w)
+INT_FORMATS = {"int8": (8, 32)}  # operand bits, accumulator bits (fmt_pkg::acc_w)
 
 
 def configure(fmt: str, tile: int, collapse_k: int) -> None:
@@ -6887,7 +6887,7 @@ int8: stim_format.rand draws images and kernels over the whole int8 range, so co
 
 `testbenches/TB_SystolicMesh.sv`:
 - After `localparam DATA_WIDTH = 1 + EXP_W + MAN_W;` add
-  `localparam int ACC_W = sienna_fmt_pkg::acc_w(EXP_W, MAN_W);  // result words: int32 in int8, DATA_WIDTH in floats`.
+  `localparam int ACC_W = fmt_pkg::acc_w(EXP_W, MAN_W);  // result words: int32 in int8, DATA_WIDTH in floats`.
 - `wire    [DATA_WIDTH-1:0] r_data;` becomes `wire    [     ACC_W-1:0] r_data;`.
 - `reg     [DATA_WIDTH-1:0] expected_mem          [0:SRAM_SIZE-1];` becomes `reg     [     ACC_W-1:0] expected_mem          [0:SRAM_SIZE-1];`.
 - In the DUT's parameters, after `.DATA_WIDTH (DATA_WIDTH),` add `.ACC_W      (ACC_W),`.
@@ -7080,21 +7080,21 @@ is reported "passed, no cycle reference".
 
 ```bash
 cd /proj/work/spramanik/SIENNA_int8
-for r in . SystolicMesh SystolicMesh/ArithmeticLibrary GPNAE GPNAE/ArithmeticLibrary; do echo "== $r"; git -C $r status -sb; done
+for r in . SystolicMesh SystolicMesh/commonLib GPNAE GPNAE/commonLib; do echo "== $r"; git -C $r status -sb; done
 command du -sh $J/runs $J/snaps
 ```
 
-Every repo shows its `int8` branch with no `ahead`. SystolicMesh, GPNAE and both AriL checkouts have no modified tracked
+Every repo shows its `int8` branch with no `ahead`. SystolicMesh, GPNAE and both library checkouts have no modified tracked
 file. SIENNA shows exactly four modified paths, all expected here: ` M GPNAE` (Tasks 9 to 12's commits; SIENNA's GPNAE
 pointer moves in Task 16), ` M SystolicMesh` (Tasks 13 and 14's commits; the pointer moves in Step 5 below), and the
 uncommitted ` M Makefile` and ` M synth/sienna_rtl.f` (Task 13 Step 7, committed with the pointer in Step 5); any other
-modified path is a stop. The only untracked SIENNA path is `.claude/scratch/`. Both AriL checkouts
+modified path is a stop. The only untracked SIENNA path is `.claude/scratch/`. Both library checkouts
 must be on the same commit, and the SystolicMesh and GPNAE pointers must name it:
 
 ```bash
-a=$(git -C SystolicMesh/ArithmeticLibrary rev-parse HEAD); b=$(git -C GPNAE/ArithmeticLibrary rev-parse HEAD)
-[ "$a" = "$b" ] && echo "SAME-ARIL $a" || echo "DIFFERENT-ARIL $a $b"
-git -C SystolicMesh ls-tree HEAD ArithmeticLibrary; git -C GPNAE ls-tree HEAD ArithmeticLibrary   # both name $a
+a=$(git -C SystolicMesh/commonLib rev-parse HEAD); b=$(git -C GPNAE/commonLib rev-parse HEAD)
+[ "$a" = "$b" ] && echo "SAME-LIB $a" || echo "DIFFERENT-LIB $a $b"
+git -C SystolicMesh ls-tree HEAD commonLib; git -C GPNAE ls-tree HEAD commonLib   # both name $a
 ```
 
 The snapshots taken below are of this state. The sweep takes about 100 snapshots of about 25 MB each (2.5 GB) plus small run directories; if `/proj/work` looks near its quota, stop and ask
@@ -7439,18 +7439,18 @@ pad (17) and dropout (18); until then int8 is checked by unit testbenches, and f
   `src/sienna_top.sv`
 
 **Interfaces:**
-- Consumes: `tfliteRequant` (Task 7), `sienna_fmt_pkg::is_int`, `acc_w`, `req_lat()`, `REQ_ROUNDING` (Task 3); the mesh's
-  `bias_i` and `wide_read_data_o` at `sienna_fmt_pkg::acc_w(EXP_W, MAN_W)` bits, derived by the mesh itself (Task 13);
+- Consumes: `tfliteRequant` (Task 7), `fmt_pkg::is_int`, `acc_w`, `req_lat()`, `REQ_ROUNDING` (Task 3); the mesh's
+  `bias_i` and `wide_read_data_o` at `fmt_pkg::acc_w(EXP_W, MAN_W)` bits, derived by the mesh itself (Task 13);
   `gpnae_poly`'s int8 parameter inputs `gp_mx_i [15:0], gp_shx_i [4:0], gp_zin_i [7:0], gp_mout_i [31:0],
   gp_shout_i [7:0], gp_zout_i [7:0]` (Task 11); `ipu.requant`, `tflite_ref.ROUNDING` (Tasks 1, 2); the references
   `i0_sienna_fp32`, `i0_sienna_bf16` (Task 0).
 - Produces:
-  - `requant_lanes #(NUM_LANES, N, PER_LANE = N*N/NUM_LANES, string ROUNDING = sienna_fmt_pkg::REQ_ROUNDING)` with ports
+  - `requant_lanes #(NUM_LANES, N, PER_LANE = N*N/NUM_LANES, string ROUNDING = fmt_pkg::REQ_ROUNDING)` with ports
     `clk_i, rstn_i, clear_i, valid_i, acc_i [NUM_LANES-1:0][31:0], mult_i [N-1:0][31:0], shift_i [N-1:0][7:0], zp_i,
     min_i, max_i [7:0], valid_o, result_o [NUM_LANES-1:0][7:0]`: lane k's word at beat b (beats counted on `valid_i` since
     `clear_i`) is requantized with channel `(k*PER_LANE + b) % N` (D-3); `valid_o` follows `valid_i` by
-    `sienna_fmt_pkg::req_lat()` cycles. `sienna_top` instantiates it with `.ROUNDING(sienna_fmt_pkg::REQ_ROUNDING)`.
-  - `sienna_top #(... ACC_W = sienna_fmt_pkg::acc_w(EXP_W, MAN_W))`: `bias_i [N-1:0][ACC_W-1:0]`; new inputs (D-2), taken
+    `fmt_pkg::req_lat()` cycles. `sienna_top` instantiates it with `.ROUNDING(fmt_pkg::REQ_ROUNDING)`.
+  - `sienna_top #(... ACC_W = fmt_pkg::acc_w(EXP_W, MAN_W))`: `bias_i [N-1:0][ACC_W-1:0]`; new inputs (D-2), taken
     with each accepted start and ignored outside int8: `req_mult_i [N-1:0][31:0], req_shift_i [N-1:0][7:0], req_zp_i,
     req_min_i, req_max_i [7:0], gp_mx_i [15:0], gp_shx_i [4:0], gp_mout_i [31:0], gp_shout_i [7:0], gp_zout_i [7:0]`.
     The activated set's values are used: for an accumulate group, the last pass's (like `activation_function_i`), while
@@ -7557,7 +7557,7 @@ import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-sys.path.insert(0, os.path.join(ROOT, "SystolicMesh", "ArithmeticLibrary", "Common", "models"))
+sys.path.insert(0, os.path.join(ROOT, "SystolicMesh", "commonLib", "Common", "models"))
 import ipu  # noqa: E402
 import tflite_ref  # noqa: E402
 
@@ -7601,7 +7601,7 @@ if __name__ == "__main__":
 
 // requant_lanes against ipu.requant (rq_lanes.mem): per-channel words, lane k's channel (k*PER_LANE + b) % N, 3-cycle latency.
 module TB_requant_lanes;
-  localparam int N = 16, NUM_LANES = 32, PER_LANE = N * N / NUM_LANES, REQ_LAT = sienna_fmt_pkg::req_lat();
+  localparam int N = 16, NUM_LANES = 32, PER_LANE = N * N / NUM_LANES, REQ_LAT = fmt_pkg::req_lat();
   logic clk_i = 0, rstn_i = 0, clear_i = 1, valid_i = 0, valid_o;
   logic [NUM_LANES-1:0][31:0] acc_i = '0;
   logic [N-1:0][31:0] mult_i = '0;
@@ -7610,7 +7610,7 @@ module TB_requant_lanes;
   logic [NUM_LANES-1:0][7:0] result_o;
   always #5 clk_i = ~clk_i;
 
-  requant_lanes #(.NUM_LANES(NUM_LANES), .N(N), .ROUNDING(sienna_fmt_pkg::REQ_ROUNDING)) dut (.*);
+  requant_lanes #(.NUM_LANES(NUM_LANES), .N(N), .ROUNDING(fmt_pkg::REQ_ROUNDING)) dut (.*);
 
   logic [31:0] v[$];
   logic [NUM_LANES-1:0][7:0] want_q[$];  // filled before reset is released, then only popped by the checker
@@ -7709,8 +7709,8 @@ endmodule
 #!/bin/bash
 # requant_lanes unit test: vectors from ipu.requant, then TB_requant_lanes; run from a snapshot root.
 python3 testbenches/gen_rq_lanes.py testbenches/rq_lanes.mem || { echo "VECTOR GENERATION FAILED"; exit 1; }
-A=SystolicMesh/ArithmeticLibrary
-exec bash /proj/work/spramanik/sienna_jobs/cmds/int8_unit.sh TB_requant_lanes $A/Common/src/sienna_fmt_pkg.sv \
+A=SystolicMesh/commonLib
+exec bash /proj/work/spramanik/sienna_jobs/cmds/int8_unit.sh TB_requant_lanes $A/Common/src/fmt_pkg.sv \
   $A/Multipliers/Int/src/intMultiplier.sv $A/Adders/Int/src/intAdder.sv $A/Requant/src/tfliteRequant.sv \
   src/requant_lanes.sv testbenches/TB_requant_lanes.sv
 ```
@@ -7725,7 +7725,7 @@ Expected: `BUILD FAILED: TB_requant_lanes`, the build log naming the missing `sr
 
 - [ ] **Step 4: Write `requant_lanes`**
 
-`src/requant_lanes.sv`. The rounding is `sienna_fmt_pkg::REQ_ROUNDING`, the variant G0 pinned (Task 3 copied it from
+`src/requant_lanes.sv`. The rounding is `fmt_pkg::REQ_ROUNDING`, the variant G0 pinned (Task 3 copied it from
 `rounding.txt`); no RTL names the variant as a literal, and Task 20's `_check_rounding()` fails every int8 run if the
 package, `ipu.REQ_ROUNDING` and `tflite_ref.ROUNDING` disagree.
 
@@ -7737,7 +7737,7 @@ module requant_lanes #(
     parameter int    NUM_LANES = 32,
     parameter int    N         = 16,
     parameter int    PER_LANE  = N * N / NUM_LANES,
-    parameter string ROUNDING  = sienna_fmt_pkg::REQ_ROUNDING  // TFLite reference kernels' variant, pinned at G0 (Task 2)
+    parameter string ROUNDING  = fmt_pkg::REQ_ROUNDING  // TFLite reference kernels' variant, pinned at G0 (Task 2)
 ) (
     input  logic                       clk_i,
     input  logic                       rstn_i,
@@ -7749,7 +7749,7 @@ module requant_lanes #(
     input  logic [7:0]                 zp_i,     // output zero point
     input  logic [7:0]                 min_i,    // clamp, signed: the int8 range, or the fused ReLU / ReLU6
     input  logic [7:0]                 max_i,
-    output logic                       valid_o,  // the beat, sienna_fmt_pkg::req_lat() cycles later
+    output logic                       valid_o,  // the beat, fmt_pkg::req_lat() cycles later
     output logic [NUM_LANES-1:0][7:0]  result_o
 );
   localparam int BW = $clog2(PER_LANE + 1);
@@ -7801,10 +7801,10 @@ SIENNA's SystolicMesh pointer is already at the G3 tip (Task 15); this step move
 ```bash
 cd /proj/work/spramanik/SIENNA_int8
 git -C SystolicMesh status -sb | head -1 && git -C GPNAE status -sb | head -1   # both "## int8...origin/int8", no "ahead"
-test "$(git -C SystolicMesh/ArithmeticLibrary rev-parse HEAD)" = "$(git -C GPNAE/ArithmeticLibrary rev-parse HEAD)" && echo SAME-ARIL
+test "$(git -C SystolicMesh/commonLib rev-parse HEAD)" = "$(git -C GPNAE/commonLib rev-parse HEAD)" && echo SAME-LIB
 ```
 
-Expected: `SAME-ARIL`. The goldens import `ipu.py` and `fpu.py` through both copies, and Python loads each module once.
+Expected: `SAME-LIB`. The goldens import `ipu.py` and `fpu.py` through both copies, and Python loads each module once.
 
 Verilator links every instantiated module, including those inside generate branches a format does not take, so the new
 units go into every file list now, not when int8 first elaborates. Task 13 already added `intMultiplier` and `intAdder`
@@ -7819,11 +7819,11 @@ units go into every file list now, not when int8 first elaborates. Task 13 alrea
 ```
 
 and in `GPNAE_FILES` the last line `	gpnae_poly.sv` becomes `	gpnae_poly_int8.sv \` and `	gpnae_poly.sv`.
-`synth/sienna_rtl.f`: after `SystolicMesh/ArithmeticLibrary/Adders/Int/src/intAdder.sv` (Task 13's) add
+`synth/sienna_rtl.f`: after `SystolicMesh/commonLib/Adders/Int/src/intAdder.sv` (Task 13's) add
 
 ```
-SystolicMesh/ArithmeticLibrary/Multipliers/Fx/src/fxMac.sv
-SystolicMesh/ArithmeticLibrary/Requant/src/tfliteRequant.sv
+SystolicMesh/commonLib/Multipliers/Fx/src/fxMac.sv
+SystolicMesh/commonLib/Requant/src/tfliteRequant.sv
 ```
 
 `GPNAE/src/gpnae_poly_int8.sv` on the line before `GPNAE/src/gpnae_poly.sv`, and `src/requant_lanes.sv` on the line
@@ -7841,7 +7841,7 @@ In `src/sienna_top.sv`:
 1. After the `DATA_WIDTH` parameter line add:
 
 ```systemverilog
-    parameter int    ACC_W             = sienna_fmt_pkg::acc_w(EXP_W, MAN_W),  // sums, bias, mesh results: int32 in int8, DATA_WIDTH otherwise
+    parameter int    ACC_W             = fmt_pkg::acc_w(EXP_W, MAN_W),  // sums, bias, mesh results: int32 in int8, DATA_WIDTH otherwise
 ```
 
 2. Replace the `bias_i` port line with these (other formats ignore every `req_*` and `gp_*` input):
@@ -7863,12 +7863,12 @@ In `src/sienna_top.sv`:
 3. Above `localparam int GPNAE_DATA_WIDTH = DATA_WIDTH;` add:
 
 ```systemverilog
-  localparam bit IS_INT = sienna_fmt_pkg::is_int(EXP_W);  // int8: int32 sums, requantized at the lane feed
+  localparam bit IS_INT = fmt_pkg::is_int(EXP_W);  // int8: int32 sums, requantized at the lane feed
 
-  if (!sienna_fmt_pkg::supported(EXP_W, MAN_W)) begin : G_BAD_FORMAT
+  if (!fmt_pkg::supported(EXP_W, MAN_W)) begin : G_BAD_FORMAT
     $fatal(1, "sienna_top: unsupported format EXP_W=%0d MAN_W=%0d", EXP_W, MAN_W);
-  end else if (ACC_W != sienna_fmt_pkg::acc_w(EXP_W, MAN_W)) begin : G_BAD_ACC
-    $fatal(1, "sienna_top: ACC_W=%0d, but the format accumulates in %0d bits", ACC_W, sienna_fmt_pkg::acc_w(EXP_W, MAN_W));
+  end else if (ACC_W != fmt_pkg::acc_w(EXP_W, MAN_W)) begin : G_BAD_ACC
+    $fatal(1, "sienna_top: ACC_W=%0d, but the format accumulates in %0d bits", ACC_W, fmt_pkg::acc_w(EXP_W, MAN_W));
   end
 ```
 
@@ -7983,7 +7983,7 @@ with
         .NUM_LANES(NUM_LANES),
         .N        (N),
         .PER_LANE (PER_LANE),
-        .ROUNDING (sienna_fmt_pkg::REQ_ROUNDING)
+        .ROUNDING (fmt_pkg::REQ_ROUNDING)
     ) rq (
         .clk_i   (clk_i),
         .rstn_i  (rstn_i),
@@ -8348,8 +8348,8 @@ endmodule
 ```
 
 ```bash
-A=SystolicMesh/ArithmeticLibrary
-DO="$A/Common/src/sienna_fmt_pkg.sv $A/Multipliers/Radix4Booth/src/R4Booth.sv $A/Multipliers/Karatsuba/src/karatsubaUnsigned.sv \
+A=SystolicMesh/commonLib
+DO="$A/Common/src/fmt_pkg.sv $A/Multipliers/Radix4Booth/src/R4Booth.sv $A/Multipliers/Karatsuba/src/karatsubaUnsigned.sv \
     $A/Multipliers/FP32/src/fp32Multiplier.sv $A/Multipliers/FP/src/fpMultiplier.sv Dropout/dropout.sv"
 L s18_do 32 1 $J/cmds/int8_unit.sh TB_dropout_int8 $DO testbenches/TB_dropout_int8.sv
 ```
@@ -8370,10 +8370,10 @@ In `Dropout/dropout.sv`:
 2. Before `localparam logic [63:0] MAX_LFSR_VAL_64 = ...` add
 
 ```systemverilog
-  localparam bit IS_INT = sienna_fmt_pkg::is_int(EXP_W);  // int8: no multiplier, the 1/keep factor lives in the next layer's scale
+  localparam bit IS_INT = fmt_pkg::is_int(EXP_W);  // int8: no multiplier, the 1/keep factor lives in the next layer's scale
 ```
 
-3. The parameter check becomes `if (!IS_INT && DROPOUT_P_PERCENT != 50 && CONST_SCALE == DATA_WIDTH'(sienna_fmt_pkg::from_fp32(32'h40000000, MAN_W)))`.
+3. The parameter check becomes `if (!IS_INT && DROPOUT_P_PERCENT != 50 && CONST_SCALE == DATA_WIDTH'(fmt_pkg::from_fp32(32'h40000000, MAN_W)))`.
 
 4. In the `always_comb`, between the inference branch and `end else begin`, insert
 
@@ -8387,7 +8387,7 @@ In `Dropout/dropout.sv`:
 5. In the keep-queue `always_ff`, `if (training_mode && in_valid) begin` becomes `if (!IS_INT && training_mode && in_valid) begin`,
 and `if (training_mode && mult_done) kq_rd <= kq_rd + 1'b1;` becomes `if (!IS_INT && training_mode && mult_done) kq_rd <= kq_rd + 1'b1;`.
 
-6. Between the `G_BAD_FORMAT` block and `end else if (sienna_fmt_pkg::is_fp32(EXP_W, MAN_W)) begin : G_FP32` insert
+6. Between the `G_BAD_FORMAT` block and `end else if (fmt_pkg::is_fp32(EXP_W, MAN_W)) begin : G_FP32` insert
 
 ```systemverilog
   end else if (IS_INT) begin : G_INT
@@ -8470,7 +8470,7 @@ git push origin int8
 - Consumes: Task 16's `sienna_top` ports and `ACC_W`; Tasks 17 and 18; `int8_cmp_reg.py`, `int8_pkg.sh` (Task 16); the
   references `i0_sienna_fp32`, `i0_sienna_bf16`, `i0_multi_fp32` (Task 0).
 - Produces:
-  - `sienna_layer #(... ACC_W = sienna_fmt_pkg::acc_w(EXP_W, MAN_W))` with int8 inputs (ignored in other formats):
+  - `sienna_layer #(... ACC_W = fmt_pkg::acc_w(EXP_W, MAN_W))` with int8 inputs (ignored in other formats):
     `cfg_req_zp_i, cfg_req_min_i, cfg_req_max_i [7:0], cfg_gp_mx_i [15:0], cfg_gp_shx_i [4:0], cfg_gp_mout_i [31:0],
     cfg_gp_shout_i, cfg_gp_zout_i [7:0]`, taken with `cfg_load_i`; and `w_bias_i [N-1:0][ACC_W-1:0], w_req_mult_i
     [N-1:0][31:0], w_req_shift_i [N-1:0][7:0]`, taken beside each column block's bias beat on the weight stream (whose
@@ -8517,7 +8517,7 @@ In `src/sienna_layer.sv`:
 2. After the `DATA_WIDTH` parameter line add
 
 ```systemverilog
-    parameter int ACC_W             = sienna_fmt_pkg::acc_w(EXP_W, MAN_W),  // bias and sums: int32 in int8, DATA_WIDTH otherwise
+    parameter int ACC_W             = fmt_pkg::acc_w(EXP_W, MAN_W),  // bias and sums: int32 in int8, DATA_WIDTH otherwise
 ```
 
 3. After `input logic [LFSR_WIDTH-1:0]    cfg_seed_i,` add
@@ -8546,7 +8546,7 @@ and after `output logic                              w_ready_o,` add
 4. Replace the `ONE` line with
 
 ```systemverilog
-  localparam bit IS_INT = sienna_fmt_pkg::is_int(EXP_W);
+  localparam bit IS_INT = fmt_pkg::is_int(EXP_W);
   localparam logic [DATA_WIDTH-1:0] ONE = IS_INT ? DATA_WIDTH'(1)  // int8: a residual adds its raw codes into the int32 sum
                                                  : DATA_WIDTH'(((1 << (EXP_W > 0 ? EXP_W - 1 : 0)) - 1) << MAN_W);  // 1.0 in the format
 ```
@@ -8656,7 +8656,7 @@ TFLite's ADD rescale is sub-project 2b, so no 2a test uses it.
 - [ ] **Step 3: `sienna_multi`**
 
 In `src/sienna_multi.sv`: after the `DATA_WIDTH` parameter add
-`parameter int ACC_W             = sienna_fmt_pkg::acc_w(EXP_W, MAN_W),`; the `bias_i` port becomes
+`parameter int ACC_W             = fmt_pkg::acc_w(EXP_W, MAN_W),`; the `bias_i` port becomes
 
 ```systemverilog
     input logic [N-1:0][ACC_W-1:0]  bias_i,
@@ -9157,7 +9157,7 @@ git push origin int8
 
 **Interfaces:**
 - Consumes: `mesh_model.matmul_int(passes, N, bias)` (Task 14); `ipu.requant`, `ipu.REQ_ROUNDING` (Tasks 1, 3);
-  `tflite_ref.quantize_multiplier`, `tflite_ref.ROUNDING` (Task 2); `sienna_fmt_pkg::REQ_ROUNDING` (Task 3);
+  `tflite_ref.quantize_multiplier`, `tflite_ref.ROUNDING` (Task 2); `fmt_pkg::REQ_ROUNDING` (Task 3);
   `gpnae_model.FORMATS["int8"]`, `gpnae_model.Lane(FORMATS["int8"], rom).run(q, code, par)` (a `LaneInt8`),
   `gpnae_model.Int8Params(mx, shx, zin, mout, shout, zout)`, `rescale_params(s_in)`, `quantize_multiplier(real)`,
   `read_rom`, `coeff_file` and `poly_coeffs_int8.mem` (Task 10); Task 19's testbench file formats; the references
@@ -9176,7 +9176,7 @@ git push origin int8
     `int8_layer_exact(A_q, B_q, hw_bias, rq, act)` (sienna_layer's int8 output for one product: no pooling or dropout).
   - `generate_vectors` with `fmt_name = "int8"` writes int8 stimulus, `bias_<k>.mem`, `requant_<k>.mem` and bit-exact
     expected files; every file's word width is checked; `_check_rounding()` stops a run unless
-    `sienna_fmt_pkg::REQ_ROUNDING`, `ipu.REQ_ROUNDING` and `tflite_ref.ROUNDING` name the same variant.
+    `fmt_pkg::REQ_ROUNDING`, `ipu.REQ_ROUNDING` and `tflite_ref.ROUNDING` name the same variant.
   - Test keys: `formats` (a test runs only in the listed formats; default all), `a_range` (the range of A's real
     values), `req_random` (random per-channel multipliers and shifts). Four int8-only tests; int8 runs 33 tests.
 
@@ -9206,7 +9206,7 @@ Expected: `regression.py: error: argument --format: invalid choice: 'int8'`.
 After `from mesh_model import fpu  # noqa: E402` add
 
 ```python
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "SystolicMesh", "ArithmeticLibrary", "Common", "models"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "SystolicMesh", "commonLib", "Common", "models"))
 import ipu  # noqa: E402
 import tflite_ref  # noqa: E402
 ```
@@ -9358,12 +9358,12 @@ def int8_layer_exact(A_q, B_q, hw_bias, rq: dict, act: str) -> np.ndarray:
 
 
 def _check_rounding() -> None:
-    """sienna_fmt_pkg::REQ_ROUNDING must be the variant G0 pinned, as ipu and tflite_ref read it, or golden and RTL round apart."""
-    pkg = os.path.join(ROOT, "SystolicMesh", "ArithmeticLibrary", "Common", "src", "sienna_fmt_pkg.sv")
+    """fmt_pkg::REQ_ROUNDING must be the variant G0 pinned, as ipu and tflite_ref read it, or golden and RTL round apart."""
+    pkg = os.path.join(ROOT, "SystolicMesh", "commonLib", "Common", "src", "fmt_pkg.sv")
     m = re.search(r'localparam string REQ_ROUNDING\s*=\s*"(\w+)"', open(pkg).read())
     rtl = m.group(1) if m else "(no REQ_ROUNDING)"
     if tflite_ref.ROUNDING is None or rtl != tflite_ref.ROUNDING or ipu.REQ_ROUNDING != tflite_ref.ROUNDING:
-        raise ValueError(f"sienna_fmt_pkg rounds {rtl}, ipu.REQ_ROUNDING is {ipu.REQ_ROUNDING}, "
+        raise ValueError(f"fmt_pkg rounds {rtl}, ipu.REQ_ROUNDING is {ipu.REQ_ROUNDING}, "
                          f"tflite_ref.ROUNDING (rounding.txt) is {tflite_ref.ROUNDING}")
 
 
@@ -10004,7 +10004,7 @@ requantize parameters` from `gemm_sweep.py`.
 ```python
 DEGREE = {"selu": 8, "sigmoid": 6, "tanh": 8}  # gpnae_poly coefficient table
 MUL_LAT, ADD_LAT = 8, 5  # valid in to done out: fp32Multiplier and fp32Adder; main() sets the build's format's values
-UNIT_LAT = {"fp32": (8, 5), "bf16": (3, 5)}  # sienna_fmt_pkg::mul_lat, add_lat
+UNIT_LAT = {"fp32": (8, 5), "bf16": (3, 5)}  # fmt_pkg::mul_lat, add_lat
 ```
 
 with
@@ -10012,9 +10012,9 @@ with
 ```python
 DEGREE = {"selu": 8, "sigmoid": 6, "tanh": 8}  # gpnae_poly coefficient table in fp32 and bf16; int8 takes gpnae_model.SETS_INT8's
 MUL_LAT, ADD_LAT = 8, 5  # valid in to done out: fp32Multiplier and fp32Adder; main() sets the build's format's values
-UNIT_LAT = {"fp32": (8, 5), "bf16": (3, 5), "int8": (1, 1)}  # sienna_fmt_pkg::mul_lat, add_lat
+UNIT_LAT = {"fp32": (8, 5), "bf16": (3, 5), "int8": (1, 1)}  # fmt_pkg::mul_lat, add_lat
 MAC_LAT = {"fp32": 13, "bf16": 8, "int8": 3}  # barrel_mac's Horner loop: multiplier then adder, or fxMac behind a register stage
-REQ_LAT = {"fp32": 0, "bf16": 0, "int8": 3}  # tfliteRequant at the lane feed (sienna_fmt_pkg::req_lat()), int8 only
+REQ_LAT = {"fp32": 0, "bf16": 0, "int8": 3}  # tfliteRequant at the lane feed (fmt_pkg::req_lat()), int8 only
 FMT = "fp32"  # the build's format; main() sets it
 
 
@@ -10648,16 +10648,16 @@ Expected:
 - section 9: the int8, bf16 and fp32 lint lines with `exit=0` and `REJECTED (0 15)`, `REJECTED (5 10)`;
 - the last line `GATE G4: PASS`.
 
-Then check that both AriL checkouts and the SystolicMesh and GPNAE pointers still name one commit (login node):
+Then check that both library checkouts and the SystolicMesh and GPNAE pointers still name one commit (login node):
 
 ```bash
 cd /proj/work/spramanik/SIENNA_int8
-a=$(git -C SystolicMesh/ArithmeticLibrary rev-parse HEAD); b=$(git -C GPNAE/ArithmeticLibrary rev-parse HEAD)
-[ "$a" = "$b" ] && echo "SAME-ARIL $a" || echo "DIFFERENT-ARIL $a $b"
-git -C SystolicMesh ls-tree HEAD ArithmeticLibrary; git -C GPNAE ls-tree HEAD ArithmeticLibrary   # both name $a
+a=$(git -C SystolicMesh/commonLib rev-parse HEAD); b=$(git -C GPNAE/commonLib rev-parse HEAD)
+[ "$a" = "$b" ] && echo "SAME-LIB $a" || echo "DIFFERENT-LIB $a $b"
+git -C SystolicMesh ls-tree HEAD commonLib; git -C GPNAE ls-tree HEAD commonLib   # both name $a
 ```
 
-Expected: `SAME-ARIL`, and both pointers name that commit.
+Expected: `SAME-LIB`, and both pointers name that commit.
 
 If an fp32 or bf16 sweep point differs, rerun that point on the bf16 tree (`B r0p_N<N>_T<T>_<F> ... g4_perf.sh`) and
 compare with that before calling it a change: the `g4p` runs predate the bf16 branch's last commits (none of which
@@ -10709,7 +10709,7 @@ G3 `<date>_mesh_gate_int8.txt` (Task 15). Copy the three reports not yet in `his
 H=.claude/skills/sienna-report/history
 for f in $H/*_g0_oracle_int8.txt $H/*_aril_gate_int8.txt $H/*_gpnae_gate_int8.txt; do [ -e "$f" ] && echo "EXISTS: $f"; done   # expect nothing
 cp testbenches/results/int8/g0_oracle.log $H/<G0 date>_g0_oracle_int8.txt
-cp testbenches/results/int8/aril_gate.log $H/<G1 date>_aril_gate_int8.txt
+cp testbenches/results/int8/fl_gate.log $H/<G1 date>_aril_gate_int8.txt
 cp testbenches/results/int8/gpnae_gate.log $H/<G2 date>_gpnae_gate_int8.txt
 ```
 
@@ -10722,7 +10722,7 @@ Then add, before `## Out of scope (2a)`:
   the bias comes with the first pass (the mesh's rule). Partial passes may carry anything: the regression gives them decoys.
 - The requantize stage is `src/requant_lanes.sv` (one `tfliteRequant` per lane, channel `(k * PER_LANE + b) % N`), 3 cycles
   at the lane feed; `sienna_top` holds each set's parameters by set id and copies the per-channel words at `g_accept`.
-  It rounds with `sienna_fmt_pkg::REQ_ROUNDING`, G0's variant (Task 3); `regression._check_rounding()` checks that the
+  It rounds with `fmt_pkg::REQ_ROUNDING`, G0's variant (Task 3); `regression._check_rounding()` checks that the
   package, `ipu.REQ_ROUNDING` and `rounding.txt` agree.
 - `sienna_layer` in int8 always takes a bias beat per column block; its int32 bias, multipliers and shifts come on
   `w_bias_i`, `w_req_mult_i`, `w_req_shift_i` beside it. A residual pass adds raw int8 codes (no rescale: 2b).
@@ -10763,11 +10763,11 @@ git add .claude/skills/sienna-int8/SKILL.md && git commit -m "skill: sienna-int8
 git add .claude/skills/sienna-uniform-format/SKILL.md && git commit -m "skill: sienna-uniform-format status names the int8 build"
 git add .claude/skills/sienna-report/SKILL.md .claude/skills/sienna-report/history/*int8*.txt \
   && git commit -m "skill: sienna-report, int8 in section 4; the G0, G1, G2 and G4 int8 gate reports"
-for d in SystolicMesh/ArithmeticLibrary GPNAE/ArithmeticLibrary GPNAE SystolicMesh; do git -C $d status -sb | head -1; done
+for d in SystolicMesh/commonLib GPNAE/commonLib GPNAE SystolicMesh; do git -C $d status -sb | head -1; done
 ```
 
-Each line must read `## int8...origin/int8` with no `ahead`. If AriL is ahead, push it first with
-`git -C SystolicMesh/ArithmeticLibrary push git@github.com:SoHam-56/ArithmeticLibrary.git int8`; then GPNAE and
+Each line must read `## int8...origin/int8` with no `ahead`. If library is ahead, push it first with
+`git -C SystolicMesh/commonLib push git@github.com:SoHam-56/commonLib.git int8`; then GPNAE and
 SystolicMesh with `git -C <repo> push origin int8`, committing their pointer bumps in SIENNA after them. Then
 
 ```bash

@@ -91,7 +91,7 @@ Conv is pure data layout: the hardware only ever does `A × B`. `conv_tests.py`'
 
 ## Arithmetic unit tests
 
-`ArithmeticLibrary/{Adders,Multipliers}/FP32/testbenches/` drive 2000 random vectors plus hand-picked corner cases against Berkeley SoftFloat through DPI-C, checking both the result and the `overflow`/`underflow`/`invalid` flags.
+`commonLib/{Adders,Multipliers}/FP32/testbenches/` drive 2000 random vectors plus hand-picked corner cases against Berkeley SoftFloat through DPI-C, checking both the result and the `overflow`/`underflow`/`invalid` flags.
 
 Tolerance is ±3 ULP for the adder, ±2 ULP for the multiplier, with explicit escape hatches for NaN equivalence and for flush-to-zero versus SoftFloat's denormal results. Random inputs are sanitized by `fix_random_input()`, which rewrites denormals to the smallest normal and Inf/NaN to the largest normal, so the random phase never exercises those — corner cases cover them separately.
 

@@ -49,7 +49,7 @@ sys.path.append(os.path.join(ROOT, "SystolicMesh", "scripts"))
 import gpnae_model  # noqa: E402
 import mesh_model  # noqa: E402
 from mesh_model import fpu  # noqa: E402
-sys.path.append(os.path.join(ROOT, "SystolicMesh", "ArithmeticLibrary", "models"))
+sys.path.append(os.path.join(ROOT, "SystolicMesh", "commonLib", "Arithmetic", "models"))
 import ipu  # noqa: E402
 import truth  # noqa: E402
 import fourstate  # noqa: E402  4-state safe parsing: an x or z word or count fails its test by name

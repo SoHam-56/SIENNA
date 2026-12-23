@@ -3,8 +3,8 @@
 // dropout in int8 (D-5, FMT=int8) on credit links with checkers bound and 0% then 30% random stalls: inference passes beats, training keeps or drops to zero_point_i.
 module TB_dropout_int8;
   localparam int W = 8;
-  if (!(sienna_fmt_pkg::EXPONENT_WIDTH == 0)) begin : G_BAD_FORMAT  // the bench's vectors are int8 words
-    $fatal(1, "TB_dropout_int8: build with FMT=int8 (+define+FMT_INT8), not %s", sienna_fmt_pkg::FORMAT_NAME);
+  if (!(fmt_pkg::EXPONENT_WIDTH == 0)) begin : G_BAD_FORMAT  // the bench's vectors are int8 words
+    $fatal(1, "TB_dropout_int8: build with FMT=int8 (+define+FMT_INT8), not %s", fmt_pkg::FORMAT_NAME);
   end
   localparam int SLOTS = 3;
   localparam logic [31:0] SEED = 32'h2ACE002A;

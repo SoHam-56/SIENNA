@@ -1,9 +1,9 @@
 ---
 name: sienna-credits
-description: Use when designing, building or verifying credit-based interfaces at SIENNA's module boundaries - the credit_link_if SystemVerilog interface, the producer credit counter and the protocol checker in ArithmeticLibrary, credit links between the host interface, SystolicMesh, the activation stage, the GPNAE lanes, pooling, maxpool, dropout and SIENNA's output, output back-pressure, or the before/after performance comparison of the credit RTL.
+description: Use when designing, building or verifying credit-based interfaces at SIENNA's module boundaries - the credit_link_if SystemVerilog interface, the producer credit counter and the protocol checker in commonLib, credit links between the host interface, SystolicMesh, the activation stage, the GPNAE lanes, pooling, maxpool, dropout and SIENNA's output, output back-pressure, or the before/after performance comparison of the credit RTL.
 ---
 
-> **Names since the restructure (Batch A Stage 4, 2026-10-24).** `sienna_top` is the one top: today's pipeline body is `src/pipeline/sienna_pipe.sv`, `sienna_layer` is `sienna_sched` under `sienna_top` with `SET_PORT = 0`, `sienna_multi` is `sienna_top` with `SET_PORT = 1, COPIES > 1`. The format is the build's define (`make FMT=` gives `+define+FMT_<FMT>`): `EXP_W`, `MAN_W`, `IS_INT`, `ACC_W` and `OUT_W` are gone from SIENNA's RTL and test_config_pkg, in favour of `sienna_fmt_pkg`'s constants (`DATA_WIDTH`, `ACC_DATA_WIDTH`, `RESULT_DATA_WIDTH`, `HAS_REQUANT_EPILOGUE`, `HAS_RESIDUAL_ADD`, the latencies) and bundles (`lane_entry_t`, `requant_scale_t`, `add_params_t`). File:line references below predate it.
+> **Names since the restructure (Batch A Stage 4, 2026-10-24).** `sienna_top` is the one top: today's pipeline body is `src/pipeline/sienna_pipe.sv`, `sienna_layer` is `sienna_sched` under `sienna_top` with `SET_PORT = 0`, `sienna_multi` is `sienna_top` with `SET_PORT = 1, COPIES > 1`. The format is the build's define (`make FMT=` gives `+define+FMT_<FMT>`): `EXP_W`, `MAN_W`, `IS_INT`, `ACC_W` and `OUT_W` are gone from SIENNA's RTL and test_config_pkg, in favour of `fmt_pkg`'s constants (`DATA_WIDTH`, `ACC_DATA_WIDTH`, `RESULT_DATA_WIDTH`, `HAS_REQUANT_EPILOGUE`, `HAS_RESIDUAL_ADD`, the latencies) and bundles (`lane_entry_t`, `requant_scale_t`, `add_params_t`). File:line references below predate it.
 
 # SIENNA credit links
 
@@ -18,7 +18,7 @@ where it differs and what it costs. The links as built are also tabled in the `s
 Soham, 2026-10-07: every module boundary should be credit based, for all of: timing closure (registers allowed
 between blocks placed apart, 950 MHz at large N), reusable IP (one contract per repo, one checker), and output
 back-pressure (a downstream consumer can stall SIENNA). Today only the entry is credited, and three places are
-correct only by sizing: `sienna_top` never reads a GPNAE lane's `full_o`; the pooling FIFOs (`fwft`) overwrite when
+correct only by sizing: `sienna_top` never reads a GPNAE lane's `full_o`; the pooling FIFOs (`fifo_1w1r_fwft_credit`) overwrite when
 full, guarded by an almost-full threshold (12 of 16); lane outputs, `Maxpool_2D`, `dropout` and the output port
 have no ready at all.
 
@@ -46,8 +46,8 @@ interface credit_link_if #(parameter int DATA_W = 32, parameter int CRW = 1);
 endinterface
 ```
 
-Shared pieces, in ArithmeticLibrary `src/credit` beside `sienna_fmt_pkg.sv` (both submodules carry AriL, so every
-repo gets them; AriL pushes first):
+Shared pieces, in commonLib `src/credit` beside `fmt_pkg.sv` (both submodules carry library, so every
+repo gets them; library pushes first):
 
 - `credit_link_if.sv` (above).
 - `credit_counter.sv`: the producer's count, `cnt <= cnt + credit - put`, `has_credit_o = cnt != 0`; parameter
@@ -70,7 +70,7 @@ repo gets them; AriL pushes first):
 | L4 | lane in | activation stage → GPNAE lane (×`NUM_LANES`) | word | 32 (lane FIFO) | `wr_en_i`, `last_i`, unread `full_o` |
 | L5 | lane out | GPNAE lane → activation collector (×lanes) | word | 16 (one barrel group; the collector writes the bank at once) | `done_o` / `final_result_o` |
 | L6 | activation bank | activation stage → pooling stage | set | `ACT_BANKS` activation banks (credit on `p_release`) | `act_full` / `g_accept` / `p_accept` |
-| L7 | pool in | dispatcher → pooling lane FIFO (×lanes) | word | 16 (`fwft` FIFO2) | `disp_can_write` threshold, overwrite on full |
+| L7 | pool in | dispatcher → pooling lane FIFO (×lanes) | word | 16 (`fifo_1w1r_fwft_credit` FIFO2) | `disp_can_write` threshold, overwrite on full |
 | L8 | pool lane | FIFO2 → `Maxpool_2D` → `dropout` | word | a window enters maxpool only with an L9 credit reserved for its result | `start`/`done`, `valid_in` → `valid_out` |
 | L9 | output | `sienna_top` → downstream (×lanes) | word | advertised by the downstream consumer | `final_result_o` / `result_valid_o` |
 | L10 | layer streams | host → `sienna_layer` A and W rows | row | N rows (one staging bank's worth) granted per L0 credit | `a_ready_o` / `w_ready_o` |
@@ -95,17 +95,17 @@ Notes per link:
 - `sienna_multi` routes L0 per copy as today; `TB_sienna (copies)` follows.
 - `gpnae.sv` (the published Taylor lane) is not changed; `gpnae_poly` and `gpnae_poly_int8` get L4/L5.
 
-## Work (branch `credits` in AriL, GPNAE, SystolicMesh, SIENNA; innermost first)
+## Work (branch `credits` in library, GPNAE, SystolicMesh, SIENNA; innermost first)
 
 0. **Early checks, before converting anything (throwaway, outside the repos):** a producer/consumer pair over
    `credit_link_if`, an array of 128 links in a generate loop, `credit_reg` with 0 and 2 stages, the checker; built
    and simulated with our Verilator 5.035 on the farm, plus `--lint-only -DSYNTHESIS -Wall`. Pass: compiles, every
    put matched by a credit, the checker fires on a deliberate violation.
-1. AriL: the four shared files and a unit bench (counter, checker firing on purpose, `credit_reg` 0..3 stages).
+1. library: the four shared files and a unit bench (counter, checker firing on purpose, `credit_reg` 0..3 stages).
 2. GPNAE: L4/L5 in the lane; its bench drives links with the checker bound.
 3. SystolicMesh: L1, L2, L3; `TB_SystolicMesh` drives links (start-while-not-ready and overrun tests become
    no-credit tests).
-4. SIENNA: `sienna_top` (L0, L3-L9), `sienna_layer` (L10), `sienna_multi`, `Maxpool_2D`, `dropout`, `fwft`; every
+4. SIENNA: `sienna_top` (L0, L3-L9), `sienna_layer` (L10), `sienna_multi`, `Maxpool_2D`, `dropout`, `fifo_1w1r_fwft_credit`; every
    testbench; `regression.py` / `model_runner.py` only where they read changed signals.
 
 ## Verification and the before/after comparison
@@ -128,11 +128,11 @@ Notes per link:
 
 ### Commits (branch `credits`, not pushed, not merged)
 
-- ArithmeticLibrary 5255999: `credit_link_if`, `credit_counter` (with `count_o`), `credit_reg`, `credit_link_checker`, `TB_credit_link` (`make credit`); 07c6430 (final review fixes: the counter's after-update check, elaboration and width checks, `credit_reg` data not reset, TB MODES 5 to 8).
-- GPNAE 4896cd7 (AriL bump), bd4d919 (L4/L5 in `gpnae_poly` and `gpnae_poly_int8`), bbd96b4 (`lane_fifo`), 8334d4d (`lane_link`, the shared credit front end), b1ef12d (AriL bump to 07c6430).
-- SystolicMesh 1e7f484 (AriL bump), 0f18888 (L1, L2, L3), 8076166 (review fixes), 3fd3ef6 (AriL bump to 07c6430).
+- commonLib 5255999: `credit_link_if`, `credit_counter` (with `count_o`), `credit_reg`, `credit_link_checker`, `TB_credit_link` (`make credit`); 07c6430 (final review fixes: the counter's after-update check, elaboration and width checks, `credit_reg` data not reset, TB MODES 5 to 8).
+- GPNAE 4896cd7 (library bump), bd4d919 (L4/L5 in `gpnae_poly` and `gpnae_poly_int8`), bbd96b4 (`fifo_1w1r_rdlat2_peek`), 8334d4d (`lane_link`, the shared credit front end), b1ef12d (library bump to 07c6430).
+- SystolicMesh 1e7f484 (library bump), 0f18888 (L1, L2, L3), 8076166 (review fixes), 3fd3ef6 (library bump to 07c6430).
 - SIENNA f21e711 (L0, L1, L3, L6, L2 passed through; mesh bump), c6d28b9 (fix), ff2226a (L4, L5, L7, L8, L9; GPNAE bump), 50be5bd (TB fix), 9f20a6e (L10 in `sienna_layer`, L0/L9 per copy in `sienna_multi`), 39db74d (fix), 5c1dd0f (the unused `l9_sink.sv` removed); final review fixes 3dc6513 (GPNAE and SystolicMesh bumps), 68f6ec8 (`sienna_top`: `SRAM_DEPTH` check, write-bus data not reset), bb0bd27 (`LINK_STAGES`, `OUT_MAX`, `OUT_CRW` through `sienna_layer` and `sienna_multi`), d14a35a (mid-stream resets in TB_sienna (layer) and TB_sienna (copies)), 66d0236 (TB_sienna (pipeline)'s hold).
-- `gpnae.sv` (the published Taylor lane) and the GPNAE math are unchanged; nothing existing in ArithmeticLibrary changed.
+- `gpnae.sv` (the published Taylor lane) and the GPNAE math are unchanged; nothing existing in commonLib changed.
 
 ### The links as built
 
@@ -142,10 +142,10 @@ Notes per link:
 | L1 | `sienna_top` → SystolicMesh (`staging`) | set; `{wc_last, weight_tile, weight_cached, pack_shift, bias_valid, accumulate}` | 2 staging banks, credit on `bcast_release` | 1 | yes |
 | L2 | `sienna_layer` / `sienna_multi`'s host → SystolicMesh (`wc_region[2]`) | region; a put opens a fill | 1 per region, back when the fill's last set is broadcast | 1 | no |
 | L3 | SystolicMesh → activation stage (`result`) | wide beat; `{packed, last, first, one word per lane}` | PER_LANE beats (8 at N 16, 32 lanes), granted at once | `$clog2(PER_LANE+1)` | yes |
-| L4 | activation stage → GPNAE lane (per lane) | word; `{last, word}` | 32 (`lane_fifo`) | 1 | no |
+| L4 | activation stage → GPNAE lane (per lane) | word; `{last, word}` | 32 (`fifo_1w1r_rdlat2_peek`) | 1 | no |
 | L5 | GPNAE lane → collector (per lane) | word | 16 (`LANE_OUT_SLOTS`) | 1 | no |
 | L6 | activation stage → pooling stage (inside `sienna_top`) | set; the bank | `ACT_BANKS` activation banks (2 or more, derived in `sienna_top`), credit on `p_release` | 1 | no |
-| L7 | dispatcher → FIFO2 (`fwft`, per lane) | word | 16 | 1 | no |
+| L7 | dispatcher → FIFO2 (`fifo_1w1r_fwft_credit`, per lane) | word | 16 | 1 | no |
 | L8 | FIFO2 → `Maxpool_2D` → `dropout` (per lane) | word | a window's 4 elements at once, only with an output credit reserved, up to 2 windows ahead | 3 into maxpool | no |
 | L9 | `sienna_top` → downstream (`out[NUM_LANES]`) | word | the downstream consumer's advertisement (`OUT_MAX` 64) | 1 (`OUT_CRW`) | yes |
 | L10 | host → `sienna_layer` (`a_rows`, `w_rows`) | row of N words | a set's N A rows (and N B rows if uncached) per L0 credit held, one set ahead; bias row 1, cache tile N | `$clog2(N+1)` | no |
@@ -173,7 +173,7 @@ Notes per link:
 - **The L2 put only feeds checks in synthesis (Ruling 6).** The region's credit is driven by the marked set's broadcast.
 - **L2's producer is the cache writer (Ruling 10):** `sienna_layer`'s weight loader (one counter per region), and in `sienna_multi` the host, whose put goes to every copy; a region credit goes back only when every copy has returned its own.
 - **`sienna_multi`'s L2 contract is checked, not enforced:** a fill must reach at least COPIES sets, each copy's last one marked. `a_wc_fill_short`, `a_wc_after_last`, `a_put_on_turn` and, at drain, `a_wc_drained` name a host that breaks it.
-- **The poly lanes use a new circular `lane_fifo` (Ruling 3).** InputFIFO writes the lowest free slot, so a credit-legal put while the lane pops reordered words. `lane_fifo` keeps InputFIFO's 32 entries and read latency; `gpnae.sv` still uses InputFIFO.
+- **The poly lanes use a new circular `fifo_1w1r_rdlat2_peek` (Ruling 3).** InputFIFO writes the lowest free slot, so a credit-legal put while the lane pops reordered words. `fifo_1w1r_rdlat2_peek` keeps InputFIFO's 32 entries and read latency; `gpnae.sv` still uses InputFIFO.
 - **L3 carries no set id;** set ids stay in `sienna_top`. The activation stage grants a set's PER_LANE beats ahead of the result, from G_IDLE with an activation bank reserved, every lane holding PER_LANE L4 credits, and no partial set waiting.
 - **`LINK_STAGES` stages L0, L1, L3 and L9 only (Ruling 15),** the links that cross a module or repo boundary with a register stage; `sienna_layer` and `sienna_multi` pass `LINK_STAGES`, `OUT_MAX` and `OUT_CRW` through to `sienna_top`. L4, L5, L7 and L8 sit inside a lane's tile, L6 inside `sienna_top`; L2 and L10 are not staged. The north/west row buses, the cache write bus and `bias_i` are delayed 2*LINK_STAGES with the put, so a set's rows never land after its put or in the previous bank. `pipeline_complete_o` and `done_set_id_o` are delayed by LINK_STAGES so they still arrive with the set's last word.
 - **dropout passes its output credits through** (`in.credit = out.credit`): every beat leaves after a fixed delay, and maxpool (or the dispatcher with a 1x1 pool) reserves the L9 credit before a beat enters.
@@ -200,7 +200,7 @@ All at N 16, T 4, from the runs named in the comparison log; GFLOPS, GOPS and µ
 - The 500-cycle hold in TB_sienna (pipeline) now starts early enough that the host is blocked with a set to put in every test with more sets than `SETS_IN_FLIGHT`: by staging credits in the 15-credit no-pool tests (14 sets in flight), by the entry in the pooled tests (the pooled activations wait on staging briefly first, pooled ReLU/linear only on the entry) and where fewer credits or partial sums make it bind first; the check passes on one blocked cycle, so it proves the stall reaches the host, not how long it holds it (matmul_mixed_act's 6 sets and matmul_accum2_mixed_nopool's 8 all fit in flight and are reported as not reachable); outputs identical to the plain pass, pipeline words identical to `crb_` in int8, bf16 and fp32 (crf_hold2_reg16_*_T4); the old start fires the new check (crf_hold2_mut).
 - `LINK_STAGES` 1: ResNet-8 bf16 on the layer engine gives hw top 5 = ref top 5, label 2, max |hw-ref| 1.08e-02 as main, 51538 cycles (51501 at stage 0; crf_resnet8_ls1_bf16); TB_sienna (copies) int8 cached passes with the stage-0 output hash, 54.5 cycles per set (53.5 at stage 0; crf_multi_ls1_int8).
 - Mid-stream reset (`+mid_reset=C`): TB_sienna (layer) on the fp32 cached residual layer (also with 2 L9 slots and 50% stalls, and at `LINK_STAGES` 1) and TB_sienna (copies) int8 cached (a fill open at the reset) come home (row counts 0, staging and region credits back, the turn at copy 0, every L9 slot re-advertised, no stray output), then give outputs identical to a run without the reset (crf_layer, crf_layer_ls1, crf_multi_int8, crf_multi_ls1_int8); `-DTB_STALE_HOME` fires the home check (crf_layer_stale, crf_multi_stale).
-- `make regression FMT=int8` passes on the final SIENNA head (crf_gate2_int8); GPNAE's lane regression (crf_gp_int8b) and the SystolicMesh N 16 int8 regression (crf_sm16_int8b) pass on the AriL bump.
+- `make regression FMT=int8` passes on the final SIENNA head (crf_gate2_int8); GPNAE's lane regression (crf_gp_int8b) and the SystolicMesh N 16 int8 regression (crf_sm16_int8b) pass on the library bump.
 
 ### N = 64 fixes (2026-10-08, branch `n64_fixes`, SIENNA only)
 

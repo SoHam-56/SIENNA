@@ -40,15 +40,15 @@ module sienna_pipe #(
     input logic rstn_i,
 
     credit_link_if.consumer         host,  // L0: a put per set, data its sideband (sienna_set_side.svh); credits are free staging banks, withheld while SETS_IN_FLIGHT sets are in flight
-    input logic [N-1:0][sienna_fmt_pkg::ACC_DATA_WIDTH-1:0] bias_i,  // with the put: added to column c when the sideband's bias_valid is set; float builds: the row widened to fp32 bits
+    input logic [N-1:0][fmt_pkg::ACC_DATA_WIDTH-1:0] bias_i,  // with the put: added to column c when the sideband's bias_valid is set; float builds: the row widened to fp32 bits
     credit_link_if.consumer         wc_region[2],  // L2, to the mesh: a put opens a fill of that cache region; its credit returns once the fill's last set is broadcast
     input logic                     wc_write_enable_i,  // weight cache write of north_write_data_i at word wc_write_addr_i
     input logic [WCAW-1:0]          wc_write_addr_i,
     input logic                     north_write_enable_i,
-    input logic [HOST_WORDS-1:0][sienna_fmt_pkg::DATA_WIDTH-1:0] north_write_data_i,
+    input logic [HOST_WORDS-1:0][fmt_pkg::DATA_WIDTH-1:0] north_write_data_i,
     input logic                     north_write_reset_i,
     input logic                     west_write_enable_i,
-    input logic [HOST_WORDS-1:0][sienna_fmt_pkg::DATA_WIDTH-1:0] west_write_data_i,
+    input logic [HOST_WORDS-1:0][fmt_pkg::DATA_WIDTH-1:0] west_write_data_i,
     input logic                     west_write_reset_i,
     input logic                     coef_wr_i,  // the lanes' coefficient memory load path, while they are idle (gpnae_pkg's map)
     input logic [8:0]               coef_addr_i,
@@ -67,10 +67,10 @@ module sienna_pipe #(
     output logic dropout_busy_o
 );
 
-  // The build's widths, from the define through sienna_fmt_pkg: no parameter can disagree with the mesh's.
-  localparam int DATA_WIDTH        = sienna_fmt_pkg::DATA_WIDTH;  // every word: operands, results, activations
-  localparam int ACC_DATA_WIDTH    = sienna_fmt_pkg::ACC_DATA_WIDTH;  // sums and bias: int32 in int8, fp32 in every float format
-  localparam int RESULT_DATA_WIDTH = sienna_fmt_pkg::RESULT_DATA_WIDTH;  // mesh result words: int32 in int8, DATA_WIDTH in floats
+  // The build's widths, from the define through fmt_pkg: no parameter can disagree with the mesh's.
+  localparam int DATA_WIDTH        = fmt_pkg::DATA_WIDTH;  // every word: operands, results, activations
+  localparam int ACC_DATA_WIDTH    = fmt_pkg::ACC_DATA_WIDTH;  // sums and bias: int32 in int8, fp32 in every float format
+  localparam int RESULT_DATA_WIDTH = fmt_pkg::RESULT_DATA_WIDTH;  // mesh result words: int32 in int8, DATA_WIDTH in floats
 
   localparam int GPNAE_ADDR_LINES = 5;
   localparam int GPNAE_CTRL_WIDTH = 3;
@@ -109,7 +109,7 @@ module sienna_pipe #(
     if (j < 1) j = 1;
     return j;
   endfunction
-  localparam int JOIN = join_of(PER_LANE, LANE_K, GPNAE_FIFO_DEPTH, sienna_fmt_pkg::HORNER_STEP_LATENCY);  // gpnae's K: a lane starts a group only with this many L5 credits
+  localparam int JOIN = join_of(PER_LANE, LANE_K, GPNAE_FIFO_DEPTH, fmt_pkg::HORNER_STEP_LATENCY);  // gpnae's K: a lane starts a group only with this many L5 credits
 
   localparam int POOL_OUT_ROWS = (IN_ROWS + 2 * PADDING - POOL_H) / STRIDE_ROWS + 1;
   localparam int POOL_OUT_COLS = (IN_COLS + 2 * PADDING - POOL_W) / STRIDE_COLS + 1;
@@ -282,7 +282,7 @@ module sienna_pipe #(
   logic [N/2-1:0][PEW-1:0] pv_map;
   logic [2:0] pv_shift;
   logic [1:0] pv_tier;
-  sienna_fmt_pkg::lane_entry_t [PACK_ENTRIES-1:0] pv_entry;
+  fmt_pkg::lane_entry_t [PACK_ENTRIES-1:0] pv_entry;
   logic g_nx_lane, g_nx_join;  // set_lane / set_join[g_next_id], kept as registers as g_nx_accum is
   logic lanes_clear;  // every lane has taken every word put to it, and none is on its way
   logic lane_flush;  // no lane set that may join the lanes' queued sets is coming: they start their groups with what they hold
@@ -306,15 +306,15 @@ module sienna_pipe #(
   logic [ID_W-1:0] set_done_id;
   logic streaming_complete;  // every lane's windows of the pooled set are out of dropout
   // int8: the requantize and GPNAE parameters of the set the activation stage holds (g_*); p_zp: dropout's drop value for the pooled set.
-  sienna_fmt_pkg::requant_scale_t [N-1:0] g_scale;  // per output channel: the requantize scale
-  sienna_fmt_pkg::lane_entry_t [NUM_LANES-1:0] g_lane;  // per lane: its column block's entry
+  fmt_pkg::requant_scale_t [N-1:0] g_scale;  // per output channel: the requantize scale
+  fmt_pkg::lane_entry_t [NUM_LANES-1:0] g_lane;  // per lane: its column block's entry
   logic [NUM_LANES-1:0][7:0]  g_zp, g_zout, p_zp;  // per lane: its entry's zero points; p_zp the pooled set's drop value
   logic [NUM_LANES-1:0][15:0] g_mx;
   logic [NUM_LANES-1:0][4:0]  g_shx;
   logic [NUM_LANES-1:0][23:0] g_mout;
   logic [NUM_LANES-1:0][5:0]  g_shout;
-  sienna_fmt_pkg::lane_params_t [NUM_LANES-1:0] g_par, g_par_q;  // per lane: the bundle gpnae takes, and its register (timing: the entry select and the ADD's zero point mux stay out of the lane's rescale stage; the first element reaches a lane five cycles after g_accept, the bundle one)
-  sienna_fmt_pkg::add_params_t g_add_w;  // the activation stage's set's ADD words
+  fmt_pkg::lane_params_t [NUM_LANES-1:0] g_par, g_par_q;  // per lane: the bundle gpnae takes, and its register (timing: the entry select and the ADD's zero point mux stay out of the lane's rescale stage; the first element reaches a lane five cycles after g_accept, the bundle one)
+  fmt_pkg::add_params_t g_add_w;  // the activation stage's set's ADD words
   logic [7:0] g_add_zpo;  // its ADD's output zero point, the lanes' input zero point (P-3)
   // ── The activation banks (act_mem): a write port per lane for the fill or the requantized bypass beat and one per lane for the L5 collector,
   // a combinational read port per pooling lane ──
@@ -419,7 +419,7 @@ module sienna_pipe #(
   logic [ID_W-1:0]   sw_id[SW_LAT];
   logic [31:0]       sw_seed;
   logic [ID_W-1:0]   sa_src[NUM_IDS];  // per id: the id whose seed it takes (its own, or the next where it is a partial or hold set)
-  // seed_tab: every lane's mixed seed per id, one 1024-bit row per id, in a mem_array (a stub in the ideal-memory flows, a macro later):
+  // seed_tab: every lane's mixed seed per id, one 1024-bit row per id, in a ram_mwnr (a stub in the ideal-memory flows, a macro later):
   // written by the lanes' write pipelines together, read at the two ids pooling may take next (sync read), then chosen a cycle later.
   logic [NUM_LANES*LFSR_WIDTH-1:0]       seed_wd;  // the row being written: lane g's seed at g*LFSR_WIDTH
   logic [1:0][NUM_LANES*LFSR_WIDTH-1:0]  seed_rd;  // the rows of the id pooling accepts next and of the one after
@@ -512,7 +512,7 @@ module sienna_pipe #(
         logic fw, cw;  // the fill (or bypass beat) port and the collector port write this bank
         assign fw = am_we_q[k] && am_wbank_q[k] == ABW'(b);
         assign cw = am_we_q[NUM_LANES+k] && am_wbank_q[NUM_LANES+k] == ABW'(b);
-        mem_array #(.DEPTH(PER_LANE), .WIDTH(DATA_WIDTH), .NW(1), .NR(1), .SYNC_READ(1'b1)) mem (
+        ram_mwnr #(.DEPTH(PER_LANE), .WIDTH(DATA_WIDTH), .NW(1), .NR(1), .SYNC_READ(1'b1)) mem (
             .clk_i(clk_i), .we_i(fw || cw), .waddr_i(LAW'(cw ? am_widx_q[NUM_LANES+k] : am_widx_q[k])), .wmask_i(1'b1),
             .wdata_i(cw ? am_wdata_q[NUM_LANES+k] : am_wdata_q[k]), .re_i(re_k && am_rbank_n == ABW'(b)), .raddr_i(ri_k),
             .rdata_o(rd[b]));
@@ -739,7 +739,7 @@ module sienna_pipe #(
   // Two copies written together, one per read port: each a one-write, one-read array (an FPGA RAM or an OpenRAM macro). No reset: a row
   // is read at a reseed only after its id's write.
   for (genvar sr = 0; sr < 2; sr++) begin : G_SEED_TAB
-    mem_array #(.DEPTH(NUM_IDS), .WIDTH(NUM_LANES * LFSR_WIDTH), .NW(1), .NR(1), .SYNC_READ(1'b1)) seed_tab (
+    ram_mwnr #(.DEPTH(NUM_IDS), .WIDTH(NUM_LANES * LFSR_WIDTH), .NW(1), .NR(1), .SYNC_READ(1'b1)) seed_tab (
         .clk_i(clk_i), .we_i(sw_v[SW_LAT-1]), .waddr_i(sw_id[SW_LAT-1]), .wmask_i(1'b1), .wdata_i(seed_wd), .re_i(1'b1), .raddr_i(seed_ra[sr]),
         .rdata_o(seed_rd[sr]));
   end
@@ -950,7 +950,7 @@ module sienna_pipe #(
 
   always_comb begin
     for (int i = 0; i < NUM_LANES; i++) begin
-      gpnae_ctrl[i] = (sienna_fmt_pkg::HAS_REQUANT_EPILOGUE && lane_act[i] == CONTROL_WIDTH'(3'b100) && !act_bypass) ? CONTROL_WIDTH'(3'b101)
+      gpnae_ctrl[i] = (fmt_pkg::HAS_REQUANT_EPILOGUE && lane_act[i] == CONTROL_WIDTH'(3'b100) && !act_bypass) ? CONTROL_WIDTH'(3'b101)
                                                                                                                   : lane_act[i];  // the requantize clamp applies ReLU
     end
   end
@@ -981,11 +981,11 @@ module sienna_pipe #(
   // down column k % N, ((k / N) * PER_LANE + b) * N + k % N (a packed set needs N to divide the lanes). Lane k's element i goes to that entry of
   // the bank: on port k the float bypass fill or the requantized bypass beat (one of the two per build), on port NUM_LANES + k the L5
   // collector, which writes a lane's result the cycle it arrives and wins over the fill (the higher port) as the statement order did.
-  assign fill_wr = !sienna_fmt_pkg::HAS_REQUANT_EPILOGUE && g_state != G_IDLE && act_bypass && fill_v;
+  assign fill_wr = !fmt_pkg::HAS_REQUANT_EPILOGUE && g_state != G_IDLE && act_bypass && fill_v;
   always_comb
     for (int k = 0; k < NUM_LANES; k++) begin
-      fill_w[k] = (lane_act[k] == CONTROL_WIDTH'(3'b100)) ? sienna_fmt_pkg::fmt_relu(fill_d[k], '0) : fill_d[k];
-      if (sienna_fmt_pkg::HAS_REQUANT_EPILOGUE) begin  // the bypass beat lands where its own tag says, so it may leave after its set left the stage
+      fill_w[k] = (lane_act[k] == CONTROL_WIDTH'(3'b100)) ? fmt_pkg::fmt_relu(fill_d[k], '0) : fill_d[k];
+      if (fmt_pkg::HAS_REQUANT_EPILOGUE) begin  // the bypass beat lands where its own tag says, so it may leave after its set left the stage
         am_we[k]    = byp_wr && int'(byp_idx) < PER_LANE;
         am_waddr[k] = am_entry(byp_bank, k, int'(byp_idx), byp_pack);
         am_wbank[k] = byp_bank;
@@ -1074,7 +1074,7 @@ module sienna_pipe #(
     always_comb
       for (int L = 0; L < NUM_LANES; L++) begin
         lane_active[L] = (lane_win[L] < MAXPOOL_OUT_COUNT);
-        lane_val[L] = lane_in_img[L] ? am_rdata[L] : sienna_fmt_pkg::LOWEST_VALUE;  // the pad: -infinity in floats, -128 in int8
+        lane_val[L] = lane_in_img[L] ? am_rdata[L] : fmt_pkg::LOWEST_VALUE;  // the pad: -infinity in floats, -128 in int8
       end
 
   `ifndef SYNTHESIS
@@ -1280,8 +1280,8 @@ module sienna_pipe #(
         set_tier[host_next_id] <= side.tier;
         set_train[host_next_id] <= side.train;
         set_seed[host_next_id]  <= side.seed;
-        set_hold[host_next_id] <= sienna_fmt_pkg::HAS_RESIDUAL_ADD && side.res_hold;  // no hold or add set where the build has no ADD
-        set_add[host_next_id]  <= sienna_fmt_pkg::HAS_RESIDUAL_ADD && side.res_add;
+        set_hold[host_next_id] <= fmt_pkg::HAS_RESIDUAL_ADD && side.res_hold;  // no hold or add set where the build has no ADD
+        set_add[host_next_id]  <= fmt_pkg::HAS_RESIDUAL_ADD && side.res_add;
         host_next_id <= host_next_id + 1'b1;
       end
       if (l3_grant) l3_armed <= 1'b1;
@@ -1341,17 +1341,17 @@ module sienna_pipe #(
   end
 
   // Requantizing builds (D-2): parameters per set id; the stages copy their set's words and entries at accept, so a lane picks among N or 8, not NUM_IDS times that.
-  if (sienna_fmt_pkg::HAS_RESIDUAL_ADD && !sienna_fmt_pkg::HAS_REQUANT_EPILOGUE) begin : G_BAD_FLAGS  // the hold and add path lives in the requantize pipeline
+  if (fmt_pkg::HAS_RESIDUAL_ADD && !fmt_pkg::HAS_REQUANT_EPILOGUE) begin : G_BAD_FLAGS  // the hold and add path lives in the requantize pipeline
     $fatal(1, "sienna_top: HAS_RESIDUAL_ADD needs HAS_REQUANT_EPILOGUE, whose tag line carries the hold and add beats");
   end
-  if (sienna_fmt_pkg::HAS_REQUANT_EPILOGUE) begin : G_REQ_SETS
+  if (fmt_pkg::HAS_REQUANT_EPILOGUE) begin : G_REQ_SETS
     // Per set id, written at the host's accept: each output channel's requantize scale and each pack entry's requantize and lane words,
     // in one-write, one-read memories (FPGA RAM or SRAM macros; as registers they were 29k flops at int8 N8), each read registered at its
     // stage's accept and held, as the registers g_scale, ge_entry, pe_zp and pe_zout were. The pooling stage reads only the entries'
     // two zero points, so it has a narrow copy of its own.
-    localparam int SC_W = N * $bits(sienna_fmt_pkg::requant_scale_t);
-    localparam int EN_W = PACK_ENTRIES * $bits(sienna_fmt_pkg::lane_entry_t);
-    sienna_fmt_pkg::lane_entry_t [PACK_ENTRIES-1:0] ge_entry;  // the activation stage's copy of its set's entries
+    localparam int SC_W = N * $bits(fmt_pkg::requant_scale_t);
+    localparam int EN_W = PACK_ENTRIES * $bits(fmt_pkg::lane_entry_t);
+    fmt_pkg::lane_entry_t [PACK_ENTRIES-1:0] ge_entry;  // the activation stage's copy of its set's entries
     logic [PACK_ENTRIES-1:0][7:0] s_zp_w, s_zout_w;  // the accepted set's entries' zero points, for the pooling stage's copy
     logic [7:0]   pe_add_zpo;  // the pooled set's ADD output zero point, for the drop value
     logic         pe_add;  // the pooled set is an add set
@@ -1359,33 +1359,33 @@ module sienna_pipe #(
     logic [PACK_ENTRIES-1:0][7:0]  pe_zp, pe_zout;
     always_comb
       for (int e = 0; e < PACK_ENTRIES; e++) begin
-        s_zp_w[e]   = sienna_fmt_pkg::le_zero_point(side.entry[e]);
-        s_zout_w[e] = sienna_fmt_pkg::le_selu_out_zero_point(side.entry[e]);
+        s_zp_w[e]   = fmt_pkg::le_zero_point(side.entry[e]);
+        s_zout_w[e] = fmt_pkg::le_selu_out_zero_point(side.entry[e]);
       end
     // No reset: an id's words are written by its own accept before any stage reads them.
-    mem_array #(.DEPTH(NUM_IDS), .WIDTH(SC_W), .NW(1), .NR(1), .SYNC_READ(1'b1)) s_scale_mem (
+    ram_mwnr #(.DEPTH(NUM_IDS), .WIDTH(SC_W), .NW(1), .NR(1), .SYNC_READ(1'b1)) s_scale_mem (
         .clk_i(clk_i), .we_i(host_accept), .waddr_i(host_next_id), .wmask_i(1'b1), .wdata_i(side.scale), .re_i(g_accept), .raddr_i(g_next_id),
         .rdata_o(g_scale));
-    mem_array #(.DEPTH(NUM_IDS), .WIDTH(EN_W), .NW(1), .NR(1), .SYNC_READ(1'b1)) s_entry_mem (
+    ram_mwnr #(.DEPTH(NUM_IDS), .WIDTH(EN_W), .NW(1), .NR(1), .SYNC_READ(1'b1)) s_entry_mem (
         .clk_i(clk_i), .we_i(host_accept), .waddr_i(host_next_id), .wmask_i(1'b1), .wdata_i(side.entry), .re_i(g_accept), .raddr_i(g_next_id),
         .rdata_o(ge_entry));
-    mem_array #(.DEPTH(NUM_IDS), .WIDTH(16 * PACK_ENTRIES), .NW(1), .NR(1), .SYNC_READ(1'b1)) s_zp_mem (  // the edge p_set_id loads on
+    ram_mwnr #(.DEPTH(NUM_IDS), .WIDTH(16 * PACK_ENTRIES), .NW(1), .NR(1), .SYNC_READ(1'b1)) s_zp_mem (  // the edge p_set_id loads on
         .clk_i(clk_i), .we_i(host_accept), .waddr_i(host_next_id), .wmask_i(1'b1), .wdata_i({s_zout_w, s_zp_w}), .re_i(p_accept || p_null),
         .raddr_i(p_next_id), .rdata_o({pe_zout, pe_zp}));
     always_ff @(posedge clk_i or negedge rstn_i)  // reset, as set_ents is, so p_zp reads tanh's 0 before the first pooled set
       if (!rstn_i) pe_act <= '0;
       else if (p_accept || p_null) pe_act <= set_ents[p_next_id];
-    if (sienna_fmt_pkg::HAS_RESIDUAL_ADD) begin : G_ADD_SETS
-      sienna_fmt_pkg::add_params_t s_add[NUM_IDS];  // residual: an add set's ADD words
+    if (fmt_pkg::HAS_RESIDUAL_ADD) begin : G_ADD_SETS
+      fmt_pkg::add_params_t s_add[NUM_IDS];  // residual: an add set's ADD words
       always_ff @(posedge clk_i) begin  // no reset, as s_entry
         if (host_accept) s_add[host_next_id] <= side.add;
         if (g_accept) g_add_w <= s_add[g_next_id];  // the activation stage's copy, like ge_entry
-        if (p_accept || p_null) pe_add_zpo <= sienna_fmt_pkg::ap_out_zero_point(s_add[p_next_id]);
+        if (p_accept || p_null) pe_add_zpo <= fmt_pkg::ap_out_zero_point(s_add[p_next_id]);
       end
       always_ff @(posedge clk_i or negedge rstn_i)  // reset, as pe_act is
         if (!rstn_i) pe_add <= 1'b0;
         else if (p_accept || p_null) pe_add <= set_add[p_next_id];
-      assign g_add_zpo = sienna_fmt_pkg::ap_out_zero_point(g_add_w);
+      assign g_add_zpo = fmt_pkg::ap_out_zero_point(g_add_w);
     end else begin : G_NO_ADD_SETS
       assign g_add_w    = '0;
       assign g_add_zpo  = '0;
@@ -1394,14 +1394,14 @@ module sienna_pipe #(
     end
     for (genvar k = 0; k < NUM_LANES; k++) begin : G_LANE_PAR
       assign g_lane[k]  = ge_entry[lane_ent[k]];
-      assign g_zp[k]    = sienna_fmt_pkg::le_zero_point(g_lane[k]);
-      assign g_mx[k]    = sienna_fmt_pkg::le_in_rescale_mantissa(g_lane[k]);
-      assign g_shx[k]   = sienna_fmt_pkg::le_in_rescale_shift(g_lane[k]);
-      assign g_mout[k]  = sienna_fmt_pkg::le_selu_out_mantissa(g_lane[k]);
-      assign g_shout[k] = sienna_fmt_pkg::le_selu_out_shift(g_lane[k]);
-      assign g_zout[k]  = sienna_fmt_pkg::le_selu_out_zero_point(g_lane[k]);
+      assign g_zp[k]    = fmt_pkg::le_zero_point(g_lane[k]);
+      assign g_mx[k]    = fmt_pkg::le_in_rescale_mantissa(g_lane[k]);
+      assign g_shx[k]   = fmt_pkg::le_in_rescale_shift(g_lane[k]);
+      assign g_mout[k]  = fmt_pkg::le_selu_out_mantissa(g_lane[k]);
+      assign g_shout[k] = fmt_pkg::le_selu_out_shift(g_lane[k]);
+      assign g_zout[k]  = fmt_pkg::le_selu_out_zero_point(g_lane[k]);
       // the lane's input zero point: the ADD's zp_o after an ADD, else its requantize entry's (P-3)
-      assign g_par[k]   = sienna_fmt_pkg::lp_make(g_mx[k], g_shx[k], g_add ? g_add_zpo : g_zp[k], g_mout[k], g_shout[k], g_zout[k]);
+      assign g_par[k]   = fmt_pkg::lp_make(g_mx[k], g_shx[k], g_add ? g_add_zpo : g_zp[k], g_mout[k], g_shout[k], g_zout[k]);
       // D-5: a dropped value is the output zero point of the pooled column's activation (tanh, and every code the lane runs as tanh: 0).
       always_comb
         case (pe_act[p_lane_ent[k]])
@@ -1434,8 +1434,8 @@ module sienna_pipe #(
   // PARALLEL LANE FILL: each result beat gives every lane its next element at once
   // =========================================================================
   // Requantizing builds: the lanes, the bypass write and every fill counter see requantized beats, REQUANT_LATENCY cycles after the wide read.
-  if (sienna_fmt_pkg::HAS_REQUANT_EPILOGUE) begin : G_REQ
-    localparam int RQL = sienna_fmt_pkg::REQUANT_LATENCY;
+  if (fmt_pkg::HAS_REQUANT_EPILOGUE) begin : G_REQ
+    localparam int RQL = fmt_pkg::REQUANT_LATENCY;
     localparam int ATW = 2 + ABW + FCNT_W;  // add_lanes' tag: {bypass, bank, packed, element index}
     logic rq_v;  // requantize's output beat
     logic [NUM_LANES-1:0][DATA_WIDTH-1:0] rq_d;
@@ -1497,7 +1497,7 @@ module sienna_pipe #(
     assign hold_wr     = rq_v && tg_hold[RQL-1];
     assign add_in      = rq_v && tg_add[RQL-1];
     assign rq_out      = rq_v && !tg_hold[RQL-1] && !tg_add[RQL-1];
-    if (sienna_fmt_pkg::HAS_RESIDUAL_ADD) begin : G_ADD
+    if (fmt_pkg::HAS_RESIDUAL_ADD) begin : G_ADD
       localparam int HMW = (PER_LANE > 1) ? $clog2(PER_LANE) : 1;  // hold_mem's index: a beat index below PER_LANE
       logic [HMW-1:0] hold_idx, add_idx;  // hold_mem's write index (hold beat) and read index (add beat)
       logic [HMW-1:0] add_idx_e;  // add_idx a cycle early (the tags shift every cycle): hold_mem is read then, into hold_q
@@ -1508,18 +1508,18 @@ module sienna_pipe #(
       logic [PER_LANE-1:0] hm_below;  // unread beats below the add beat's read index: an add set reads in beat order
       logic hold_left_q;  // a hold set left the stage at the last edge
       logic [ABW-1:0] act_wr_q;  // act_wr before that edge
-      sienna_fmt_pkg::add_params_t g_add_w_q;  // the ADD words before the last edge
+      fmt_pkg::add_params_t g_add_w_q;  // the ADD words before the last edge
 `endif
       assign hold_idx    = HMW'(tg_idx[RQL-1]);
       assign add_idx     = HMW'(tg_idx[RQL-1]);  // an add beat reads the hold beat of its own index
       assign add_idx_e   = HMW'(tg_idx[RQL-2]);
       assign hold_done   = hold_wr && (tg_idx[RQL-1] == PER_LANE[FCNT_W-1:0] - 1'b1);
-      // The hold set's requantized beats (N^2 words) in one mem_array: written at the hold beat's own index; a synchronous read (one write,
+      // The hold set's requantized beats (N^2 words) in one ram_mwnr: written at the hold beat's own index; a synchronous read (one write,
       // one read port: an FPGA RAM or an OpenRAM macro) at add_idx_e, a cycle early, so its word is there with the add beat. No reset, read
       // only after its own write.
       logic hold_fwd_q;  // the read met a hold beat written at the same edge: an SRAM gives the old word, the add beat needs the new one
       logic [NUM_LANES-1:0][DATA_WIDTH-1:0] hold_fwd_d;
-      mem_array #(.DEPTH(PER_LANE), .WIDTH(NUM_LANES * DATA_WIDTH), .SYNC_READ(1'b1)) hold_mem (
+      ram_mwnr #(.DEPTH(PER_LANE), .WIDTH(NUM_LANES * DATA_WIDTH), .SYNC_READ(1'b1)) hold_mem (
           .clk_i(clk_i), .we_i(hold_wr), .waddr_i(hold_idx), .wmask_i(1'b1), .wdata_i(rq_d), .re_i(1'b1), .raddr_i(add_idx_e), .rdata_o(hold_rd_e));
       always_ff @(posedge clk_i) begin  // no reset: read only through hold_q, as the beats
         hold_fwd_q <= hold_wr && hold_idx == add_idx_e;
@@ -1649,7 +1649,7 @@ module sienna_pipe #(
 
   // The lane fill: a lane beat goes to every lane as it arrives, the stage's set or one still draining from requantize (each beat's own kind
   // says which: int8 tags; a float set fills while the stage holds it), last on every PER_LANE-th. fill_count counts the stage's beats.
-  assign lane_put = lane_v && (sienna_fmt_pkg::HAS_REQUANT_EPILOGUE || !act_bypass);
+  assign lane_put = lane_v && (fmt_pkg::HAS_REQUANT_EPILOGUE || !act_bypass);
   always_comb begin
     for (int i = 0; i < NUM_LANES; i++) begin
       fill_count_n[i]     = fill_count[i];
@@ -1669,7 +1669,7 @@ module sienna_pipe #(
         load_finalized_n[i] = 1'b0;
       end
     end else begin
-      if (lane_v && !sienna_fmt_pkg::HAS_REQUANT_EPILOGUE)  // int8 counts its beats in rq_in, and its lane beats may trail the stage
+      if (lane_v && !fmt_pkg::HAS_REQUANT_EPILOGUE)  // int8 counts its beats in rq_in, and its lane beats may trail the stage
         for (int i = 0; i < NUM_LANES; i++) fill_count_n[i] = fill_count[i] + 1'b1;
       // Every lane holds its whole set from the cycle after its last word is put (TB_sienna's PERF lane count).
       for (int i = 0; i < NUM_LANES; i++)
@@ -1975,7 +1975,7 @@ module sienna_pipe #(
     else $error("sienna_top: pack shift %0d leaves blocks narrower than 2 of N=%0d", acc_shift_q, N);
   a_pack_one_pass: assert property (@(posedge clk_i) disable iff (!rstn_i) (acc_q && acc_shift_q != '0) |-> !acc_accum_q && !acc_prev_accum_q)
     else $error("sienna_top: a packed set cannot be a partial sum or continue one");
-  if (sienna_fmt_pkg::HAS_RESIDUAL_ADD) begin : G_HOLD_PAIRS
+  if (fmt_pkg::HAS_RESIDUAL_ADD) begin : G_HOLD_PAIRS
     logic acc_prev_hold_q, last_hold;  // the accept before this one was a hold set
     always_ff @(posedge clk_i or negedge rstn_i)
       if (!rstn_i) {acc_prev_hold_q, last_hold} <= '0;
@@ -1988,7 +1988,7 @@ module sienna_pipe #(
                                                 !((acc_hold_q || acc_add_q) && (acc_accum_q || acc_shift_q != '0)))
       else $error("sienna_top: a_hold_then_add: hold and add sets come in pairs, hold first, neither a partial sum nor packed");
   end
-  if (!sienna_fmt_pkg::HAS_RESIDUAL_ADD) begin : G_NO_RESIDUAL_ADD
+  if (!fmt_pkg::HAS_RESIDUAL_ADD) begin : G_NO_RESIDUAL_ADD
     a_no_residual_add: assert property (@(posedge clk_i) disable iff (!rstn_i) acc_q |-> !(acc_hold_q || acc_add_q))
       else $error("sienna_top: a_no_residual_add: a set was put as a hold or add set, but this build has no residual ADD");
   end

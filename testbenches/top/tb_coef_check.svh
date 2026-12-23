@@ -73,7 +73,7 @@ task automatic cc_check(input string where);
         cc_field(where, l, $sformatf("tier %0d descriptor %0d frac", t, d), ab + gpnae_pkg::F_FRAC, 32'(q.frac), cc_img[k+7], bad);
         k += 8;
       end
-    if (sienna_fmt_pkg::HAS_FLOAT_TAIL)
+    if (fmt_pkg::HAS_FLOAT_TAIL)
       for (int t = 0; t < gpnae_pkg::NUM_TIERS; t++) begin
         ab = gpnae_pkg::A_TAIL + gpnae_pkg::TAIL_STRIDE * t;
         for (int j = 0; j < gpnae_pkg::TAIL_MAXC; j++) cc_field(where, l, $sformatf("tail %0d coef %0d", t, j), ab + j, cc_tail[l][t].coef[j], cc_img[k+j], bad);

@@ -31,7 +31,7 @@ Work moves through SIENNA in *sets*: one N × N matrix multiplied by another, th
   - `COPIES` puts several pipelines behind one set-contract host, which sends sets to them in turn.
 - **Layer engine.** On the layer contract, `sienna_sched` runs a whole network layer on its own. It splits the layer into sets, reuses weights, and adds the bias and any skip connection. It handles depthwise convolution and, in int8, the rescaling of each output channel. In int8 it also adds residual (skip) connections, where a layer's output is the sum of a convolution and an earlier tensor. Each output tile becomes two sets: the first holds the convolution's int8 result in a small on-chip buffer (N² bytes), the second brings the earlier tensor through the mesh unchanged (multiplied by the identity matrix) and adds the two with one int8 adder per activation lane. Measured in simulation, the add adds 6 cycles of latency to each beat of that second set (an add set finishes 6 cycles later than a plain one), and the set after it waits until the adders are empty. The host only streams the data in.
 - **Packing.** A layer much smaller than the mesh would leave most of it idle. Several such layers are packed side by side into one matrix multiply, each in its own block, and run together. The hardware ignores everything outside each layer's block, so every result is identical to running the layers one at a time.
-- **Number format chosen at build time.** One define makes the whole pipeline fp32, bf16 or int8 (int32 sums, then a per-channel rescale to int8 for any scale within the host encoder's domain): `make FMT=bf16` builds with `+define+FMT_BF16`, and no define builds fp32. Only the format package (`sienna_fmt_pkg`) and the arithmetic units read the define; every other module takes its widths, latencies and format-dependent steps from the package, and carries plain words. A build contains only its own format's multipliers, adders and activation lanes (the regression checks this). bf16 multiplies bf16 numbers but adds them up in fp32 and rounds each finished result to bf16 once, because summing in bf16 lets rounding errors pile up over long dot products. bf16 and int8 builds match bit-exact Python models of the hardware, and every int8 output is checked against the exact real-valued result.
+- **Number format chosen at build time.** One define makes the whole pipeline fp32, bf16 or int8 (int32 sums, then a per-channel rescale to int8 for any scale within the host encoder's domain): `make FMT=bf16` builds with `+define+FMT_BF16`, and no define builds fp32. Only the format package (`fmt_pkg`) and the arithmetic units read the define; every other module takes its widths, latencies and format-dependent steps from the package, and carries plain words. A build contains only its own format's multipliers, adders and activation lanes (the regression checks this). bf16 multiplies bf16 numbers but adds them up in fp32 and rounds each finished result to bf16 once, because summing in bf16 lets rounding errors pile up over long dot products. bf16 and int8 builds match bit-exact Python models of the hardware, and every int8 output is checked against the exact real-valued result.
 
 ---
 
@@ -227,7 +227,7 @@ Read them as an indication of where the architecture stands.
 
 ## Interface
 
-`sienna_top` is the one module to instantiate. Every stream port is a *credit link* (`credit_link_if`, in ArithmeticLibrary): the receiver grants one credit per free slot on `credit`, and the sender may assert `put` with `data` only while it holds one. After reset the receiver advertises its slots, so neither side needs a ready/valid handshake or a FIFO of its own.
+`sienna_top` is the one module to instantiate. Every stream port is a *credit link* (`credit_link_if`, in commonLib): the receiver grants one credit per free slot on `credit`, and the sender may assert `put` with `data` only while it holds one. After reset the receiver advertises its slots, so neither side needs a ready/valid handshake or a FIFO of its own.
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -240,7 +240,7 @@ Read them as an indication of where the architecture stands.
 | `LINK_STAGES` | 0 | register stages on the internal links, for timing |
 | `OUT_MAX` | 64 | the most output credits a consumer may grant per lane |
 
-The format (fp32, bf16 or int8) is not a parameter: it is the build's define (`+define+FMT_BF16`, `+define+FMT_INT8`, none for fp32), and `sienna_fmt_pkg` derives every width from it.
+The format (fp32, bf16 or int8) is not a parameter: it is the build's define (`+define+FMT_BF16`, `+define+FMT_INT8`, none for fp32), and `fmt_pkg` derives every width from it.
 
 | Port group | Contract | What it carries |
 |---|---|---|
@@ -259,7 +259,7 @@ The format (fp32, bf16 or int8) is not a parameter: it is the build's define (`+
 
 ## Verification
 
-- `make regression` runs SIENNA's tests (the pipeline, the models, packed layers, the GEMM sweep and the int8 imported layers) at every size: N = 8, 16, 32 and 64, every tile size each N allows, in fp32, bf16 and int8, then prints one table of verdicts. SystolicMesh, GPNAE and ArithmeticLibrary each have their own `make regression` for their parts.
+- `make regression` runs SIENNA's tests (the pipeline, the models, packed layers, the GEMM sweep and the int8 imported layers) at every size: N = 8, 16, 32 and 64, every tile size each N allows, in fp32, bf16 and int8, then prints one table of verdicts. SystolicMesh, GPNAE and commonLib each have their own `make regression` for their parts.
 - The pipeline regression runs 32 tests in fp32, 33 in bf16 and 50 in int8 (nine of them residual layers) at every tile size. They pass on 8 × 8 to 64 × 64 meshes at every tile size, in both mesh modes at N = 8 and 16 and built back to back at every N. Each test streams several sets, and every element of every stage is checked.
 - The systolic mesh matches its bit-exact model and the true function in all three formats from 8 × 8 to 64 × 64 at every tile size, except the collapse-k 0 points listed below (SystolicMesh's `make regression`).
 - **Coverage at every N, tile size and format** (the final sweep of 2026-10-25/26, then the collapse-k 0 points it left, run on 2026-10-31/11-01): SIENNA passes 441 of its 447 points and SystolicMesh 120 of its 123; the 36 int8 `model` and `model-ck0` points added on 2026-11-04 (485 points now) all pass, run as their own `make model FMT=int8` commands; the rest were not run:
@@ -270,7 +270,7 @@ The format (fp32, bf16 or int8) is not a parameter: it is the build's define (`+
   - The fp32 performance run at T = 4 ran out of memory compiling at 16 compile jobs on a 256 GB machine (three tries); that its link would also fail is inferred from the same mesh's link failure below.
   - fp32 and bf16 `gemm-ck0`, `model-ck0` and performance at T = 2 build more code still; estimated past the same limit, they were not built.
   - Not run, SystolicMesh at N = 64 with collapse-k 0: fp32 at T = 4 (it compiled and failed at the same link), fp32 at T = 2 (left out by decision) and bf16 at T = 2 (its verilation needs more than 256 GB). So fp32 and bf16 collapse-k 0 at N = 64, T = 2, and fp32 at T = 4, are not covered at either level; int8 at T = 2 and every other format and tile size are.
-- The arithmetic models are also checked against references of their own (hand-derived corners, an integer round-to-nearest-even, float64), so a rounding bug shared by an RTL unit and its model still fails ArithmeticLibrary's and SystolicMesh's regressions.
+- The arithmetic models are also checked against references of their own (hand-derived corners, an integer round-to-nearest-even, float64), so a rounding bug shared by an RTL unit and its model still fails commonLib's and SystolicMesh's regressions.
 - Every int8 output (layers, the rescale, the residual add and the activations) is checked against the exact real-valued result: it must lie within one output step or 1% of it (for activations, the tolerance of the lane's tier: 1%, 5% or 10%), including SAME-padded convolutions with per-channel scales and input zero points, and residual blocks converted from TensorFlow Lite and ONNX-style layers. Agreement with the TensorFlow Lite interpreter is reported beside it, not gated: 447 of the 198 656 layer outputs differ from it.
 - A protocol checker on every credit link and assertions in every stage run in every simulation, and a firing assertion fails the run. Results stay identical with the output stalled at random, and with it held mid-stream until the host is blocked.
 - After every reset and every coefficient load, the testbench reads each lane's coefficient memory and compares it, field by field, with the image the host meant to write; a difference fails the run and names the word, and a regression point shows it failing on one corrupted word.

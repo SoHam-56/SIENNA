@@ -1,11 +1,11 @@
 ---
 name: sienna-rtl
-description: Working knowledge of the SIENNA SystemVerilog accelerator repo — a Float32 systolic-mesh matmul engine feeding 8 polynomial-activation lanes, then maxpool and dropout. Use this whenever touching SIENNA RTL, its testbenches, its Python regression/stimulus tooling, or its Makefiles; whenever reading SIENNA simulation logs or waveform traces; whenever a SIENNA test fails, times out, or reports mismatches; and whenever the question involves the SystolicMesh, GPNAE/TYTAN, ArithmeticLibrary, Maxpool_2D, dropout, or fwft modules. Use it even when the request sounds routine ("why is this test failing", "add a module", "bump the matrix size") — this repo has several non-obvious traps that silently produce wrong answers.
+description: Working knowledge of the SIENNA SystemVerilog accelerator repo — a Float32 systolic-mesh matmul engine feeding 8 polynomial-activation lanes, then maxpool and dropout. Use this whenever touching SIENNA RTL, its testbenches, its Python regression/stimulus tooling, or its Makefiles; whenever reading SIENNA simulation logs or waveform traces; whenever a SIENNA test fails, times out, or reports mismatches; and whenever the question involves the SystolicMesh, GPNAE/TYTAN, commonLib, Maxpool_2D, dropout, or fifo_1w1r_fwft_credit modules. Use it even when the request sounds routine ("why is this test failing", "add a module", "bump the matrix size") — this repo has several non-obvious traps that silently produce wrong answers.
 ---
 
 # SIENNA
 
-> **Names since the restructure (Batch A Stage 4, 2026-10-24).** `sienna_top` is the one top: today's pipeline body is `src/pipeline/sienna_pipe.sv`, `sienna_layer` is `sienna_sched` under `sienna_top` with `SET_PORT = 0`, `sienna_multi` is `sienna_top` with `SET_PORT = 1, COPIES > 1`. The format is the build's define (`make FMT=` gives `+define+FMT_<FMT>`): `EXP_W`, `MAN_W`, `IS_INT`, `ACC_W` and `OUT_W` are gone from SIENNA's RTL and test_config_pkg, in favour of `sienna_fmt_pkg`'s constants (`DATA_WIDTH`, `ACC_DATA_WIDTH`, `RESULT_DATA_WIDTH`, `HAS_REQUANT_EPILOGUE`, `HAS_RESIDUAL_ADD`, the latencies) and bundles (`lane_entry_t`, `requant_scale_t`, `add_params_t`). File:line references below predate it.
+> **Names since the restructure (Batch A Stage 4, 2026-10-24).** `sienna_top` is the one top: today's pipeline body is `src/pipeline/sienna_pipe.sv`, `sienna_layer` is `sienna_sched` under `sienna_top` with `SET_PORT = 0`, `sienna_multi` is `sienna_top` with `SET_PORT = 1, COPIES > 1`. The format is the build's define (`make FMT=` gives `+define+FMT_<FMT>`): `EXP_W`, `MAN_W`, `IS_INT`, `ACC_W` and `OUT_W` are gone from SIENNA's RTL and test_config_pkg, in favour of `fmt_pkg`'s constants (`DATA_WIDTH`, `ACC_DATA_WIDTH`, `RESULT_DATA_WIDTH`, `HAS_REQUANT_EPILOGUE`, `HAS_RESIDUAL_ADD`, the latencies) and bundles (`lane_entry_t`, `requant_scale_t`, `add_params_t`). File:line references below predate it.
 
 A Float32 neural-network accelerator pipeline in SystemVerilog, simulated with Verilator (primary) and VCS. One matrix flows end to end: matmul, then an activation function, then 2-D max pooling, then dropout.
 
@@ -21,7 +21,7 @@ matrix_west.mem (A) ─┐
                      ├─> SystolicMesh ══16-wide══> 16 × GPNAE lanes ──> gpnae_out_mem
 matrix_north.mem (B)─┘   (C = A×B)        (256 deep)     (activation)        (N×N buffer)
                                                                                    │
-                     out[lanes] (L9) <── dropout <── Maxpool_2D <── fwft FIFO2 <─ window
+                     out[lanes] (L9) <── dropout <── Maxpool_2D <── fifo_1w1r_fwft_credit FIFO2 <─ window
                                         (8 lanes)   (8 lanes)      (8 × 16)    dispatcher
 ```
 
@@ -124,10 +124,10 @@ make tflite FMT=int8 PYTHON=<venv>/bin/python   # model_runner.py --action tflit
 make pack FMT=int8 N=32 PYTHON=<venv>/bin/python  # packed layers vs each job alone on the layer contract (regression.py --action pack)
 make multi FMT=bf16                             # TB_sienna (copies) on sienna_top at COPIES = 2 (regression.py --action multi)
 make check-fmt check-hier                       # no RTL outside the package names a format; each define's hierarchy holds only its units
-make sm-verilator FMT=int8                      # SystolicMesh's model checks (aril-fpu, aril-narrow, model-tests), then its mesh-regression at N, TILE, COLLAPSE_K; SM_CHECKS=0 skips the checks
+make sm-verilator FMT=int8                      # SystolicMesh's model checks (lib-fpu, lib-narrow, model-tests), then its mesh-regression at N, TILE, COLLAPSE_K; SM_CHECKS=0 skips the checks
 make gpnae-verilator FMT=int8                   # GPNAE's lane gate, the lane sienna_top uses, on every input against the true function; GPNAE_TIER=1 or 2 for the 5% and 10% tiers
 make regression MODEL_DIR=<dir> PYTHON=<venv>/bin/python  # SIENNA's tests (pipeline, model, pack, gemm, tflite) at N = 8, 16, 32, 64 x every tile size x fp32, bf16, int8, one point per target (make -jN, N for the memory), then one table; SMALL=1: N = 8, 16; FMT=<f>: one format (sienna-tooling)
-make -C SystolicMesh regression SMALL=1                 # each submodule has its own (GPNAE, SystolicMesh/ArithmeticLibrary too)
+make -C SystolicMesh regression SMALL=1                 # each submodule has its own (GPNAE, SystolicMesh/commonLib too)
 make regression/bf16/N8_T2/pipeline              # one point; make regression-summary reprints the table from testbenches/results/regression
 make sim GEN_PKG=0                               # the last TB_sienna (pipeline) build on the stimulus now in testbenches/; refuses a build of other inputs, package items (but the run-time knobs) or flags
 make verilator SIM_THREADS=2                     # Verilator --threads (default nproc; SystolicMesh's 8); make -jN regression sets it per point
@@ -136,7 +136,7 @@ make verilator SIM_THREADS=2                     # Verilator --threads (default 
 SIENNA's Python is two scripts: `regression.py` (hardware sanity, every check above behind `--action`) and `scripts/model_runner.py` (the host stack: numerics, lowering, tiling, packing, the layer file, backends `RtlLayer` / `RtlSets` / `Emulator`). The `sienna-tooling` skill has their actions and the map from the deleted scripts (`pack_regression.py`, `gemm_sweep.py`, `perf_analysis.py`, `tflite_*.py`, `test_*.py`).
 
 - **`make verilator` rewrites the package and stimulus.** After `make gen-matmul` / `gen-conv`, or anything else that wrote its own, build with `GEN_PKG=0` and that package's `FMT`, `N`, `TILE`, `LANES`. `regression.py` (every action, perf included) and `model_runner.py` pass all of them to the make they run.
-- **The format is the define.** `make FMT=<f>` adds `+define+FMT_<F>` (ArithmeticLibrary's `fmt.mk`; `FMT_DEF=` builds with none, which is fp32), and only `sienna_fmt_pkg` and the arithmetic units read it. test_config_pkg carries no format. **The guard (`pkg-geometry`)** stops the build unless the package's `N`, `TILE_SIZE`, `NUM_LANES` and `COLLAPSE_K` are the build's; `regression.py --action selftest` covers it without a build.
+- **The format is the define.** `make FMT=<f>` adds `+define+FMT_<F>` (commonLib's `fmt.mk`; `FMT_DEF=` builds with none, which is fp32), and only `fmt_pkg` and the arithmetic units read it. test_config_pkg carries no format. **The guard (`pkg-geometry`)** stops the build unless the package's `N`, `TILE_SIZE`, `NUM_LANES` and `COLLAPSE_K` are the build's; `regression.py --action selftest` covers it without a build.
 - `COLLAPSE_K` must be 0 or 1, and 0 is refused for every target but `sm-verilator` and `help`: `TB_sienna (pipeline)` has no parameters, so it always builds `sienna_top`'s default, 1. A collapse-k 0 SIENNA build needs a testbench that sets `sienna_top`'s `COLLAPSE_K`; the collapse-k 0 mesh is checked by SystolicMesh's own regression.
 - **TB_sienna (pipeline) reads ten settings at run time** from `testbenches/test_knobs.mem` (activation, set count, bias, cache, accumulate passes, mixed activations, packing, training, dropout seed), written with the package by every generator; the package still holds them for the other testbenches. Without the file TB_sienna (pipeline) stops at time 0. So one build runs every pipeline test of its hardware group (sienna-tooling).
 - The tracked `testbenches/test_config_pkg.sv` is the fp32 default (`make pkg FMT=fp32 N=16 TILE=4`). Every build overwrites it, so don't commit it from a run.
@@ -184,7 +184,7 @@ Be aware the tolerance check does not measure what it claims: every testbench in
 
 **The pipeline's lanes (`gpnae`, since Batch B Stage 2) take a 3-bit control word: SELU (`001`), sigmoid (`010`), tanh (`011`), ReLU (`100`), linear (`101`), and a 2-bit accuracy tier.** ReLU and linear skip the polynomial and are exact. `sienna_pipe` latches each accepted set's activation and tier from its L0 sideband (`sienna_set_side.svh`; on the layer contract the tier is `cfg_tier_i`), so sets in flight keep their own; the degree, pieces and coefficients are data in each lane's coefficient memory, which `coef_wr_i`/`coef_addr_i`/`coef_data_i` rewrite while the lanes are idle (model_runner's `write_coef`, TB `+coef=`).
 
-**The top-level build has one `ArithmeticLibrary`.** The root `Makefile` and `src/sienna_rtl.f` compile only `SystolicMesh/ArithmeticLibrary` and only the GPNAE files the `gpnae` lanes use, and `--Wno-MODDUP` is gone, so a module defined twice stops the Verilator build (MODDUP). `GPNAE/ArithmeticLibrary` is a second checkout of the same commit, for GPNAE's standalone build: change the library in `SystolicMesh/ArithmeticLibrary`, fast-forward GPNAE's checkout from it, and bump both pointers.
+**The top-level build has one `commonLib`.** The root `Makefile` and `src/sienna_rtl.f` compile only `SystolicMesh/commonLib` and only the GPNAE files the `gpnae` lanes use, and `--Wno-MODDUP` is gone, so a module defined twice stops the Verilator build (MODDUP). `GPNAE/commonLib` is a second checkout of the same commit, for GPNAE's standalone build: change the library in `SystolicMesh/commonLib`, fast-forward GPNAE's checkout from it, and bump both pointers.
 
 **An assertion on a host-driven input samples it one cycle late.** `TB_sienna (pipeline)`, `TB_SystolicMesh`, `TB_sienna (sets)` and `TB_sienna (copies)` drive inputs right after the clock edge. Verilator's flops see the new value at that edge, but a concurrent assertion samples the value from before it, so a term combinational from such an input meets state the edge has already changed: `host_accept`-based checks never fired, and the old `a_read_outstanding` missed a read taken on the edge its result was written. Assertions that mix a host input with state therefore check registered copies taken at the edge (`sa_*` and `wcw_q`/`rd_q` in `SystolicMesh.sv`, `acc_*` in `sienna_top.sv`). `TB_sienna (layer)` and the unit benches drive 1 ns after the edge, so they are aligned either way. With `+verilator+error+limit` a firing changes neither the exit code nor the TB's counts: `regression.py`, the mesh's `regression.py` and model_runner's `RtlLayer` and `RtlSets` fail a log that holds `Assertion failed` (and SIENNA's on any `%Error`).
 
@@ -204,7 +204,7 @@ Be aware the tolerance check does not measure what it claims: every testbench in
 
 ## Milestone tags
 
-Each repo tags its own milestones: the name says what that version contains, the number counts that repo's milestones, and the tag message gives the date and a one-line description. SIENNA and SystolicMesh share names because every SIENNA milestone so far was also a mesh change (SystolicMesh is tagged at the commit SIENNA pins); GPNAE has its own; ArithmeticLibrary is a library and is not tagged. SIENNA's submodule pointers record which GPNAE and ArithmeticLibrary commit each SIENNA tag used.
+Each repo tags its own milestones: the name says what that version contains, the number counts that repo's milestones, and the tag message gives the date and a one-line description. SIENNA and SystolicMesh share names because every SIENNA milestone so far was also a mesh change (SystolicMesh is tagged at the commit SIENNA pins); GPNAE has its own; commonLib is a library and is not tagged. SIENNA's submodule pointers record which GPNAE and commonLib commit each SIENNA tag used.
 
 | Repo | Tag | Commit | Date | What it contains | Was |
 |---|---|---|---|---|---|
@@ -228,7 +228,7 @@ Ports are suffixed `_i` / `_o`; the reset is `rstn_i`, active low and asynchrono
 
 FSM states are `typedef enum logic [n:0]` with a `current_state`/`next_state` pair: a combinational block computes `next_state`, a sequential block registers it. Follow that shape.
 
-`timescale` is `1ns / 100ps` nearly everywhere (`src/fifo/fwft.sv`, `src/dropout/dropout.sv` and `src/pool/Maxpool_2D.sv` use `1ns / 1ps`). The testbench clock is 10 ns.
+`timescale` is `1ns / 100ps` nearly everywhere (`SystolicMesh/commonLib/Memory/src/fifo/fifo_1w1r_fwft_credit.sv`, `src/dropout/dropout.sv` and `src/pool/Maxpool_2D.sv` use `1ns / 1ps`). The testbench clock is 10 ns.
 
 Adding a design file means adding it to the appropriate `*_FILES` list in the root `Makefile` — there is no glob. `make check-files` verifies the list.
 

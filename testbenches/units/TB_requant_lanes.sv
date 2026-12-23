@@ -2,7 +2,7 @@
 
 // requant_lanes on rq_lanes.mem: per-lane zp/min/max; sets 1, 2, 5 packed (lane k reads channel k % N); REQUANT_LATENCY latency; outputs to rq_lanes_out.mem for the true-function gate.
 module TB_requant_lanes;
-  localparam int N = 16, NUM_LANES = 32, PER_LANE = N * N / NUM_LANES, REQ_LAT = sienna_fmt_pkg::REQUANT_LATENCY;
+  localparam int N = 16, NUM_LANES = 32, PER_LANE = N * N / NUM_LANES, REQ_LAT = fmt_pkg::REQUANT_LATENCY;
   logic clk_i = 0, rstn_i = 0, clear_i = 1, valid_i = 0, valid_o;
   logic [NUM_LANES-1:0][31:0] acc_i = '0;
   logic [N-1:0][23:0] mult_i = '0;
@@ -12,12 +12,12 @@ module TB_requant_lanes;
   logic [NUM_LANES-1:0][7:0] result_o;
   always #5 clk_i = ~clk_i;
 
-  if (!(sienna_fmt_pkg::HAS_REQUANT_EPILOGUE)) begin : G_BAD_FORMAT  // the bench's vectors are int8 words
-    $fatal(1, "TB_requant_lanes: build with FMT=int8 (+define+FMT_INT8), not %s", sienna_fmt_pkg::FORMAT_NAME);
+  if (!(fmt_pkg::HAS_REQUANT_EPILOGUE)) begin : G_BAD_FORMAT  // the bench's vectors are int8 words
+    $fatal(1, "TB_requant_lanes: build with FMT=int8 (+define+FMT_INT8), not %s", fmt_pkg::FORMAT_NAME);
   end
   // The raw words in the package's bundles: a channel's scale, a lane's entry (its lane words zero).
-  sienna_fmt_pkg::requant_scale_t [N-1:0] scale_i;
-  sienna_fmt_pkg::lane_entry_t [NUM_LANES-1:0] entry_i;
+  fmt_pkg::requant_scale_t [N-1:0] scale_i;
+  fmt_pkg::lane_entry_t [NUM_LANES-1:0] entry_i;
   for (genvar c = 0; c < N; c++) begin : G_SCALE
     assign scale_i[c] = '{mantissa: mult_i[c], shift: shift_i[c]};
   end

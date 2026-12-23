@@ -28,7 +28,7 @@ module pool_stream #(
     parameter int STRIDE_ROWS = 2,
     parameter int STRIDE_COLS = 2,
     parameter int PADDING     = 0,
-    parameter int DATA_WIDTH  = sienna_fmt_pkg::DATA_WIDTH,
+    parameter int DATA_WIDTH  = fmt_pkg::DATA_WIDTH,
     parameter int QD          = 8,  // each internal queue's entries
     parameter int PER         = N * N / NUM_LANES,
     parameter int LAW         = (PER > 1) ? $clog2(PER) : 1
@@ -115,7 +115,7 @@ module pool_stream #(
   endfunction
   // The earlier operand wins a tie (the reference's strict greater, in raster order).
   function automatic logic [DATA_WIDTH-1:0] fold(input logic [DATA_WIDTH-1:0] early, input logic [DATA_WIDTH-1:0] late);
-    return sienna_fmt_pkg::fmt_greater_than(late, early) ? late : early;
+    return fmt_pkg::fmt_greater_than(late, early) ? late : early;
   endfunction
 
   // ── per-lane constants, as constant functions with no calls inside (DC ELAB-425) ──
@@ -412,7 +412,7 @@ module pool_stream #(
     logic [DATA_WIDTH-1:0] rb_q;
     logic                  rb_re;
     assign cq_pop = cq_v;  // one write a cycle
-    mem_array #(.DEPTH(MAXM), .WIDTH(DATA_WIDTH), .NW(1), .NR(1), .SYNC_READ(1'b1)) RB (
+    ram_mwnr #(.DEPTH(MAXM), .WIDTH(DATA_WIDTH), .NW(1), .NR(1), .SYNC_READ(1'b1)) RB (
         .clk_i(clk_i), .we_i(cq_v), .waddr_i(cq_h[MW+DATA_WIDTH-1:DATA_WIDTH]), .wmask_i(1'b1), .wdata_i(cq_h[DATA_WIDTH-1:0]),
         .re_i(rb_re), .raddr_i(eptr[MW-1:0]), .rdata_o(rb_q));
     // The emitter: read rank eptr once it is written (and not being written now), present it, step on when taken.

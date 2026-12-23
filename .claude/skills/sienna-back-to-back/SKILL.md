@@ -3,7 +3,7 @@ name: sienna-back-to-back
 description: Use when making SIENNA process back-to-back or streamed matrix sets - pipelining stages, overlapping the systolic mesh with activation, re-arming control state after a matmul, or debugging a second set that hangs, returns stale results, or reports completion without computing.
 ---
 
-> **Names since the restructure (Batch A Stage 4, 2026-10-24).** `sienna_top` is the one top: today's pipeline body is `src/pipeline/sienna_pipe.sv`, `sienna_layer` is `sienna_sched` under `sienna_top` with `SET_PORT = 0`, `sienna_multi` is `sienna_top` with `SET_PORT = 1, COPIES > 1`. The format is the build's define (`make FMT=` gives `+define+FMT_<FMT>`): `EXP_W`, `MAN_W`, `IS_INT`, `ACC_W` and `OUT_W` are gone from SIENNA's RTL and test_config_pkg, in favour of `sienna_fmt_pkg`'s constants (`DATA_WIDTH`, `ACC_DATA_WIDTH`, `RESULT_DATA_WIDTH`, `HAS_REQUANT_EPILOGUE`, `HAS_RESIDUAL_ADD`, the latencies) and bundles (`lane_entry_t`, `requant_scale_t`, `add_params_t`). File:line references below predate it.
+> **Names since the restructure (Batch A Stage 4, 2026-10-24).** `sienna_top` is the one top: today's pipeline body is `src/pipeline/sienna_pipe.sv`, `sienna_layer` is `sienna_sched` under `sienna_top` with `SET_PORT = 0`, `sienna_multi` is `sienna_top` with `SET_PORT = 1, COPIES > 1`. The format is the build's define (`make FMT=` gives `+define+FMT_<FMT>`): `EXP_W`, `MAN_W`, `IS_INT`, `ACC_W` and `OUT_W` are gone from SIENNA's RTL and test_config_pkg, in favour of `fmt_pkg`'s constants (`DATA_WIDTH`, `ACC_DATA_WIDTH`, `RESULT_DATA_WIDTH`, `HAS_REQUANT_EPILOGUE`, `HAS_RESIDUAL_ADD`, the latencies) and bundles (`lane_entry_t`, `requant_scale_t`, `add_params_t`). File:line references below predate it.
 
 # SIENNA back-to-back sets
 
@@ -225,7 +225,7 @@ set, so results emerge in issue order by construction. No reorder buffer.
 
 ### Module boundaries as built (credit links, SIENNA branch `credits` at 39db74d, 2026-10-07)
 
-Every module boundary is now one credit link (`credit_link_if`, from ArithmeticLibrary `src/credit`); no boundary uses ready/valid or valid-only handshakes any more.
+Every module boundary is now one credit link (`credit_link_if`, from commonLib `src/credit`); no boundary uses ready/valid or valid-only handshakes any more.
 What still travels without its own credit: the row, cache-write and bias buses and `sienna_layer`'s int8 epilogue words, which ride beside a put that holds the credit, and `requant_lanes`' fixed-latency valid pipe inside the activation stage, which cannot stall.
 The consumer owns the buffer and grants one credit per free slot (after reset its slot count, sent as ordinary credits); the producer puts only while it holds a credit.
 The full contract, the deviations from the design and the measured cost are in the `sienna-credits` skill, section "As built".
@@ -238,10 +238,10 @@ Entry admission is still `SETS_IN_FLIGHT` (15), but it now lives inside L0: the 
 | L1 | `sienna_top` -> SystolicMesh | one put per set (the start), `data` = `{wc_last, tile, cached, pack_shift, bias_valid, accumulate}`; credit back on `bcast_release` | 2 staging banks | yes |
 | L2 | weight-cache writer -> SystolicMesh (x2 regions) | one put opens a fill; the region's credit returns when the fill's last set (marked `wc_last`) is broadcast | 1 per region | yes |
 | L3 | SystolicMesh -> activation stage | the mesh pushes a result as PER_LANE wide beats `{packed, last, first, one word per lane}`; the stage grants a set's PER_LANE beats at once from G_IDLE | PER_LANE beats (8 at N 16, 32 lanes) | yes |
-| L4 | activation stage -> GPNAE lane (per lane) | one word per put, `last` rides every set's final put; a lane's FIFO may hold several sets, one barrel group takes up to K / PER_LANE whole ones (gpnae set mode, #3a-1) | 32 (the lane's `lane_fifo`) | yes |
+| L4 | activation stage -> GPNAE lane (per lane) | one word per put, `last` rides every set's final put; a lane's FIFO may hold several sets, one barrel group takes up to K / PER_LANE whole ones (gpnae set mode, #3a-1) | 32 (the lane's `fifo_1w1r_rdlat2_peek`) | yes |
 | L5 | GPNAE lane -> collector (per lane) | one result per put; a lane starts a barrel group of K only with K credits | 16 (`LANE_OUT_SLOTS`), credit the cycle after the bank write | yes |
 | L6 | activation stage -> pooling stage (inside `sienna_top`) | put on `bank_done`, `data` = the bank; credit on `p_release` | `ACT_BANKS` activation banks | yes |
-| L7 | dispatcher -> FIFO2 (`fwft`, per lane) | one word per put; overwrite-on-full removed | 16 | yes |
+| L7 | dispatcher -> FIFO2 (`fifo_1w1r_fwft_credit`, per lane) | one word per put; overwrite-on-full removed | 16 | yes |
 | L8 | FIFO2 -> `Maxpool_2D` -> `dropout` (per lane) | maxpool grants a window's 4 element credits at once, only with an output credit reserved; dropout passes the output credits through | one window per reserved output credit, up to 2 ahead | yes |
 | L9 | `sienna_top` -> downstream (per lane) | one word per put | advertised by the downstream consumer (TBs: `+out_slots`, default 64) | yes: a consumer can now stall SIENNA |
 | L10 | host -> `sienna_layer` A and W row streams | one row per put; a set's N A rows (and N B rows if uncached) granted at once per L0 credit held | N rows per set, one set granted ahead | yes |

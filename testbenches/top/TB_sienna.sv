@@ -57,10 +57,10 @@ module TB_sienna #(
     // LINK_STAGES: register stages on sienna_top's links; FAULT 1: a put with no credit and no rows, 3: a host link one bit wide.
     // FAULT (TB_sienna's parameter): also 6: 8 L5 slots per lane (a_l5_starved); 7: output links one bit wider; 8: a put on the unused A row link (a_idle_contract)
     // FAULT 9: the reset image's word 7 flipped after it is read, so the coefficient-image check must fail
-    // The build's format, from the define through sienna_fmt_pkg; EXP_W, MAN_W and IS_INT only decode words; protocol keys on the package's HAS_ flags.
-    localparam int DATA_WIDTH = sienna_fmt_pkg::DATA_WIDTH, ACC_DATA_WIDTH = sienna_fmt_pkg::ACC_DATA_WIDTH;
-    localparam int RESULT_DATA_WIDTH = sienna_fmt_pkg::RESULT_DATA_WIDTH;
-    localparam int EXP_W = sienna_fmt_pkg::EXPONENT_WIDTH, MAN_W = sienna_fmt_pkg::MANTISSA_WIDTH, IS_INT = (sienna_fmt_pkg::EXPONENT_WIDTH == 0);
+    // The build's format, from the define through fmt_pkg; EXP_W, MAN_W and IS_INT only decode words; protocol keys on the package's HAS_ flags.
+    localparam int DATA_WIDTH = fmt_pkg::DATA_WIDTH, ACC_DATA_WIDTH = fmt_pkg::ACC_DATA_WIDTH;
+    localparam int RESULT_DATA_WIDTH = fmt_pkg::RESULT_DATA_WIDTH;
+    localparam int EXP_W = fmt_pkg::EXPONENT_WIDTH, MAN_W = fmt_pkg::MANTISSA_WIDTH, IS_INT = (fmt_pkg::EXPONENT_WIDTH == 0);
 
     // ── Localparams from generated SV package ─────────────────────────────
     localparam string WEST_INPUT_FILE = "matrix_west.mem";
@@ -1190,8 +1190,8 @@ module TB_sienna #(
       bias_i = '0;
       if (bias_valid_i) begin
         read_word_file($sformatf("bias_%0d.mem", k), q);
-        for (int c = 0; c < N; c++) bias_i[c] = !(sienna_fmt_pkg::BIAS_DATA_WIDTH == sienna_fmt_pkg::DATA_WIDTH) ? ACC_DATA_WIDTH'(q[c]) : (ACC_DATA_WIDTH'(q[c]) << (ACC_DATA_WIDTH - DATA_WIDTH));
-        for (int c = 0; c < N; c++) bias_want[c] = !(sienna_fmt_pkg::BIAS_DATA_WIDTH == sienna_fmt_pkg::DATA_WIDTH) ? q[c] : ACC_DATA_WIDTH'(q[c][DATA_WIDTH-1:0]) << (ACC_DATA_WIDTH - DATA_WIDTH);
+        for (int c = 0; c < N; c++) bias_i[c] = !(fmt_pkg::BIAS_DATA_WIDTH == fmt_pkg::DATA_WIDTH) ? ACC_DATA_WIDTH'(q[c]) : (ACC_DATA_WIDTH'(q[c]) << (ACC_DATA_WIDTH - DATA_WIDTH));
+        for (int c = 0; c < N; c++) bias_want[c] = !(fmt_pkg::BIAS_DATA_WIDTH == fmt_pkg::DATA_WIDTH) ? q[c] : ACC_DATA_WIDTH'(q[c][DATA_WIDTH-1:0]) << (ACC_DATA_WIDTH - DATA_WIDTH);
       end
     endtask
 
@@ -2138,10 +2138,10 @@ module TB_sienna #(
     // is high, the first run's results go to out_first and the layer runs again into +out. +coef_busy=<file>: its "aaa dddddddd" writes, one a cycle from 40 cycles into the stream; the interlock must
     // refuse every one.
     // LINK_STAGES (TB_sienna's parameter): sienna_top's register stages on L0, L1, L3 and L9
-    // The build's format, from the define through sienna_fmt_pkg; EXP_W, MAN_W and IS_INT only decode words; protocol keys on the package's HAS_ flags.
-    localparam int DATA_WIDTH = sienna_fmt_pkg::DATA_WIDTH, ACC_DATA_WIDTH = sienna_fmt_pkg::ACC_DATA_WIDTH;
-    localparam int RESULT_DATA_WIDTH = sienna_fmt_pkg::RESULT_DATA_WIDTH;
-    localparam int EXP_W = sienna_fmt_pkg::EXPONENT_WIDTH, MAN_W = sienna_fmt_pkg::MANTISSA_WIDTH, IS_INT = (sienna_fmt_pkg::EXPONENT_WIDTH == 0);
+    // The build's format, from the define through fmt_pkg; EXP_W, MAN_W and IS_INT only decode words; protocol keys on the package's HAS_ flags.
+    localparam int DATA_WIDTH = fmt_pkg::DATA_WIDTH, ACC_DATA_WIDTH = fmt_pkg::ACC_DATA_WIDTH;
+    localparam int RESULT_DATA_WIDTH = fmt_pkg::RESULT_DATA_WIDTH;
+    localparam int EXP_W = fmt_pkg::EXPONENT_WIDTH, MAN_W = fmt_pkg::MANTISSA_WIDTH, IS_INT = (fmt_pkg::EXPONENT_WIDTH == 0);
     localparam int PACK_ENTRIES = 8, WC_TILES = 128;
     `include "sienna_set_side.svh"
     `include "tb_side_pack.svh"
@@ -2303,13 +2303,13 @@ module TB_sienna #(
         .cfg_pack_shift_i(cfg_pack_shift_i),
         .cfg_pack_map_i  (cfg_pack_map_i),
         .cfg_pack_act_i  (cfg_pack_act_i),
-        .cfg_pack_lane_i (sienna_fmt_pkg::HAS_REQUANT_EPILOGUE ? ((PACK_ENTRIES - 1) * ENTRY_BITS)'(pack_raw) : '0),
+        .cfg_pack_lane_i (fmt_pkg::HAS_REQUANT_EPILOGUE ? ((PACK_ENTRIES - 1) * ENTRY_BITS)'(pack_raw) : '0),
         .busy_o          (busy_o),
         .done_o          (done_o),
         .a_rows          (a_lnk),
         .w_rows          (w_lnk),
         .w_bias_i        (w_bias_i),
-        .w_req_scale_i   (sienna_fmt_pkg::HAS_REQUANT_EPILOGUE ? (N * SCALE_BITS)'(w_req_raw) : '0),
+        .w_req_scale_i   (fmt_pkg::HAS_REQUANT_EPILOGUE ? (N * SCALE_BITS)'(w_req_raw) : '0),
         .set_done_o      (set_done_o),
         // The set contract, unused at SET_PORT = 0: tied off
         .host                (idle_host),
@@ -2346,11 +2346,11 @@ module TB_sienna #(
     longint first_hold = -1;  // cycles from t0 to the first hold set's last beat into hold_mem
     always @(posedge clk_i)
       if (meas_clr) first_hold <= -1;
-      else if (sienna_fmt_pkg::HAS_RESIDUAL_ADD && streaming && dut.G_LAYER.pipe.hold_done && first_hold < 0) first_hold <= cycle - t0;
+      else if (fmt_pkg::HAS_RESIDUAL_ADD && streaming && dut.G_LAYER.pipe.hold_done && first_hold < 0) first_hold <= cycle - t0;
     longint first_free = -1;  // cycles from t0 to the first cycle after first_hold with hold_mem read out: the first hold window has closed
     always @(posedge clk_i)
       if (meas_clr) first_free <= -1;
-      else if (sienna_fmt_pkg::HAS_RESIDUAL_ADD && streaming && first_hold >= 0 && first_free < 0 && !dut.G_LAYER.pipe.hm_any) first_free <= cycle - t0;
+      else if (fmt_pkg::HAS_RESIDUAL_ADD && streaming && first_hold >= 0 && first_free < 0 && !dut.G_LAYER.pipe.hm_any) first_free <= cycle - t0;
     int hb_wr = 0, hb_rd = 0;  // this pass's hold beats written into and read from hold_mem
     always @(posedge clk_i)
       if (meas_clr) {hb_wr, hb_rd} <= '0;
@@ -2398,7 +2398,7 @@ module TB_sienna #(
           h_i.delete();
           a_q1.delete();
           a_q2.delete();
-        end else if (sienna_fmt_pkg::HAS_REQUANT_EPILOGUE && dump_fd != 0) begin
+        end else if (fmt_pkg::HAS_REQUANT_EPILOGUE && dump_fd != 0) begin
           if (sd_hacc) tr_k[int'(sd_hid)] = put_seq++;
           if (sd_gacc) beat[int'(sd_gnid)] = 0;
           if (sd_rd) begin  // a beat leaves the mesh into requantize
@@ -2493,7 +2493,7 @@ module TB_sienna #(
     int ei = 0;
     always @(posedge clk_i)
       if (!rstn_i || restream) ei <= 0;
-      else if (sienna_fmt_pkg::HAS_REQUANT_EPILOGUE && dut.G_LAYER.sched.wl_take_bias) ei <= ei + 1;
+      else if (fmt_pkg::HAS_REQUANT_EPILOGUE && dut.G_LAYER.sched.wl_take_bias) ei <= ei + 1;
 
     // Output of any kind while the mid-stream reset's home check watches is stray.
     bit mid_check = 0;
@@ -2682,7 +2682,7 @@ module TB_sienna #(
         $finish;
       end
       {qzp, qmin, qmax, qmx, qshx, qmout, qshout, qzout} = '0;  // fp32 and bf16 keep every int8 input at 0
-      if (sienna_fmt_pkg::HAS_REQUANT_EPILOGUE) begin
+      if (fmt_pkg::HAS_REQUANT_EPILOGUE) begin
         rc = $fscanf(fin, "%s %d %d %d %d %d %d %d %d", kind, qzp, qmin, qmax, qmx, qshx, qmout, qshout, qzout);
         if (rc != 9 || kind != "Q") begin
           $display("[FATAL] %s: an int8 layer file needs its Q line", layer_f);
@@ -2690,7 +2690,7 @@ module TB_sienna #(
         end
       end
       {azp2, am1, am2, ash, azpo, aamin, aamax} = '0;
-      if (sienna_fmt_pkg::HAS_RESIDUAL_ADD && res != 0) begin
+      if (fmt_pkg::HAS_RESIDUAL_ADD && res != 0) begin
         rc = $fscanf(fin, "%s %d %d %d %d %d %d %d", kind, azp2, am1, am2, ash, azpo, aamin, aamax);
         if (rc != 8 || kind != "A") begin
           $display("[FATAL] %s: an int8 residual layer file needs its A line", layer_f);
@@ -2734,13 +2734,13 @@ module TB_sienna #(
         if (i < na * N) a_rows.push_back(v);
         else w_rows.push_back(v);
       end
-      ne = sienna_fmt_pkg::HAS_REQUANT_EPILOGUE ? (n + N - 1) / N : 0;  // one epilogue per column block
+      ne = fmt_pkg::HAS_REQUANT_EPILOGUE ? (n + N - 1) / N : 0;  // one epilogue per column block
       for (int i = 0; i < ne * 3 * N; i++) begin
         rc = $fscanf(fin, "%h", w32);
         ep.push_back(w32);
       end
       $fclose(fin);
-      if (sienna_fmt_pkg::HAS_REQUANT_EPILOGUE && $value$plusargs("dump=%s", dump_f)) begin
+      if (fmt_pkg::HAS_REQUANT_EPILOGUE && $value$plusargs("dump=%s", dump_f)) begin
         dump_fd = $fopen(dump_f, "w");
         if (dump_fd == 0) $fatal(1, "TB_sienna layer: cannot open %s", dump_f);
       end
@@ -2847,7 +2847,7 @@ module TB_sienna #(
           end
           $display("  [Reset] mid-stream, %0d cycles into the layer: %0d/%0d A rows, %0d/%0d W rows, %0d sets done, A %0d and W %0d credits held",
                    cycle - t0, ai, na, wi, nw, bounds.size(), a_cnt, w_cnt);
-          if (sienna_fmt_pkg::HAS_RESIDUAL_ADD)
+          if (fmt_pkg::HAS_RESIDUAL_ADD)
             $display("[RES] reset %0d cycles into the layer, %0s the hold window, %0d of %0d hold beats unread", cycle - t0,
                      dut.G_LAYER.pipe.hm_any ? "inside" : "outside", hb_wr - hb_rd, PER_LANE);
           if (hold_check != 0 && !dut.G_LAYER.pipe.hm_any) begin
@@ -2945,10 +2945,10 @@ module TB_sienna #(
     // +out_slots=S (1..64) L9 slots per lane and +out_stall_pct=P random output stalls (-DTB_OUT_STALL_PCT sets the default); +fault_put puts with no credit once.
     // +tier=T: every set's lane tier; +coef=<file>: "aaa dddddddd" (hex address, data) lines written through the lanes' load path after reset.
     // +coef_busy=<file>: those writes, one a cycle from 40 cycles after the first set's start, while sets stream; the interlock must refuse every one.
-    // The build's format, from the define through sienna_fmt_pkg; EXP_W, MAN_W and IS_INT only decode words; protocol keys on the package's HAS_ flags.
-    localparam int DATA_WIDTH = sienna_fmt_pkg::DATA_WIDTH, ACC_DATA_WIDTH = sienna_fmt_pkg::ACC_DATA_WIDTH;
-    localparam int RESULT_DATA_WIDTH = sienna_fmt_pkg::RESULT_DATA_WIDTH;
-    localparam int EXP_W = sienna_fmt_pkg::EXPONENT_WIDTH, MAN_W = sienna_fmt_pkg::MANTISSA_WIDTH, IS_INT = (sienna_fmt_pkg::EXPONENT_WIDTH == 0);
+    // The build's format, from the define through fmt_pkg; EXP_W, MAN_W and IS_INT only decode words; protocol keys on the package's HAS_ flags.
+    localparam int DATA_WIDTH = fmt_pkg::DATA_WIDTH, ACC_DATA_WIDTH = fmt_pkg::ACC_DATA_WIDTH;
+    localparam int RESULT_DATA_WIDTH = fmt_pkg::RESULT_DATA_WIDTH;
+    localparam int EXP_W = fmt_pkg::EXPONENT_WIDTH, MAN_W = fmt_pkg::MANTISSA_WIDTH, IS_INT = (fmt_pkg::EXPONENT_WIDTH == 0);
 
     localparam ADDR_LINES = $clog2(FIFO_DEPTH);
     localparam int STALL_CYCLES = 50_000;  // this long with no completion is a hang
@@ -3404,9 +3404,9 @@ module TB_sienna #(
         if (has_bias != 0)
           for (int c = 0; c < N; c++) begin
             rc = $fscanf(fin, "%h", w32);
-            bias_i[c] = !(sienna_fmt_pkg::BIAS_DATA_WIDTH == sienna_fmt_pkg::DATA_WIDTH) ? ACC_DATA_WIDTH'(w32) : (ACC_DATA_WIDTH'(w32) << (ACC_DATA_WIDTH - DATA_WIDTH));
+            bias_i[c] = !(fmt_pkg::BIAS_DATA_WIDTH == fmt_pkg::DATA_WIDTH) ? ACC_DATA_WIDTH'(w32) : (ACC_DATA_WIDTH'(w32) << (ACC_DATA_WIDTH - DATA_WIDTH));
           end
-        if (sienna_fmt_pkg::HAS_REQUANT_EPILOGUE) begin  // int8: the set's requantize and GPNAE words, laid out as requant_<k>.mem
+        if (fmt_pkg::HAS_REQUANT_EPILOGUE) begin  // int8: the set's requantize and GPNAE words, laid out as requant_<k>.mem
           logic [31:0] q[$];
           q.delete();  // a static block: the queue would otherwise keep the previous set's words
           for (int i = 0; i < 8 + 2 * N; i++) begin
@@ -3502,10 +3502,10 @@ module TB_sienna #(
     // +mid_reset=C: a cut pass (cached: region 0's fill whole, region 1's opened with one set) is reset C cycles after it starts, once copy 0 holds a staging credit;
     // every count must come home with no stray output before the stream runs. -DTB_STALE_HOME keeps copy 0's staging count through that reset.
     // LINK_STAGES (TB_sienna's parameter): each copy's register stages on L0, L1, L3 and L9
-    // The build's format, from the define through sienna_fmt_pkg; EXP_W, MAN_W and IS_INT only decode words; protocol keys on the package's HAS_ flags.
-    localparam int DATA_WIDTH = sienna_fmt_pkg::DATA_WIDTH, ACC_DATA_WIDTH = sienna_fmt_pkg::ACC_DATA_WIDTH;
-    localparam int RESULT_DATA_WIDTH = sienna_fmt_pkg::RESULT_DATA_WIDTH;
-    localparam int EXP_W = sienna_fmt_pkg::EXPONENT_WIDTH, MAN_W = sienna_fmt_pkg::MANTISSA_WIDTH, IS_INT = (sienna_fmt_pkg::EXPONENT_WIDTH == 0);
+    // The build's format, from the define through fmt_pkg; EXP_W, MAN_W and IS_INT only decode words; protocol keys on the package's HAS_ flags.
+    localparam int DATA_WIDTH = fmt_pkg::DATA_WIDTH, ACC_DATA_WIDTH = fmt_pkg::ACC_DATA_WIDTH;
+    localparam int RESULT_DATA_WIDTH = fmt_pkg::RESULT_DATA_WIDTH;
+    localparam int EXP_W = fmt_pkg::EXPONENT_WIDTH, MAN_W = fmt_pkg::MANTISSA_WIDTH, IS_INT = (fmt_pkg::EXPONENT_WIDTH == 0);
     localparam ADDR_LINES = $clog2(FIFO_DEPTH);
     localparam int TIMEOUT_CYCLES = 400_000;
     localparam int WAIT_CYCLES = 20_000;  // a credit this long in coming is a hang
@@ -3816,7 +3816,7 @@ module TB_sienna #(
       if (HAS_BIAS != 0) begin  // this TB streams no accumulate groups: every set carries its own bias
         logic [31:0] bw[$];
         read_word_file($sformatf("bias_%0d.mem", k), bw);
-        for (int j = 0; j < N; j++) bias_i[j] = !(sienna_fmt_pkg::BIAS_DATA_WIDTH == sienna_fmt_pkg::DATA_WIDTH) ? ACC_DATA_WIDTH'(bw[j]) : (ACC_DATA_WIDTH'(bw[j]) << (ACC_DATA_WIDTH - DATA_WIDTH));
+        for (int j = 0; j < N; j++) bias_i[j] = !(fmt_pkg::BIAS_DATA_WIDTH == fmt_pkg::DATA_WIDTH) ? ACC_DATA_WIDTH'(bw[j]) : (ACC_DATA_WIDTH'(bw[j]) << (ACC_DATA_WIDTH - DATA_WIDTH));
       end
       apply_requant(k);
       side               = '0;

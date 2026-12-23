@@ -1,7 +1,7 @@
 `timescale 1ns / 1ps
 
 module Maxpool_2D #(
-    parameter     DATA_WIDTH  = sienna_fmt_pkg::DATA_WIDTH,  // the build's words; the compare and the floor are the define's
+    parameter     DATA_WIDTH  = fmt_pkg::DATA_WIDTH,  // the build's words; the compare and the floor are the define's
     parameter     IN_ROWS     = 5,
     parameter     IN_COLS     = 5,
     parameter     SEG_ROWS    = 2,
@@ -27,7 +27,7 @@ module Maxpool_2D #(
                                              ((IN_COLS - SEG_COLS) / STRIDE_COLS) + 1;
   localparam int OUT_SIZE = OUT_ROWS * OUT_COLS;
   localparam int IN_SIZE = IN_ROWS * IN_COLS;
-  localparam logic [DATA_WIDTH-1:0] FLOOR = sienna_fmt_pkg::LOWEST_VALUE;  // the format's lowest value: -infinity in floats, -128 in int8
+  localparam logic [DATA_WIDTH-1:0] FLOOR = fmt_pkg::LOWEST_VALUE;  // the format's lowest value: -infinity in floats, -128 in int8
   localparam bit SINGLE_SEG = (OUT_SIZE == 1);
   localparam int OCW = $clog2(OUT_MAX + 1);
 
@@ -41,7 +41,7 @@ module Maxpool_2D #(
 
   // a > b in the build's format: the package's compare (floats sign-magnitude with +0 equal to -0, int8 signed codes)
   function automatic logic is_greater(input logic [DATA_WIDTH-1:0] a, input logic [DATA_WIDTH-1:0] b);
-    return sienna_fmt_pkg::fmt_greater_than(a, b);
+    return fmt_pkg::fmt_greater_than(a, b);
   endfunction
 
   // Links: elements arrive on in, results leave on out; an input is granted only with output credits reserved for all its results.
@@ -63,8 +63,8 @@ module Maxpool_2D #(
   logic [$clog2(OUT_ROWS+1)-1:0] out_r;
   logic [$clog2(OUT_COLS+1)-1:0] out_c;
 
-  if (DATA_WIDTH != sienna_fmt_pkg::DATA_WIDTH) begin : G_BAD_DATA_WIDTH  // the package's compare and floor are at its width
-    $fatal(1, "Maxpool_2D: DATA_WIDTH %0d, but the build's words are %0d bits", DATA_WIDTH, sienna_fmt_pkg::DATA_WIDTH);
+  if (DATA_WIDTH != fmt_pkg::DATA_WIDTH) begin : G_BAD_DATA_WIDTH  // the package's compare and floor are at its width
+    $fatal(1, "Maxpool_2D: DATA_WIDTH %0d, but the build's words are %0d bits", DATA_WIDTH, fmt_pkg::DATA_WIDTH);
   end
   if (OUT_MAX < OUT_SIZE || AHEAD < 1) begin : G_BAD_OUT_MAX
     $fatal(1, "Maxpool_2D: OUT_MAX %0d is below the %0d results of one input (or AHEAD %0d < 1), so no input could be granted", OUT_MAX,

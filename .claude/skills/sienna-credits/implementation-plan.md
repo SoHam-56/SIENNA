@@ -4,7 +4,7 @@
 
 **Goal:** every SIENNA module boundary uses one credit link (`credit_link_if`), with today's buffers kept, outputs identical, and latency / throughput / GFLOPS / TOPS measured before and after.
 
-**Architecture:** shared interface, producer counter, register stage and checker in ArithmeticLibrary `Common/src` (new files only). Then, innermost first: GPNAE lanes (L4/L5), SystolicMesh (L1/L2/L3), SIENNA top (L0, L3 consumer, L6), SIENNA lanes / pooling / maxpool / dropout / output (L4-L9), layer engine and wrappers (L10). Each repo works on branch `credits`.
+**Architecture:** shared interface, producer counter, register stage and checker in commonLib `Common/src` (new files only). Then, innermost first: GPNAE lanes (L4/L5), SystolicMesh (L1/L2/L3), SIENNA top (L0, L3 consumer, L6), SIENNA lanes / pooling / maxpool / dropout / output (L4-L9), layer engine and wrappers (L10). Each repo works on branch `credits`.
 
 **Tech Stack:** SystemVerilog interfaces, Verilator 5.035 (`--binary --timing --assert`), Python 3 regressions, slurm farm.
 
@@ -12,8 +12,8 @@
 
 ## Global Constraints
 
-- The shared files live in ArithmeticLibrary `Common/src` (Soham, 2026-10-07: "keep it in AriL, we can rename AriL repo later"); nothing existing in AriL changes. AriL's arithmetic units get no credits.
-- Branch `credits` in ArithmeticLibrary, GPNAE, SystolicMesh, SIENNA. Innermost repo commits first; a parent bumps a submodule only in the task that adapts to it, so every commit builds.
+- The shared files live in commonLib `Common/src` (Soham, 2026-10-07: "keep it in library, we can rename library repo later"); nothing existing in library changes. the library's arithmetic units get no credits.
+- Branch `credits` in commonLib, GPNAE, SystolicMesh, SIENNA. Innermost repo commits first; a parent bumps a submodule only in the task that adapts to it, so every commit builds.
 - Credit semantics exactly as the spec: the consumer grants (after reset it advertises its slot count as ordinary credit returns), the producer spends one credit per put, credits travel consumer to producer only, `credit` is a count `CRW` bits wide.
 - Ports are `credit_link_if` modports (`producer`, `consumer`, `monitor`). No new ready/valid pairs.
 - `gpnae.sv` (the published Taylor lane) is not changed. GPNAE math (coefficients, term counts, ranges) is not changed.
@@ -37,14 +37,14 @@
 
 **Files:** none in git. Create `$J/cr_msgs/cr_launch.sh` (outside git; `J=/proj/work/spramanik/sienna_jobs`).
 
-- [ ] Create branch `credits` from `main` in ArithmeticLibrary (`SystolicMesh/ArithmeticLibrary` and `GPNAE/ArithmeticLibrary` are two checkouts of one repo: create it in one, fetch in the other), GPNAE, SystolicMesh, SIENNA. Check each is at its current `main`.
+- [ ] Create branch `credits` from `main` in commonLib (`SystolicMesh/commonLib` and `GPNAE/commonLib` are two checkouts of one repo: create it in one, fetch in the other), GPNAE, SystolicMesh, SIENNA. Check each is at its current `main`.
 - [ ] `cr_launch.sh`: copy `$J/n64_msgs/n64_launch.sh`; scratch root `/proj/scratch/spramanik/sienna_cr`; snapshot the current SIENNA working tree into `$S/snaps/<NAME>.tar` on every launch (the same tar exclusions as `snap_launch_tree.sh`); defaults `CPUS=8`, `PARTITION=od-64-gb-8-cores,od-128-gb-8-cores`; log every launch to `$J/runs/pk_launch.log`.
 - [ ] Baseline runs from the `main` tree, prefix `crb_`: GPNAE `python3 regression.py --lane poly --format {fp32,bf16,int8}` (run in `GPNAE/`); mesh `make sm-verilator FMT={fp32,bf16,int8} N=16` and `N=8`; `make pipeline FMT={int8,bf16,fp32} N=16 TILE=4`; `make perf-analysis FMT={fp32,bf16,int8} N=16`; `python3 model_runner.py --model-dir $J/models --models resnet8 --n 16 --tile-size 4 --format bf16` (ResNet-8 on the layer engine). Expected: all pass (they are today's gate).
 - [ ] Ledger line per baseline run (name, command, verdict) in `.superpowers/sdd/<plan>/progress.md`.
 
-### Task 1: Shared credit files in ArithmeticLibrary
+### Task 1: Shared credit files in commonLib
 
-**Files:** Create `Common/src/credit_link_if.sv`, `credit_counter.sv`, `credit_reg.sv`, `credit_link_checker.sv`, `Common/testbenches/TB_credit_link.sv`; Modify `Common/Makefile` (target `credit`). All in ArithmeticLibrary on branch `credits`.
+**Files:** Create `Common/src/credit_link_if.sv`, `credit_counter.sv`, `credit_reg.sv`, `credit_link_checker.sv`, `Common/testbenches/TB_credit_link.sv`; Modify `Common/Makefile` (target `credit`). All in commonLib on branch `credits`.
 
 **Interfaces (produces, used by every later task):**
 - `interface credit_link_if #(int DATA_W = 32, int CRW = 1)`: `put`, `data[DATA_W-1:0]`, `credit[CRW-1:0]`; modports `producer (output put, data, input credit)`, `consumer (input put, data, output credit)`, `monitor (input put, data, credit)`.
@@ -56,12 +56,12 @@ Start from the passing prototype in `/proj/scratch/spramanik/credit_proto/` (cre
 
 - [ ] Write `TB_credit_link.sv` first: 128 links, random producer / consumer rates, consumer advertises SLOTS after reset with `CRW = $clog2(SLOTS+1)`, `credit_reg` STAGES from a `+stages` plusarg-selected generate (build once per STAGES via `-GSTAGES`), plus a test that frees 3 slots in one cycle (CRW > 1) and checks the count. Modes via `-GMODE`: 0 normal; 1 put without credit (expect `a_no_underflow`); 2 consumer over-grants (expect `a_within_slots` and `a_no_overflow`); 3 consumer keeps one credit at drain (expect `a_all_back`); 4 checker-only violation with the counter bypassed (expect `a_put_has_credit`). Prints `CREDIT_LINK STAGES=s MODE=m: ...` and `RESULT: PASSED/FAILED`; in modes 1-4 PASSED means the named assertion fired (run with `+verilator+error+limit+100` and count the lines).
 - [ ] Makefile target `credit`: builds and runs STAGES 0, 1, 3 in mode 0 and modes 1-4 at STAGES 0; fails unless every run prints its expected result.
-- [ ] Run on the farm (`cr1_credit`, `make -C SystolicMesh/ArithmeticLibrary/Common credit`). Expected: mode 0 PASSED at every STAGES with identical items delivered; each of modes 1-4 shows its assertion firing; lint `verilator --lint-only -Wall -DSYNTHESIS` on the four files: 0 warnings, 0 errors.
-- [ ] Commit (AriL `credits`): "Common: credit_link_if, credit_counter, credit_reg and credit_link_checker for SIENNA's module boundaries, with TB_credit_link (make credit): 128 links at 0/1/3 register stages deliver every item in order, and each assertion is shown to fire on purpose."
+- [ ] Run on the farm (`cr1_credit`, `make -C SystolicMesh/commonLib/Common credit`). Expected: mode 0 PASSED at every STAGES with identical items delivered; each of modes 1-4 shows its assertion firing; lint `verilator --lint-only -Wall -DSYNTHESIS` on the four files: 0 warnings, 0 errors.
+- [ ] Commit (library `credits`): "Common: credit_link_if, credit_counter, credit_reg and credit_link_checker for SIENNA's module boundaries, with TB_credit_link (make credit): 128 links at 0/1/3 register stages deliver every item in order, and each assertion is shown to fire on purpose."
 
 ### Task 2: GPNAE lanes on credit links (L4, L5)
 
-**Files:** Modify GPNAE `src/gpnae_poly.sv`, `src/gpnae_poly_int8.sv`, `testbenches/TB_gpnae_poly.sv`, `Makefile` (add the four AriL credit files to the file list), `regression.py` only if it reads changed signals. Bump GPNAE's `ArithmeticLibrary` to Task 1's commit. `src/gpnae.sv` untouched.
+**Files:** Modify GPNAE `src/gpnae_poly.sv`, `src/gpnae_poly_int8.sv`, `testbenches/TB_gpnae_poly.sv`, `Makefile` (add the four library credit files to the file list), `regression.py` only if it reads changed signals. Bump GPNAE's `commonLib` to Task 1's commit. `src/gpnae.sv` untouched.
 
 **Interfaces:**
 - Consumes: Task 1's interface, counter, checker.
@@ -71,11 +71,11 @@ Start from the passing prototype in `/proj/scratch/spramanik/credit_proto/` (cre
 - [ ] Change `TB_gpnae_poly.sv` first: the stimulus driver becomes a producer (`credit_counter`, MAX 32), the result capture a consumer advertising `+out_slots` (default 64) that returns one credit per captured result, optionally withholding credits at random (`+stall_pct`, default 0); bind `credit_link_checker` on both links. Build against the old lane: expect it not to compile (ports missing).
 - [ ] Implement the ports and the K-credit group rule in `gpnae_poly` and `gpnae_poly_int8`.
 - [ ] Farm (`cr2_gp_{fp32,bf16,int8}`): `python3 regression.py --lane poly --format F` (and `--model hw` for bf16). Expected: every result identical to `crb_` (bit-exact checks pass, accuracy figures unchanged); cycles per input reported. Then the same with `+stall_pct=30` (a TB plusarg passed through `SIM_ARGS`): every result still identical, no checker firing.
-- [ ] Commit (GPNAE `credits`, after the AriL bump commit): "gpnae_poly and gpnae_poly_int8 take inputs and give results on credit links (L4/L5): the lane advertises its 32-entry FIFO and starts a barrel group only with K output credits; TB_gpnae_poly drives both links with the checker bound; every result identical to main, also with 30% random output stalls."
+- [ ] Commit (GPNAE `credits`, after the library bump commit): "gpnae_poly and gpnae_poly_int8 take inputs and give results on credit links (L4/L5): the lane advertises its 32-entry FIFO and starts a barrel group only with K output credits; TB_gpnae_poly drives both links with the checker bound; every result identical to main, also with 30% random output stalls."
 
 ### Task 3: SystolicMesh on credit links (L1, L2, L3)
 
-**Files:** Modify SystolicMesh `src/top/SystolicMesh.sv`, `src/mem/MeshOutputSram.sv` (only if the push needs it), `testbenches/TB_SystolicMesh.sv`, `Makefile` (credit files), `regression.py` only if it reads changed signals. Bump SystolicMesh's `ArithmeticLibrary` to Task 1's commit.
+**Files:** Modify SystolicMesh `src/top/SystolicMesh.sv`, `src/mem/MeshOutputSram.sv` (only if the push needs it), `testbenches/TB_SystolicMesh.sv`, `Makefile` (credit files), `regression.py` only if it reads changed signals. Bump SystolicMesh's `commonLib` to Task 1's commit.
 
 **Interfaces:**
 - Produces (sienna_top uses these in Task 5a): `credit_link_if.consumer staging` (`put` = a set's start; `data` = the set sideband today sampled at accept: `partial`, `bias_valid`, `pack_shift`, `weight_cached`, `weight_tile`; the mesh advertises 2 and returns one credit per `bcast_release`); `credit_link_if.consumer wc_region[2]` (credit = region free to fill; `put` = a fill of that region starts; one slot each); `credit_link_if.producer result` (`DATA_W = WIDE_READ*ACC_W + 2 + PACKFLAG`: one wide beat of the oldest result plus `first`/`last` bits; `N*N/WIDE_READ` beats per set, element order exactly as today's wide read for index 0.. and the packed order when packed). Removed: `start_matrix_mult_i`, `input_ready_o`, `wc_region_busy_o`, `collection_complete_o`, `result_release_i`, `wide_read_*`. Write buses (`north/west_write_*`, `wc_write_*`, `bias_i`) stay: rows need no per-row credit (the staging credit reserves the bank).
@@ -86,7 +86,7 @@ Start from the passing prototype in `/proj/scratch/spramanik/credit_proto/` (cre
 - [ ] Farm (`cr3_sm{8,16}_{fp32,bf16,int8}`): `make regression MATRIX_SIZE=N REGRESSION_OPTS="--format F"` (every tile). Expected: every test bit-exact against `mesh_model`; latency and stream cycles reported against `crb_` (`$J/cmds/pk_cmp_mesh.py`).
 - [ ] Commit (SystolicMesh `credits`): "SystolicMesh takes sets and weight-cache fills on credit links and pushes results on one (L1/L2/L3): staging and result banks unchanged, the result is streamed as wide beats while the consumer holds credits; TB_SystolicMesh drives the links with the checker bound; bit-exact at N = 8 and 16 in fp32, bf16, int8."
 
-### Task 4: (folded into 5b) `Maxpool_2D`, `dropout`, `fwft` change ports in the same commit as `sienna_top`, so SIENNA builds at every commit.
+### Task 4: (folded into 5b) `Maxpool_2D`, `dropout`, `fifo_1w1r_fwft_credit` change ports in the same commit as `sienna_top`, so SIENNA builds at every commit.
 
 ### Task 5a: SIENNA top, mesh side (L0, L1, L3 consumer, L6)
 
@@ -104,11 +104,11 @@ Start from the passing prototype in `/proj/scratch/spramanik/credit_proto/` (cre
 
 ### Task 5b: SIENNA lanes, pooling, maxpool, dropout, output (L4, L5, L7, L8, L9)
 
-**Files:** Modify `src/sienna_top.sv`, `src/fwft.sv`, `Maxpool/Maxpool_2D.sv`, `Dropout/dropout.sv`, `src/requant_lanes.sv` (only if the int8 bypass needs a link), `testbenches/TB_sienna_top.sv`, `TB_maxpool_fmt.sv`, `TB_maxpool_int8.sv`, `TB_dropout_fmt.sv`, `TB_dropout_int8.sv`. Bump SIENNA's `GPNAE` to Task 2.
+**Files:** Modify `src/sienna_top.sv`, `src/fifo_1w1r_fwft_credit.sv`, `Maxpool/Maxpool_2D.sv`, `Dropout/dropout.sv`, `src/requant_lanes.sv` (only if the int8 bypass needs a link), `testbenches/TB_sienna_top.sv`, `TB_maxpool_fmt.sv`, `TB_maxpool_int8.sv`, `TB_dropout_fmt.sv`, `TB_dropout_int8.sv`. Bump SIENNA's `GPNAE` to Task 2.
 
 **Interfaces:**
 - Lanes: `sienna_top` is the L4 producer (one counter per lane) and the L5 consumer (a collector per lane advertising 16 and returning a credit as each result is written to the activation bank, which it does at once).
-- `fwft`: `credit_link_if.consumer in` (advertises DEPTH, credit per pop; overwrite-when-full removed) and `credit_link_if.producer out` toward maxpool. The dispatcher's `disp_can_write` threshold is replaced by per-lane L7 counters.
+- `fifo_1w1r_fwft_credit`: `credit_link_if.consumer in` (advertises DEPTH, credit per pop; overwrite-when-full removed) and `credit_link_if.producer out` toward maxpool. The dispatcher's `disp_can_write` threshold is replaced by per-lane L7 counters.
 - `Maxpool_2D`: `credit_link_if.consumer in`, `credit_link_if.producer out`; `start`/`done` removed; a window enters only when the lane holds an L9 credit for its result.
 - `dropout`: `credit_link_if.consumer in`, `credit_link_if.producer out`; training pipeline depth covered by the reserved credit.
 - `sienna_top` output: `credit_link_if.producer out[NUM_LANES]` (L9, one result word per put); replaces `final_result_o` / `result_valid_o`. `pipeline_complete_o` still pulses when a set's last word is put.

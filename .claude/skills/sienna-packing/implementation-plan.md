@@ -18,7 +18,7 @@ one model and takes one parameter-table entry; requantize zero point / clamp and
 ## Global Constraints
 
 - Repos and branches: SystolicMesh branch `packing` (created in Task 1), SIENNA branch `packing` (exists). GPNAE and
-  ArithmeticLibrary are not changed; if a task seems to need them, stop and report.
+  commonLib are not changed; if a task seems to need them, stop and report.
 - Push the submodule before the parent; SIENNA's pointer bump is its own commit. No `Co-Authored-By` or generated-by
   lines in any commit: plain `git commit -m` only; before every push, `git log --format=%B origin/packing..HEAD | command grep -ci co-authored-by` must print 0.
 - One logical change per commit, RTL commits before test commits. Source comments are one line, never paragraphs.
@@ -266,11 +266,11 @@ module pe_pack_bench #(
     output int   checked_o
 );
   localparam int DW = 1 + EXP_W + MAN_W;
-  localparam int ACC_W = sienna_fmt_pkg::acc_w(EXP_W, MAN_W);
-  localparam int ADD1 = sienna_fmt_pkg::add_lat(EXP_W, MAN_W) + 1;
+  localparam int ACC_W = fmt_pkg::acc_w(EXP_W, MAN_W);
+  localparam int ADD1 = fmt_pkg::add_lat(EXP_W, MAN_W) + 1;
   localparam int U = (K < ADD1) ? K : ADD1;
   localparam int BANKS = 3, BW = 2, LGK = $clog2(K);
-  localparam bit IS_INT = sienna_fmt_pkg::is_int(EXP_W);
+  localparam bit IS_INT = fmt_pkg::is_int(EXP_W);
 
   logic clk = 0, rstn = 0;
   always #5 clk = ~clk;
@@ -443,10 +443,10 @@ module ProcessingElement #(
     parameter int EXP_W      = 8,   // the build's format: fp32 8/23, bf16 8/7, int8 0/7
     parameter int MAN_W      = 23,
     parameter int DATA_WIDTH = 1 + EXP_W + MAN_W,  // operands
-    parameter int ACC_W      = sienna_fmt_pkg::acc_w(EXP_W, MAN_W),  // products and sums: int32 in int8, DATA_WIDTH in the float formats
+    parameter int ACC_W      = fmt_pkg::acc_w(EXP_W, MAN_W),  // products and sums: int32 in int8, DATA_WIDTH in the float formats
     parameter int K          = 4,  // products per set
     parameter int BANKS      = 3,  // sets held at once: one accumulating, the older ones finishing or being read
-    parameter int U          = (K < sienna_fmt_pkg::add_lat(EXP_W, MAN_W) + 1) ? K : sienna_fmt_pkg::add_lat(EXP_W, MAN_W) + 1,  // partial sums per set: the adder latency plus one
+    parameter int U          = (K < fmt_pkg::add_lat(EXP_W, MAN_W) + 1) ? K : fmt_pkg::add_lat(EXP_W, MAN_W) + 1,  // partial sums per set: the adder latency plus one
     parameter int BW         = (BANKS > 1) ? $clog2(BANKS) : 1,
     parameter int COL        = 0  // this PE's column in the whole mesh: its packed block is COL / (K >> pack)
 ) (
@@ -469,8 +469,8 @@ module ProcessingElement #(
     input  logic                         release_i,   // the reader is done with rd_bank_i
     output logic [            BANKS-1:0] final_o      // per bank: a finished set, all adds written back
 );
-  localparam int ADD_LAT = sienna_fmt_pkg::add_lat(EXP_W, MAN_W);  // valid_i at t, done_o at t+ADD_LAT
-  localparam int MUL_LAT = sienna_fmt_pkg::mul_lat(EXP_W, MAN_W);  // valid_i at t, done_o at t+MUL_LAT
+  localparam int ADD_LAT = fmt_pkg::add_lat(EXP_W, MAN_W);  // valid_i at t, done_o at t+ADD_LAT
+  localparam int MUL_LAT = fmt_pkg::mul_lat(EXP_W, MAN_W);  // valid_i at t, done_o at t+MUL_LAT
   localparam int S = ADD_LAT + 1;  // a slot is read again S cycles after its add issues, one after the write-back
   localparam int SW = (U > 1) ? $clog2(U) : 1;
   localparam int CW = $clog2(K + 1);
@@ -557,16 +557,16 @@ module ProcessingElement #(
   assign add_a = (prod_fresh && u_cnt < CW'(U)) ? '0 : acc[cur][slot];
 
   // The multiplier and adder in the build's format; int8 multiplies exactly into int16 and accumulates in int32, wrapping.
-  if (!sienna_fmt_pkg::supported(EXP_W, MAN_W)) begin : G_BAD_FORMAT
+  if (!fmt_pkg::supported(EXP_W, MAN_W)) begin : G_BAD_FORMAT
     $fatal(1, "ProcessingElement: unsupported format EXP_W=%0d MAN_W=%0d", EXP_W, MAN_W);
-  end else if (ACC_W != sienna_fmt_pkg::acc_w(EXP_W, MAN_W)) begin : G_BAD_ACC_W
-    $fatal(1, "ProcessingElement: ACC_W=%0d is not sienna_fmt_pkg::acc_w(%0d, %0d)", ACC_W, EXP_W, MAN_W);
-  end else if (sienna_fmt_pkg::is_fp32(EXP_W, MAN_W)) begin : G_FP32
+  end else if (ACC_W != fmt_pkg::acc_w(EXP_W, MAN_W)) begin : G_BAD_ACC_W
+    $fatal(1, "ProcessingElement: ACC_W=%0d is not fmt_pkg::acc_w(%0d, %0d)", ACC_W, EXP_W, MAN_W);
+  end else if (fmt_pkg::is_fp32(EXP_W, MAN_W)) begin : G_FP32
     fp32Multiplier MUL (.clk_i(clk_i), .rstn_i(rstn_i), .valid_i(v_i && in_blk), .A(a_i), .B(b_i), .result_o(prod), .done_o(prod_v),
                         .overflow_o(), .underflow_o(), .invalid_o());
     fp32Adder ADD (.clk_i(clk_i), .rstn_i(rstn_i), .valid_i(prod_v), .A(add_a), .B(prod), .result_o(sum), .done_o(sum_v),
                    .overflow_o(), .underflow_o(), .invalid_o());
-  end else if (sienna_fmt_pkg::is_int(EXP_W)) begin : G_INT
+  end else if (fmt_pkg::is_int(EXP_W)) begin : G_INT
     logic [2*DATA_WIDTH-1:0] prod_w;  // the full signed product
     intMultiplier #(.W(DATA_WIDTH)) MUL (.clk_i(clk_i), .rstn_i(rstn_i), .valid_i(v_i && in_blk), .A(a_i), .B(b_i), .result_o(prod_w),
         .done_o(prod_v));

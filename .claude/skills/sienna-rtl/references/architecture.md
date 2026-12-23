@@ -6,7 +6,7 @@
 > detail here. The SystolicMesh section is current as of 2026-09-24 (after the module renames).
 > **Handshakes changed 2026-10-07 (branch `credits`):** every module boundary is a credit link (`credit_link_if`); the
 > `sienna-back-to-back` skill tables them as built and the `sienna-credits` skill ("As built") has the contract. Ports named
-> below such as `start_pipeline_i`, `last_i`, `done_o` on the poly lanes, `wc_region_busy_o` and fwft's `wr_ready_o` are gone.
+> below such as `start_pipeline_i`, `last_i`, `done_o` on the poly lanes, `wc_region_busy_o` and fifo_1w1r_fwft_credit's `wr_ready_o` are gone.
 
 Module-by-module reference. Line numbers are from the working tree at the time of writing; treat them as pointers, not guarantees.
 
@@ -15,16 +15,16 @@ Module-by-module reference. Line numbers are from the working tree at the time o
 - [Top level](#top-level-srcsienna_topsv)
 - [SystolicMesh](#systolicmesh)
 - [GPNAE — the activation engine](#gpnae--the-activation-engine)
-- [ArithmeticLibrary](#arithmeticlibrary)
+- [commonLib](#arithmeticlibrary)
 - [Maxpool and dropout](#maxpool-and-dropout)
-- [fwft FIFO](#fwft-fifo)
+- [fifo_1w1r_fwft_credit FIFO](#fifo_1w1r_fwft_credit-fifo)
 - [Parameter propagation](#parameter-propagation)
 
 ---
 
 ## Top level (`src/top/sienna_top.sv`)
 
-740 lines. Instantiates one `SystolicMesh`, one `fwft` (FIFO1), and a `NUM_LANES`-wide generate block containing a `gpnae`, an `fwft` (FIFO2), a `Maxpool_2D` and a `dropout` per lane. `NUM_LANES` is 8.
+740 lines. Instantiates one `SystolicMesh`, one `fifo_1w1r_fwft_credit` (FIFO1), and a `NUM_LANES`-wide generate block containing a `gpnae`, an `fifo_1w1r_fwft_credit` (FIFO2), a `Maxpool_2D` and a `dropout` per lane. `NUM_LANES` is 8.
 
 ### Outer FSM
 
@@ -97,7 +97,7 @@ Three concurrent parts, no mesh-wide state machine. The host's last row may arri
 
 ### Output path
 
-`AccumulationUnit` reads one pixel per cycle from its arrays, sums the `RP × U` partials and the bias in a log2 tree (`fp32Adder` in every float format, `intAdder` in int8; ACC_W = 32 bits) and writes one result per cycle of `OUT_W` bits to `MeshOutputSram` (bf16: `fpNarrow` rounds each fp32 sum to bf16, nearest even, at this write; the bias arrives widened to fp32 by the caller, `sienna_fmt_pkg::widen`); the pixel index and result bank travel beside the data, so a new set can be read while the previous one is still in the tree. `MeshOutputSram` has `RESULT_BANKS` banks, one write port per output tile and a wide port of `WIDE_READ` words; since the credit links the mesh reads it itself and pushes each result as `PER_LANE` beats on the L3 link, while it holds the consumer's credits, freeing the bank on the last beat. The reducer reads T² pixels per set, so the mesh needs K ≥ T² to run at K cycles per set (true for T=4 at N ≥ 16).
+`AccumulationUnit` reads one pixel per cycle from its arrays, sums the `RP × U` partials and the bias in a log2 tree (`fp32Adder` in every float format, `intAdder` in int8; ACC_W = 32 bits) and writes one result per cycle of `OUT_W` bits to `MeshOutputSram` (bf16: `fpNarrow` rounds each fp32 sum to bf16, nearest even, at this write; the bias arrives widened to fp32 by the caller, `fmt_pkg::widen`); the pixel index and result bank travel beside the data, so a new set can be read while the previous one is still in the tree. `MeshOutputSram` has `RESULT_BANKS` banks, one write port per output tile and a wide port of `WIDE_READ` words; since the credit links the mesh reads it itself and pushes each result as `PER_LANE` beats on the L3 link, while it holds the consumer's credits, freeing the bank on the last beat. The reducer reads T² pixels per set, so the mesh needs K ≥ T² to run at K cycles per set (true for T=4 at N ≥ 16).
 
 ### sienna_layer: a layer scheduled in hardware
 
@@ -137,7 +137,7 @@ Three concurrent parts, no mesh-wide state machine. The host's last row may arri
 
 ---
 
-## ArithmeticLibrary
+## commonLib
 
 A nested submodule, vendored twice (once under `GPNAE/`, once under `SystolicMesh/`). Both copies are compiled into the top-level build.
 
@@ -167,9 +167,9 @@ The adder and multiplier handle NaN, infinity and signaling-NaN explicitly and e
 
 ---
 
-## fwft FIFO
+## fifo_1w1r_fwft_credit FIFO
 
-`src/fifo/fwft.sv` — first-word-fall-through FIFO on credit links since 2026-10-07: `credit_link_if.consumer in` advertises `FIFO_DEPTH` (16 for FIFO2) after reset and returns one credit per pop; `credit_link_if.producer out` puts the oldest word while it holds the consumer's credit. Overwrite-on-full is removed and `a_fifo_room` fires on a put into a full FIFO. The dispatcher's almost-full threshold is replaced by one credit counter per lane (L7). Before 2026-10-07 it never back-pressured: a write into a full FIFO overwrote the oldest entry (known-issues #14).
+`SystolicMesh/commonLib/Memory/src/fifo/fifo_1w1r_fwft_credit.sv` — first-word-fall-through FIFO on credit links since 2026-10-07: `credit_link_if.consumer in` advertises `FIFO_DEPTH` (16 for FIFO2) after reset and returns one credit per pop; `credit_link_if.producer out` puts the oldest word while it holds the consumer's credit. Overwrite-on-full is removed and `a_fifo_room` fires on a put into a full FIFO. The dispatcher's almost-full threshold is replaced by one credit counter per lane (L7). Before 2026-10-07 it never back-pressured: a write into a full FIFO overwrote the oldest entry (known-issues #14).
 
 ---
 

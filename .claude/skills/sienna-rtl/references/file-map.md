@@ -4,7 +4,7 @@ Every file in the design, testbench and tooling scope, and whether it is live.
 
 **Live** = compiled into a build or executed by tooling. **Dead** = present but unreferenced or targeting a module that no longer exists. **Generated** = overwritten by tooling; do not hand-edit.
 
-The repo has two git submodules, `GPNAE` and `SystolicMesh`, each with its own nested `ArithmeticLibrary` submodule. `.gitmodules` also lists a third entry, `SystolicArray`, pointing at the same URL as `SystolicMesh` with a path that is not checked out — a leftover from a rename.
+The repo has two git submodules, `GPNAE` and `SystolicMesh`, each with its own nested `commonLib` submodule. `.gitmodules` also lists a third entry, `SystolicArray`, pointing at the same URL as `SystolicMesh` with a path that is not checked out — a leftover from a rename.
 
 ---
 
@@ -27,7 +27,7 @@ The repo has two git submodules, `GPNAE` and `SystolicMesh`, each with its own n
 | `lanes/requant_lanes.sv` | 53 | live (int8) | One `int8Requantizer` per lane on the mesh's int32 sums, with each beat's tag (destination, hold or add) beside it for `req_lat()` cycles |
 | `lanes/add_lanes.sv` | 54 | live (int8) | The residual ADD: one `int8QuantizedAdder` per lane on an add set's requantized beat and the `hold_mem` beat of the same index, the tag riding beside it for `qadd_lat()` cycles; `busy_o` while a beat is inside |
 | `sienna_add_pkg.sv` | 18 | live | `add_words_t`, an add set's 110-bit ADD words (zp1, zp2, m1, m2, shift, zpo, amin, amax), shared by `set_side_t`, `sienna_top` and `add_lanes` |
-| `fifo/fwft.sv` | — | live | First-word-fall-through FIFO on credit links; FIFO2 (L7 in, L8 out) is gone from sienna_pipe since C14b; no overwrite |
+| `fifo/fifo_1w1r_fwft_credit.sv` | — | live | First-word-fall-through FIFO on credit links; FIFO2 (L7 in, L8 out) is gone from sienna_pipe since C14b; no overwrite |
 | `top/sienna_set_side.svh` | 24 | live | `set_side_t`, the L0 host link's per-set sideband, included by sienna_top, sienna_layer, sienna_multi and their TBs |
 
 ### `src/pool/`, `src/dropout/`
@@ -105,11 +105,11 @@ The lane since Batch B Stage 2 (2026-10-24): design D (bf16 D', option (i)) of `
 | `src/lane/gpnae_act_in.sv` | 255 | Input stage: piece select from abs(x) against the descriptor's bounds; floats square tanh's operand and split x log2 e into 2^-n and f for negative sigmoid; int8 rescales (int16Multiplier) and centres the operand |
 | `src/mac/barrel_mac.sv` | 214 | Format-free barrel Horner: per-slot base, degree and fraction; a slot whose degree is below the group's pads with result 0 |
 | `src/lane/gpnae_horner.sv` | 68 | One Horner step: fmt_mul then fmt_add in floats, a register then `fixedPointMultiplyAdd` in int8 |
-| `src/mac/fixedPointMultiplyAdd.sv` | 50 | int8 step, sat16(floor(a x / 2^(11 + frac)) + c); fxMac's arithmetic, proven equal before fxMac left ArithmeticLibrary |
+| `src/mac/fixedPointMultiplyAdd.sv` | 50 | int8 step, sat16(floor(a x / 2^(11 + frac)) + c); fxMac's arithmetic, proven equal before fxMac left commonLib |
 | `src/lane/gpnae_exp_split.sv` | 37 | fp32 k into its integer n and exact fraction f (2^-n P(f) range reduction) |
 | `src/lane/gpnae_post.sv` | 256 | Post stage: lambda x, x P, P, 1 - P, the 2^-n scale and E(1 - E), the rails; int8's SELU requantize (int24Multiplier, int8Requantizer) |
 | `src/lane/gpnae_tail.sv` | 281 | bf16 only: negative sigmoid below -1.5 in fp32 (2^-n P(f), Newton steps for 1/(1 + E)), eight contexts |
-| `src/link/lane_fifo.sv` | 47 | Circular 32-entry input FIFO |
+| `GPNAE/commonLib/Memory/src/fifo/fifo_1w1r_rdlat2_peek.sv` | 47 | Circular 32-entry input FIFO |
 | `src/link/lane_link.sv` | 92 | The lanes' credit front end: L4 input credits, `last`, the L5 output counter and the K-credit group start |
 
 ### Scripts and benches
@@ -125,9 +125,9 @@ The lane since Batch B Stage 2 (2026-10-24): design D (bf16 D', option (i)) of `
 
 ---
 
-## `ArithmeticLibrary/` (vendored twice)
+## `commonLib/` (vendored twice)
 
-Present at both `GPNAE/ArithmeticLibrary/` and `SystolicMesh/ArithmeticLibrary/`, the same commit in both. The top-level build compiles only `SystolicMesh/ArithmeticLibrary` (issue 9, fixed); GPNAE's own `Makefile` uses its checkout.
+Present at both `GPNAE/commonLib/` and `SystolicMesh/commonLib/`, the same commit in both. The top-level build compiles only `SystolicMesh/commonLib` (issue 9, fixed); GPNAE's own `Makefile` uses its checkout.
 
 | File | Lines | Status | What it is |
 |---|---|---|---|
@@ -139,10 +139,10 @@ Present at both `GPNAE/ArithmeticLibrary/` and `SystolicMesh/ArithmeticLibrary/`
 | `src/multipliers/R4Booth.sv` | 111 | live | Contains a dead adder tree — see issue 11 |
 | `src/dividers/fp32Divider.sv` | 216 | live | ~28-stage FP32 divider |
 | `src/dividers/divu.sv` | 95 | live | Project F restoring divider, MIT licensed |
-| `src/credit/credit_link_if.sv` | 13 | live | The credit link interface (`put`, `data`, `credit`; modports producer, consumer, monitor), since 2026-10-07 |
-| `src/credit/credit_counter.sv` | 24 | live | A producer's credit count (`has_credit_o`, `count_o`), `a_no_underflow`, `a_no_overflow` |
-| `src/credit/credit_reg.sv` | 29 | live | `STAGES` register stages on a link (put and data forward, credit back); 0 is wires |
-| `src/credit/credit_link_checker.sv` | 24 | live (checks only) | Bound to a link's monitor modport: no put without a credit, outstanding credits within SLOTS, every credit back at drain |
+| `Credit/src/credit_link_if.sv` | 13 | live | The credit link interface (`put`, `data`, `credit`; modports producer, consumer, monitor), since 2026-10-07 |
+| `Credit/src/credit_counter.sv` | 24 | live | A producer's credit count (`has_credit_o`, `count_o`), `a_no_underflow`, `a_no_overflow` |
+| `Credit/src/credit_reg.sv` | 29 | live | `STAGES` register stages on a link (put and data forward, credit back); 0 is wires |
+| `Credit/src/credit_link_checker.sv` | 24 | live (checks only) | Bound to a link's monitor modport: no put without a credit, outstanding credits within SLOTS, every credit back at drain |
 
 ### Library testbenches
 

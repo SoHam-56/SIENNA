@@ -5,7 +5,7 @@ SHELL := /bin/bash
 # =========================================================================
 N    ?= 16
 TILE ?= 4
-# Number format of every build, regression, test and model run: FMT=fp32 (default), bf16 or int8, through ArithmeticLibrary's fmt.mk below.
+# Number format of every build, regression, test and model run: FMT=fp32 (default), bf16 or int8, through commonLib's fmt.mk below.
 LANES      ?= 32
 COLLAPSE_K ?= 1
 # GEN_PKG=0 builds the test_config_pkg.sv already on disk (scripts that write their own); pkg-geometry still checks its N, TILE_SIZE, NUM_LANES and COLLAPSE_K.
@@ -51,15 +51,15 @@ PRJ_DIR     = $(shell pwd)
 SRC_DIR     = $(PRJ_DIR)/src
 TB_DIR      = $(PRJ_DIR)/testbenches
 SM_DIR      = $(PRJ_DIR)/SystolicMesh/src
-SM_LIB_DIR  = $(PRJ_DIR)/SystolicMesh/ArithmeticLibrary
+SM_LIB_DIR  = $(PRJ_DIR)/SystolicMesh/commonLib
 GPNAE_DIR   = $(PRJ_DIR)/GPNAE/src
 MAXPOOL_DIR = $(SRC_DIR)/pool
 DROPOUT_DIR = $(SRC_DIR)/dropout
 
-# FMT ?= fp32; any value but fp32, bf16 or int8 stops make; FMT_DEF is the build's +define+FMT_<FMT>, which sienna_fmt_pkg reads.
+# FMT ?= fp32; any value but fp32, bf16 or int8 stops make; FMT_DEF is the build's +define+FMT_<FMT>, which fmt_pkg reads.
 # A command-line FMT_DEF= builds with no define, which must elaborate fp32 (make regression's default point).
 include $(SM_LIB_DIR)/scripts/fmt.mk
-# SIM ?= verilator, or vcs (ArithmeticLibrary's sim.mk: plain VCS builds; TRACE=vcd, XPROP=1, RANDINIT=1); every Python flow reads it as SIENNA_SIM.
+# SIM ?= verilator, or vcs (commonLib's sim.mk: plain VCS builds; TRACE=vcd, XPROP=1, RANDINIT=1); every Python flow reads it as SIENNA_SIM.
 VCS_LINT_BASELINE = $(PRJ_DIR)/vcs_lint_baseline.txt
 include $(SM_LIB_DIR)/scripts/sim.mk
 export SIENNA_SIM := $(SIM)
@@ -79,8 +79,7 @@ TOP_FILES = \
 	pipeline/sienna_sched.sv \
 	pipeline/sienna_pipe.sv \
 	lanes/requant_lanes.sv \
-	lanes/add_lanes.sv \
-	fifo/fwft.sv
+	lanes/add_lanes.sv
 
 SM_FILES = \
 	mem/row_writer.sv \
@@ -92,31 +91,30 @@ SM_FILES = \
 	engine/AccumulationUnit.sv
 
 SM_LIB_FILES = \
-	src/multipliers/R4Booth.sv \
-	src/multipliers/karatsubaUnsigned.sv \
-	src/multipliers/fp32Multiplier.sv \
-	src/multipliers/intMultiplier.sv \
-	src/adders/LZC.sv \
-	src/adders/fp32Adder.sv \
-	src/adders/intAdder.sv \
-	src/quantized/int8Requantizer.sv \
-	src/quantized/int8QuantizedAdder.sv \
-	src/fmt/fmt_mul.sv \
-	src/fmt/fmt_add.sv \
-	src/multipliers/bf16Multiplier.sv \
-	src/multipliers/bf16WideMultiplier.sv \
-	src/multipliers/int8Multiplier.sv \
-	src/adders/bf16Adder.sv \
-	src/adders/int32Adder.sv \
-	src/converters/fp32ToBf16.sv \
-	src/multipliers/intMulPipe.sv \
-	src/multipliers/int16Multiplier.sv \
-	src/multipliers/int24Multiplier.sv
+	Arithmetic/src/multipliers/R4Booth.sv \
+	Arithmetic/src/multipliers/karatsubaUnsigned.sv \
+	Arithmetic/src/multipliers/fp32Multiplier.sv \
+	Arithmetic/src/multipliers/intMultiplier.sv \
+	Arithmetic/src/adders/LZC.sv \
+	Arithmetic/src/adders/fp32Adder.sv \
+	Arithmetic/src/adders/intAdder.sv \
+	Arithmetic/src/quantized/int8Requantizer.sv \
+	Arithmetic/src/quantized/int8QuantizedAdder.sv \
+	Arithmetic/src/fmt/fmt_mul.sv \
+	Arithmetic/src/fmt/fmt_add.sv \
+	Arithmetic/src/multipliers/bf16Multiplier.sv \
+	Arithmetic/src/multipliers/bf16WideMultiplier.sv \
+	Arithmetic/src/multipliers/int8Multiplier.sv \
+	Arithmetic/src/adders/bf16Adder.sv \
+	Arithmetic/src/adders/int32Adder.sv \
+	Arithmetic/src/converters/fp32ToBf16.sv \
+	Arithmetic/src/multipliers/intMulPipe.sv \
+	Arithmetic/src/multipliers/int16Multiplier.sv \
+	Arithmetic/src/multipliers/int24Multiplier.sv
 
-# The gpnae lane (GPNAE's own files; the units it picks are ArithmeticLibrary's, above).
+# The gpnae lane (GPNAE's own files; the units it picks are commonLib's, above).
 GPNAE_FILES = \
 	lane/gpnae_pkg.sv \
-	link/lane_fifo.sv \
 	link/lane_link.sv \
 	mac/fixedPointMultiplyAdd.sv \
 	lane/gpnae_horner.sv \
@@ -142,15 +140,22 @@ CREDIT_FILES = \
 	credit_link_if.sv \
 	credit_counter.sv \
 	credit_reg.sv \
-	credit_link_checker.sv \
-	../mem/mem_array.sv
+	credit_link_checker.sv
+
+MEMORY_FILES = \
+	ram/ram_mwnr.sv \
+	ram/ram_1rw_sync.sv \
+	ram/ram_1w1r_sync.sv \
+	fifo/fifo_1w1r_fwft_credit.sv \
+	fifo/fifo_1w1r_rdlat2_peek.sv
 
 # gpnae_pkg compiles right after the format package: sienna_pipe declares gpnae_pkg types (C14's descriptor tables), and VCS and xsim
 # take a package only once it is compiled (Verilator resolves the order itself, so its lint passed): as src/sienna_rtl.f has it.
 DESIGN_FILES = \
-	$(SM_LIB_DIR)/src/fmt/sienna_fmt_pkg.sv \
+	$(SM_LIB_DIR)/Arithmetic/src/fmt/fmt_pkg.sv \
 	$(GPNAE_DIR)/lane/gpnae_pkg.sv \
-	$(addprefix $(SM_LIB_DIR)/src/credit/,$(CREDIT_FILES)) \
+	$(addprefix $(SM_LIB_DIR)/Credit/src/,$(CREDIT_FILES)) \
+	$(addprefix $(SM_LIB_DIR)/Memory/src/,$(MEMORY_FILES)) \
 	$(addprefix $(SRC_DIR)/,$(TOP_FILES)) \
 	$(addprefix $(SM_DIR)/,$(SM_FILES)) \
 	$(addprefix $(SM_LIB_DIR)/,$(SM_LIB_FILES)) \
@@ -271,7 +276,7 @@ VERILATOR_FLAGS = \
 	--Wno-TIMESCALEMOD \
 	--Wno-UNSIGNED
 
-# The build's precision define, which sienna_fmt_pkg's map and the math modules read.
+# The build's precision define, which fmt_pkg's map and the math modules read.
 VERILATOR_FLAGS += $(FMT_DEF)
 
 # Hook for one-off defines, e.g. make verilator EXTRA_FLAGS=-DBACK_TO_BACK; SIM_ARGS go to the simulator (e.g. +verilator+rand+reset+2)
@@ -498,7 +503,7 @@ debug: verilator
 perf: VERILATOR_FLAGS += --stats --profile-cfuncs
 perf: verilator
 
-# check-fmt: no RTL outside the allowlist names a precision (ArithmeticLibrary's check_fmt.sh); GPNAE and SystolicMesh run their own; C4: a planted EXP_W must fail it.
+# check-fmt: no RTL outside the allowlist names a precision (commonLib's check_fmt.sh); GPNAE and SystolicMesh run their own; C4: a planted EXP_W must fail it.
 FMT_ALLOW = ^(GPNAE|SystolicMesh)/
 check-fmt:
 	@bash $(SM_LIB_DIR)/scripts/check_fmt.sh $(PRJ_DIR) '$(FMT_ALLOW)' && echo "check-fmt OK: the tree passes" || { echo "check-fmt FAIL: the tree"; exit 1; }
@@ -522,7 +527,7 @@ list-files:
 	for f in $(TOP_FILES); do echo "  - $$f"; done
 	@echo "Systolic Mesh ($(SM_DIR)):"; \
 	for f in $(SM_FILES); do echo "  - $$f"; done
-	@echo "SM ArithmeticLibrary ($(SM_LIB_DIR)):"; \
+	@echo "SM commonLib ($(SM_LIB_DIR)):"; \
 	for f in $(SM_LIB_FILES); do echo "  - $$f"; done
 	@echo "GPNAE ($(GPNAE_DIR)):"; \
 	for f in $(GPNAE_FILES); do echo "  - $$f"; done
@@ -642,10 +647,10 @@ add-lanes:
 	mkdir -p $(ADDL_DIR)
 	$(PYTHON) regression.py --action add-vectors $(TB_DIR)/add_lanes.mem --truth $(ADDL_DIR)/add_lanes_truth.json
 ifeq ($(SIM),vcs)
-	$(call vcs_build,TB_add_lanes,$(ADDL_DIR),$(SM_LIB_DIR)/src/fmt/sienna_fmt_pkg.sv $(SM_LIB_DIR)/src/multipliers/intMulPipe.sv $(SM_LIB_DIR)/src/quantized/int8QuantizedAdder.sv $(SRC_DIR)/lanes/add_lanes.sv $(TB_DIR)/units/TB_add_lanes.sv,+define+FMT_INT8)
+	$(call vcs_build,TB_add_lanes,$(ADDL_DIR),$(SM_LIB_DIR)/Arithmetic/src/fmt/fmt_pkg.sv $(SM_LIB_DIR)/Arithmetic/src/multipliers/intMulPipe.sv $(SM_LIB_DIR)/Arithmetic/src/quantized/int8QuantizedAdder.sv $(SRC_DIR)/lanes/add_lanes.sv $(TB_DIR)/units/TB_add_lanes.sv,+define+FMT_INT8)
 else
 	$(VERILATOR) --binary --timing --assert --sv -j $(shell nproc) $(filter --Wno-%,$(VERILATOR_FLAGS)) -Werror-USERFATAL +define+FMT_INT8 --top-module TB_add_lanes --Mdir $(ADDL_DIR) \
-	  $(SM_LIB_DIR)/src/fmt/sienna_fmt_pkg.sv $(SM_LIB_DIR)/src/multipliers/intMulPipe.sv $(SM_LIB_DIR)/src/quantized/int8QuantizedAdder.sv $(SRC_DIR)/lanes/add_lanes.sv \
+	  $(SM_LIB_DIR)/Arithmetic/src/fmt/fmt_pkg.sv $(SM_LIB_DIR)/Arithmetic/src/multipliers/intMulPipe.sv $(SM_LIB_DIR)/Arithmetic/src/quantized/int8QuantizedAdder.sv $(SRC_DIR)/lanes/add_lanes.sv \
 	  $(TB_DIR)/units/TB_add_lanes.sv -o sim
 endif
 	set -o pipefail; cd $(TB_DIR) && $(ADDL_DIR)/sim $(SIM_RUN) | tee $(ADDL_DIR)/sim.log && command grep -q '^RESULT: PASSED' $(ADDL_DIR)/sim.log && \
@@ -658,10 +663,10 @@ rq-lanes:
 	mkdir -p $(RQL_DIR)
 	$(PYTHON) regression.py --action rq-vectors $(TB_DIR)/rq_lanes.mem --truth $(RQL_DIR)/rq_lanes_truth.json
 ifeq ($(SIM),vcs)
-	$(call vcs_build,TB_requant_lanes,$(RQL_DIR),$(SM_LIB_DIR)/src/fmt/sienna_fmt_pkg.sv $(SM_LIB_DIR)/src/multipliers/intMulPipe.sv $(SM_LIB_DIR)/src/quantized/int8Requantizer.sv $(SRC_DIR)/lanes/requant_lanes.sv $(TB_DIR)/units/TB_requant_lanes.sv,+define+FMT_INT8)
+	$(call vcs_build,TB_requant_lanes,$(RQL_DIR),$(SM_LIB_DIR)/Arithmetic/src/fmt/fmt_pkg.sv $(SM_LIB_DIR)/Arithmetic/src/multipliers/intMulPipe.sv $(SM_LIB_DIR)/Arithmetic/src/quantized/int8Requantizer.sv $(SRC_DIR)/lanes/requant_lanes.sv $(TB_DIR)/units/TB_requant_lanes.sv,+define+FMT_INT8)
 else
 	$(VERILATOR) --binary --timing --assert --sv -j $(shell nproc) $(filter --Wno-%,$(VERILATOR_FLAGS)) -Werror-USERFATAL +define+FMT_INT8 --top-module TB_requant_lanes --Mdir $(RQL_DIR) \
-	  $(SM_LIB_DIR)/src/fmt/sienna_fmt_pkg.sv $(SM_LIB_DIR)/src/multipliers/intMulPipe.sv $(SM_LIB_DIR)/src/quantized/int8Requantizer.sv $(SRC_DIR)/lanes/requant_lanes.sv $(TB_DIR)/units/TB_requant_lanes.sv -o sim
+	  $(SM_LIB_DIR)/Arithmetic/src/fmt/fmt_pkg.sv $(SM_LIB_DIR)/Arithmetic/src/multipliers/intMulPipe.sv $(SM_LIB_DIR)/Arithmetic/src/quantized/int8Requantizer.sv $(SRC_DIR)/lanes/requant_lanes.sv $(TB_DIR)/units/TB_requant_lanes.sv -o sim
 endif
 	set -o pipefail; cd $(TB_DIR) && $(RQL_DIR)/sim $(SIM_RUN) | tee $(RQL_DIR)/sim.log && command grep -q '^RESULT: PASSED' $(RQL_DIR)/sim.log && \
 	  ! command grep -qE '%[E]rror|%[F]atal|\[[F]ATAL\]|Assertion [f]ailed|^([E]rror|[F]atal): "|^[E]rror-\[' $(RQL_DIR)/sim.log || { echo "TB_requant_lanes: failed ($(RQL_DIR)/sim.log)"; exit 1; }

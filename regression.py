@@ -43,15 +43,15 @@ from model_runner import (  # noqa: E402
     FORMATS, ROOT, SETS_IN_FLIGHT, TB_DIR, _config_items, activate_int8, activation_to_code,
     apply_activation, bits_float, drop_zp, exact_layer, fmt_bits, fold_bias, get_polynomial_terms, imatmul, op_hex, op_round,
     quant_act, quant_weights, requant_params, requantize, wrap32, write_sv_package)
-import ipu  # noqa: E402  AriL's integer model, on the path model_runner set
-import fmt_pkg  # noqa: E402  the one parser of sienna_fmt_pkg's define map, on the same path
+import ipu  # noqa: E402  the library's integer model, on the path model_runner set
+import fmt_pkg  # noqa: E402  the one parser of fmt_pkg's define map, on the same path
 fourstate = mr.fourstate  # 4-state safe parsing: an x or z word, count or hash fails its test by name
 
 
 def _load_truth():
-    """SystolicMesh's ArithmeticLibrary copy of truth.py, by its path (GPNAE's copy may be first on sys.path); registered as truth."""
+    """SystolicMesh's commonLib copy of truth.py, by its path (GPNAE's copy may be first on sys.path); registered as truth."""
     import importlib.util
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "SystolicMesh", "ArithmeticLibrary", "models", "truth.py")
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "SystolicMesh", "commonLib", "Arithmetic", "models", "truth.py")
     spec = importlib.util.spec_from_file_location("truth", path)
     m = importlib.util.module_from_spec(spec)
     sys.modules["truth"] = m  # any later import truth gets this one
@@ -59,7 +59,7 @@ def _load_truth():
     return m
 
 
-truth = _load_truth()  # AriL's true-function gates: every pipeline stage gates on them
+truth = _load_truth()  # the library's true-function gates: every pipeline stage gates on them
 
 # Ensure we can import the mesh helpers
 sys.path.insert(0, os.path.join(ROOT, "SystolicMesh", "scripts"))
@@ -1834,7 +1834,7 @@ def _residual_cross_report(results: str, points: list) -> tuple:
 
 
 def summary_main(argv=None) -> None:
-    """make regression's table (ArithmeticLibrary's regress.summary), then the residual crosses over the sweep's int8 pipeline points."""
+    """make regression's table (commonLib's regress.summary), then the residual crosses over the sweep's int8 pipeline points."""
     try:
         regress.main(SPEC, ["--action", "summary", *(argv or [])])
         rc = 0
@@ -3059,7 +3059,7 @@ FMT_KNOBS = tuple(fmt_pkg.FORMATS)  # the builds' formats, one define each
 
 
 def rtl_lat() -> tuple:
-    """sienna_fmt_pkg's unit latencies under each define, through fmt_pkg.py: ({fmt: (MUL_LATENCY, ADD_LATENCY)}, fixedPointMultiplyAdd's, REQUANT_LATENCY, QUANT_ADD_LATENCY)."""
+    """fmt_pkg's unit latencies under each define, through fmt_pkg.py: ({fmt: (MUL_LATENCY, ADD_LATENCY)}, fixedPointMultiplyAdd's, REQUANT_LATENCY, QUANT_ADD_LATENCY)."""
     unit = {f: (fmt_pkg.get(f, "MUL_LATENCY"), fmt_pkg.get(f, "ADD_LATENCY")) for f in FMT_KNOBS}
     fx = fmt_pkg.get("int8", "HORNER_STEP_LATENCY") - 1  # the int8 Horner step is one register, then fixedPointMultiplyAdd
     return unit, fx, fmt_pkg.get("int8", "REQUANT_LATENCY"), fmt_pkg.get("int8", "QUANT_ADD_LATENCY")
@@ -4855,14 +4855,14 @@ def test_residual_truth_path():
 
 @selftest
 def test_truth_is_systolicmesh_copy():
-    # the gates load SystolicMesh's ArithmeticLibrary copy by path, and GPNAE's copy must be the same bytes
-    sm = os.path.join(ROOT, "SystolicMesh", "ArithmeticLibrary", "models")
-    gp = os.path.join(ROOT, "GPNAE", "ArithmeticLibrary", "models")
+    # the gates load SystolicMesh's commonLib copy by path, and GPNAE's copy must be the same bytes
+    sm = os.path.join(ROOT, "SystolicMesh", "commonLib", "Arithmetic", "models")
+    gp = os.path.join(ROOT, "GPNAE", "commonLib", "Arithmetic", "models")
     assert os.path.realpath(truth.__file__) == os.path.realpath(os.path.join(sm, "truth.py")), truth.__file__
     assert sys.modules["truth"] is truth
     for f in ("truth.py", "test_truth.py"):
         a, b = open(os.path.join(sm, f), "rb").read(), open(os.path.join(gp, f), "rb").read()
-        assert a == b, f"{f}: SystolicMesh's and GPNAE's ArithmeticLibrary copies differ ({len(a)} and {len(b)} bytes); fast-forward GPNAE's"
+        assert a == b, f"{f}: SystolicMesh's and GPNAE's commonLib copies differ ({len(a)} and {len(b)} bytes); fast-forward GPNAE's"
 
 
 @selftest
@@ -5007,7 +5007,7 @@ def test_regression_points():
     assert SPEC.verdict("coef-fault-sp0", "COEF FAULT: SURVIVED (SET_PORT 0)\n", 1).startswith("FAIL")
     assert [SPEC.parse(p)["lanes"] for p in ("fp32/N32_T8/pipeline", "fp32/N64_T8/pipeline", "fp32/N8_T2/model")] == [32, 128, 32]
     for bad in ("fp32/N8_T16/pipeline", "fp32/N16_T4/tflite", "fp16/N8_T2/pack", "fp32/N8_T2/selftest", "fp32/pipeline",
-                "fp32/N12_T4/pack", "fp32/N8_T2/mesh", "fp32/gpnae-verilator", "fp32/aril-fpu", "fp32/N32_T8/pipeline-ck0",
+                "fp32/N12_T4/pack", "fp32/N8_T2/mesh", "fp32/gpnae-verilator", "fp32/lib-fpu", "fp32/N32_T8/pipeline-ck0",
                 "fp32/N8_T2/pack-ck0", "fp32/N8_T2/tflite-ck0", "fp32/N32_T8/pipeline-ck0-b2b", "bf16/N64_T8/pipeline-ck0-b2b",
                 "fp32/N8_T2/pack-b2b", "fp32/N8_T2/pipeline-b2b-ck0", "fp32/N8_T2/residual", "bf16/N16_T4/residual"):
         try:
@@ -5517,7 +5517,7 @@ def test_dropout_mask_check():
 
 @selftest
 def test_formats_match_fmt_mk():
-    mk = open(os.path.join(ROOT, "SystolicMesh", "ArithmeticLibrary", "scripts", "fmt.mk")).read()
+    mk = open(os.path.join(ROOT, "SystolicMesh", "commonLib", "scripts", "fmt.mk")).read()
     assert re.search(r"^FORMATS\s*=\s*(.*)$", mk, re.M).group(1).split() == list(reg.FORMATS) == list(fmt_pkg.FORMATS)
 
 
@@ -6312,7 +6312,7 @@ def test_perf_reuses_build():
 @selftest
 def test_link_bytes():
     # bytes per set on each link from the first pass's counted puts, row words and output words; the host link's width from set_side_t
-    names = re.findall(r"^\s*(?:logic|sienna_fmt_pkg::\w+)\s*(?:\[[^\]]*\]\s*)*(\w+);", open(os.path.join(ROOT, "src", "top", "sienna_set_side.svh")).read(), re.M)
+    names = re.findall(r"^\s*(?:logic|fmt_pkg::\w+)\s*(?:\[[^\]]*\]\s*)*(\w+);", open(os.path.join(ROOT, "src", "top", "sienna_set_side.svh")).read(), re.M)
     assert tuple(names) == pa.SIDE_FIELDS, names
     assert (pa.side_bits("fp32", 8), pa.side_bits("int8", 16)) == (104, 1353)  # $bits(set_side_t), printed by TB_sienna builds (jobs 6098469, 6098470)
     out = "".join(f"[DEBUG 1] Dropout -> Output (Lane {l})   : dec=0  hex=3f800000\n" for l in range(8))
@@ -6327,8 +6327,8 @@ def test_link_bytes():
 
 @perf_selftest
 def test_rtl_lat():
-    assert pa.UNIT_LAT == {"fp32": (11, 8), "bf16": (5, 8), "int8": (4, 1)}  # sienna_fmt_pkg's MUL_LATENCY, ADD_LATENCY per define, through fmt_pkg.py (the floats' ADD 7 -> 8 at 749ace8)
-    assert (pa.FX_LAT, pa.REQ_LAT, pa.QADD_LAT, pa.GROUP_K, pa.TAIL_CTX) == (5, 11, 11, 32, 8)  # fixedPointMultiplyAdd, REQUANT_LATENCY, QUANT_ADD_LATENCY, gpnae's K, TAIL_CONTEXTS (9 / 10 before ArithmeticLibrary's intMulPipe STAGES 4 requantize and the adder's 11)
+    assert pa.UNIT_LAT == {"fp32": (11, 8), "bf16": (5, 8), "int8": (4, 1)}  # fmt_pkg's MUL_LATENCY, ADD_LATENCY per define, through fmt_pkg.py (the floats' ADD 7 -> 8 at 749ace8)
+    assert (pa.FX_LAT, pa.REQ_LAT, pa.QADD_LAT, pa.GROUP_K, pa.TAIL_CTX) == (5, 11, 11, 32, 8)  # fixedPointMultiplyAdd, REQUANT_LATENCY, QUANT_ADD_LATENCY, gpnae's K, TAIL_CONTEXTS (9 / 10 before commonLib's intMulPipe STAGES 4 requantize and the adder's 11)
 
 
 @perf_selftest
@@ -7028,9 +7028,9 @@ def selftest_main(argv=None) -> None:
 
 
 def _engine():
-    """ArithmeticLibrary's make regression engine, under its own name (SystolicMesh and GPNAE each have a regression.py too)."""
+    """commonLib's make regression engine, under its own name (SystolicMesh and GPNAE each have a regression.py too)."""
     import importlib.util
-    s = importlib.util.spec_from_file_location("aril_regress", os.path.join(ROOT, "SystolicMesh", "ArithmeticLibrary", "scripts", "regress.py"))
+    s = importlib.util.spec_from_file_location("lib_regress", os.path.join(ROOT, "SystolicMesh", "commonLib", "scripts", "regress.py"))
     m = importlib.util.module_from_spec(s)
     s.loader.exec_module(m)
     return m

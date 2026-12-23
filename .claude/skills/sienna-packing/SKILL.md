@@ -3,7 +3,7 @@ name: sienna-packing
 description: Use when designing, building or verifying SIENNA's multi-job packing - several small jobs (images, layers or whole small models smaller than the mesh) sharing one N x N set through block-diagonal weights, the per-set block size, the PE's out-of-block skip, per-block activation and int8 output parameters, the packed lane order, the packer and unpacker in model_runner. Also use when someone asks how a large synthesized mesh (say N = 64) runs 2x2 / 8x8 / 16x16 workloads without idling, or why packed float results equal unpacked ones bit for bit.
 ---
 
-> **Names since the restructure (Batch A Stage 4, 2026-10-24).** `sienna_top` is the one top: today's pipeline body is `src/pipeline/sienna_pipe.sv`, `sienna_layer` is `sienna_sched` under `sienna_top` with `SET_PORT = 0`, `sienna_multi` is `sienna_top` with `SET_PORT = 1, COPIES > 1`. The format is the build's define (`make FMT=` gives `+define+FMT_<FMT>`): `EXP_W`, `MAN_W`, `IS_INT`, `ACC_W` and `OUT_W` are gone from SIENNA's RTL and test_config_pkg, in favour of `sienna_fmt_pkg`'s constants (`DATA_WIDTH`, `ACC_DATA_WIDTH`, `RESULT_DATA_WIDTH`, `HAS_REQUANT_EPILOGUE`, `HAS_RESIDUAL_ADD`, the latencies) and bundles (`lane_entry_t`, `requant_scale_t`, `add_params_t`). File:line references below predate it.
+> **Names since the restructure (Batch A Stage 4, 2026-10-24).** `sienna_top` is the one top: today's pipeline body is `src/pipeline/sienna_pipe.sv`, `sienna_layer` is `sienna_sched` under `sienna_top` with `SET_PORT = 0`, `sienna_multi` is `sienna_top` with `SET_PORT = 1, COPIES > 1`. The format is the build's define (`make FMT=` gives `+define+FMT_<FMT>`): `EXP_W`, `MAN_W`, `IS_INT`, `ACC_W` and `OUT_W` are gone from SIENNA's RTL and test_config_pkg, in favour of `fmt_pkg`'s constants (`DATA_WIDTH`, `ACC_DATA_WIDTH`, `RESULT_DATA_WIDTH`, `HAS_REQUANT_EPILOGUE`, `HAS_RESIDUAL_ADD`, the latencies) and bundles (`lane_entry_t`, `requant_scale_t`, `add_params_t`). File:line references below predate it.
 
 # SIENNA: multi-job packing
 
@@ -126,7 +126,7 @@ a lane count N does not divide, collapse-k 0 (`model_runner.COLLAPSE_K`), a resi
 
 ## Verification (bottom up, N <= 32; one N = 64 sweep after check-in)
 
-1. ArithmeticLibrary and GPNAE: no RTL change, so no new gate; their regressions must stay green on the packing tree.
+1. commonLib and GPNAE: no RTL change, so no new gate; their regressions must stay green on the packing tree.
 2. SystolicMesh, every N <= 32 and every valid T, fp32, bf16 and int8: packed sets at every b with random distinct
    data per block (never identity, never repeated blocks): every output equals the job alone; pack_shift = 0 sets equal
    today's results and cycles; streams that alternate b, including 0, back to back; b = 2 and 4 (slots past b); the
@@ -152,7 +152,7 @@ Script and class names in this section are those of 2026-10-04; the `sienna-tool
 commands (`pack_regression.py` is `regression.py --action pack`, `tflite_pack_run.py` is
 `model_runner.py --action tflite --pack`, LayerSim is `RtlLayer`).
 
-Verified tree: SIENNA `packing` 1239fa7, SystolicMesh `packing` b1a2c31 (not pushed; GPNAE and ArithmeticLibrary
+Verified tree: SIENNA `packing` 1239fa7, SystolicMesh `packing` b1a2c31 (not pushed; GPNAE and commonLib
 unchanged). The final gate (`pkf_*`, `packing_gate.log` section 8) ran Task 9's full list on exactly those commits, after
 the final review's fixes; the commit after 1239fa7 changes only this skill. Earlier gates: Task 9 on 9c95372 (+ db62a91
 for collapse-k 0, `pkg_*`), Task 10 on c1a146c (`pk10_*`). Run results in `sienna_jobs/runs`.

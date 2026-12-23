@@ -6,7 +6,7 @@
 
 **Superseded in part (Soham 2026-10-17, Task 2.6b):** everything generic, in logic and names. `tfliteRequant` and `tfliteAdd` are replaced by `int8Requantizer` and `int8QuantizedAdder`, gated on the true function (|hw - t| <= max(1% |t|, one step)), not bit-exact against TFLite. G0, G0b, the rounding pin, `ROUNDING`, `REQ_ROUNDING` and every common.cc transcription are dropped; agreement with the TFLite interpreter becomes a reported count. Where the text below says TFLite-exact, read the Task 2.6b section and each later task's re-scope block.
 
-**Architecture:** Bottom up in gated levels. G0b pins TFLite's int8 ADD against the interpreter (BUILTIN_REF) with `ipu.tflite_add` on `ipu.add_params` before any RTL exists. G1 verifies ArithmeticLibrary's new 6-stage `tfliteAdd` (constants per beat, as `tfliteRequant`). G2 adds the exact 19-breakpoint sigmoid ladder for |x| >= 2.5 to GPNAE's int8 lane (no state, no cycle) and makes sigmoid accuracy a hard gate. G3 is a diff: the mesh does not change. G4: `sienna_layer` turns each int8 residual output tile into a hold set (the last depth pass, conv requantize, beats into an N^2-byte `hold_mem`) and an add set (the identity pass, identity requantize, then `add_lanes`, then the normal bypass or lane path); `sienna_top` routes them without a new credit link; the regression, layer-level cases and residual-block TFLite models gate bit-exact. Phase 1 (Tasks 1.0 to 1.14: ArithmeticLibrary, GPNAE, models, oracle, and the bf16 sigmoid fix) runs now; Phase 2 (Tasks 2.0 to 2.12: every SIENNA file) starts only after the `regression_sweep` branch is merged.
+**Architecture:** Bottom up in gated levels. G0b pins TFLite's int8 ADD against the interpreter (BUILTIN_REF) with `ipu.tflite_add` on `ipu.add_params` before any RTL exists. G1 verifies commonLib's new 6-stage `tfliteAdd` (constants per beat, as `tfliteRequant`). G2 adds the exact 19-breakpoint sigmoid ladder for |x| >= 2.5 to GPNAE's int8 lane (no state, no cycle) and makes sigmoid accuracy a hard gate. G3 is a diff: the mesh does not change. G4: `sienna_layer` turns each int8 residual output tile into a hold set (the last depth pass, conv requantize, beats into an N^2-byte `hold_mem`) and an add set (the identity pass, identity requantize, then `add_lanes`, then the normal bypass or lane path); `sienna_top` routes them without a new credit link; the regression, layer-level cases and residual-block TFLite models gate bit-exact. Phase 1 (Tasks 1.0 to 1.14: commonLib, GPNAE, models, oracle, and the bf16 sigmoid fix) runs now; Phase 2 (Tasks 2.0 to 2.12: every SIENNA file) starts only after the `regression_sweep` branch is merged.
 
 **Tech Stack:** SystemVerilog, Verilator 5.035 on the slurm farm (`cr_launch.sh`), Python 3 with numpy, TensorFlow 2.18.1 (TFLite converter and interpreter) in `/proj/work/spramanik/sienna_jobs/venv`, Yosys/ABC for the logic-depth probe.
 
@@ -16,8 +16,8 @@
 
 - ADD semantics (D1): left_shift = 20. d_i = q_i - zp_i; scaled_i = MBQMSmallerThanOneExp(d_i << 20, m_i, s_i); out = clamp(MBQMSmallerThanOneExp(scaled_1 + scaled_2, m_o, s_o) + zp_o). Prepare: twice_max = 2 max(s1, s2), m_1 = s1/twice_max, m_2 = s2/twice_max, m_o = twice_max/(2^20 s_out), each through QuantizeMultiplierSmallerThanOneExp (shift <= 0). DOUBLE: RDBPOT(SRDHM(x, m), -s) = `ipu.mbqm(x, m, s<=0, "DOUBLE")`; TFLITE_SINGLE_ROUNDING: MBQM itself. |d| <= 255, |scaled| < 2^28, |sum| < 2^29.
 - No RTL is written until G0b passes (spec Risk 1).
-- `Add/src/tfliteAdd.sv`: parameter ROUNDING (default `sienna_fmt_pkg::REQ_ROUNDING`); ports `clk_i`, `rstn_i`, `valid_i`; `q1_i`, `q2_i` [7:0]; `zp1_i`, `zp2_i` signed [7:0]; `m1_i`, `m2_i`, `mo_i` signed [31:0] (Q0.31); `s1_i`, `s2_i`, `so_i` signed [7:0] (asserted in [-31, 0]); `zpo_i`, `min_i`, `max_i` signed [7:0]; `result_o` [7:0], `done_o`. Constants taken at stage 1 with each beat. Stages (DOUBLE): 1 d_i and SRDHM as (d_i m_i + 2^10) >>> 11; 2 RDBPOT by -s_i; 3 the 30-bit sum; 4 SRDHM(sum, m_o), 30 x 32; 5 RDBPOT by -s_o; 6 + zp_o, then max(min), then min(max).
-- Latency: `sienna_fmt_pkg::qadd_lat()` = 6 (the spec's `add_lat()`, renamed: decision P-1), an estimate until the Yosys/ABC depth probe; target: no stage deeper than `tfliteRequant`'s worst (about 46 levels). Measured in Task 1.7 (ledger): `tfliteAdd` 52 levels in each rounding against `tfliteRequant`'s 53 (rs1_yd_add_d/_s, rs1_base_yd_rq_d/_s), so `qadd_lat()` stays 6 (ArithmeticLibrary 22ef3a4); stage 1 is 51 (DOUBLE) / 50 (SINGLE) levels from its inputs, so `add_lanes`' drivers are probed in Task 2.6.
+- `Add/src/tfliteAdd.sv`: parameter ROUNDING (default `fmt_pkg::REQ_ROUNDING`); ports `clk_i`, `rstn_i`, `valid_i`; `q1_i`, `q2_i` [7:0]; `zp1_i`, `zp2_i` signed [7:0]; `m1_i`, `m2_i`, `mo_i` signed [31:0] (Q0.31); `s1_i`, `s2_i`, `so_i` signed [7:0] (asserted in [-31, 0]); `zpo_i`, `min_i`, `max_i` signed [7:0]; `result_o` [7:0], `done_o`. Constants taken at stage 1 with each beat. Stages (DOUBLE): 1 d_i and SRDHM as (d_i m_i + 2^10) >>> 11; 2 RDBPOT by -s_i; 3 the 30-bit sum; 4 SRDHM(sum, m_o), 30 x 32; 5 RDBPOT by -s_o; 6 + zp_o, then max(min), then min(max).
+- Latency: `fmt_pkg::qadd_lat()` = 6 (the spec's `add_lat()`, renamed: decision P-1), an estimate until the Yosys/ABC depth probe; target: no stage deeper than `tfliteRequant`'s worst (about 46 levels). Measured in Task 1.7 (ledger): `tfliteAdd` 52 levels in each rounding against `tfliteRequant`'s 53 (rs1_yd_add_d/_s, rs1_base_yd_rq_d/_s), so `qadd_lat()` stays 6 (commonLib 22ef3a4); stage 1 is 51 (DOUBLE) / 50 (SINGLE) levels from its inputs, so `add_lanes`' drivers are probed in Task 2.6.
 - Sigmoid ladder for |x| >= 5120 (Q4.11): k = 19 - #{t_i <= |x|}, t = {5228, 5350, 5479, 5616, 5761, 5916, 6082, 6261, 6456, 6669, 6905, 7170, 7471, 7821, 8240, 8763, 9460, 10515, 12773}; output k - 128 for x < 0, min(127, 128 - k) for x > 0; no state, no cycle; `poly_coeffs_int8.mem`, `barrel_mac`, the float lanes and `gpnae.sv` byte-identical.
 - `sienna_set_side.svh` gains `res_hold`, `res_add`, `add_zp1`, `add_zp2`, `add_m1`, `add_s1`, `add_m2`, `add_s2`, `add_mo`, `add_so`, `add_zpo`, `add_min`, `add_max` (+162 bits on L0). ADD constants travel in the add set's own sideband, stored per set id like `s_zp`; zp_1 explicit (sienna_layer sets it to `cfg_req_zp_i`).
 - Add set: its own group, no bias, identity requantize (mult 2^30, shift +1, zp 0, clamp [-128, 127]). Hold set: the last depth pass, closes the conv's group, conv's M_c, sh_c, zp and clamp, act = linear, no bank, no output, completes like a partial set.
@@ -28,8 +28,8 @@
 - Oracle: TensorFlow 2.18.1 from `$J/venv`, `experimental_op_resolver_type = tf.lite.experimental.OpResolverType.BUILTIN_REF`; the optimized (AUTO) resolver is reported, never gated.
 - Farm: every Verilator build or simulation, every Yosys run and every TensorFlow run goes through `TREE=$T $J/cr_msgs/cr_launch.sh NAME MEM_GB HOURS cmd...` (32 GB minimum); never the login node. The login node runs only git, edits, `verilator --lint-only`-free checks and the pure-Python model self-tests named in the steps (no simulator, no TensorFlow, under a minute); every gate reruns those on the farm too. N >= 32 SIENNA builds run under `$J/cmds/int8_O0.sh` (TRACE=0 OPT_FAST=-O0). Multi-command jobs are scripts in `$J/cmds/`, never `bash -c "..."`.
 - Tree: `T=/proj/scratch/spramanik/int8_res`, a clean clone on branch `int8_residual` in all four repos (Task 1.0). Never edit or snapshot `/proj/work/spramanik/SIENNA` (another agent's branch).
-- Both ArithmeticLibrary checkouts (`SystolicMesh/ArithmeticLibrary`, `GPNAE/ArithmeticLibrary`) are on the same commit from Task 1.8 on; change the library only in `SystolicMesh/ArithmeticLibrary` and fast-forward GPNAE's copy from it.
-- Commits: one logical change each, plain `git commit -m`, no Co-Authored-By or generated-by lines (before any push: `git log --format=%B BASE..HEAD | command grep -ci co-authored-by` prints 0), innermost repo first (ArithmeticLibrary, then GPNAE and SystolicMesh, then SIENNA), RTL before testbenches before scripts before docs. Nothing is pushed until Task 2.12, and only with Soham's go-ahead; ArithmeticLibrary pushes to `git@github.com:SoHam-56/ArithmeticLibrary.git`.
+- Both commonLib checkouts (`SystolicMesh/commonLib`, `GPNAE/commonLib`) are on the same commit from Task 1.8 on; change the library only in `SystolicMesh/commonLib` and fast-forward GPNAE's copy from it.
+- Commits: one logical change each, plain `git commit -m`, no Co-Authored-By or generated-by lines (before any push: `git log --format=%B BASE..HEAD | command grep -ci co-authored-by` prints 0), innermost repo first (commonLib, then GPNAE and SystolicMesh, then SIENNA), RTL before testbenches before scripts before docs. Nothing is pushed until Task 2.12, and only with Soham's go-ahead; commonLib pushes to `git@github.com:SoHam-56/commonLib.git`.
 - Comments are one line; generated reports are `.log`; never delete a file without Soham's go-ahead; GPNAE is published work (report its math bugs, do not change them); shell checks use `command grep` / `command diff`; data registers are not reset (D-8); new assertions sample registered or internal terms, never a host input driven at the edge, and each is shown firing by a mutant; check free space before writing G0b's ~5 x 10^7 outputs (they go to `/proj/scratch`, compressed).
 - Snapshot tars in `$J/snaps` stay until every check that reads them has run.
 
@@ -45,8 +45,8 @@ Five inputs or conditions the spec implies but no test in its Verification secti
 
 ## Decisions this plan makes (flag at review)
 
-- **P-1 (name):** the spec's `add_lat()` collides with `sienna_fmt_pkg::add_lat(exp_w, man_w)`, the adder latency (SystemVerilog functions do not overload, and `regression.py`'s `rtl_lat()` parses `add_lat`). The `tfliteAdd` latency is `qadd_lat()`; read every `add_lat()` in the spec's ADD sections as `qadd_lat()`.
-- **P-2 (G0b's home):** `ArithmeticLibrary/Add/testbenches/add_oracle.py`, beside the unit whose G1 vectors it produces (as `Requant/testbenches/gen_requant_vectors.py` sits beside `tfliteRequant`). Not SIENNA's `regression.py` (being rewritten on `regression_sweep`, and SIENNA keeps exactly two Python scripts), not GPNAE (no ADD). It imports TensorFlow only inside `main()`, so `gen_add_vectors.py` and `check_add.py` import without it. Its ~5 x 10^7 outputs live compressed on `/proj/scratch/spramanik/int8_res_data/g0b`, outside git; G1 replays them through `check_add.py`.
+- **P-1 (name):** the spec's `add_lat()` collides with `fmt_pkg::add_lat(exp_w, man_w)`, the adder latency (SystemVerilog functions do not overload, and `regression.py`'s `rtl_lat()` parses `add_lat`). The `tfliteAdd` latency is `qadd_lat()`; read every `add_lat()` in the spec's ADD sections as `qadd_lat()`.
+- **P-2 (G0b's home):** `commonLib/Add/testbenches/add_oracle.py`, beside the unit whose G1 vectors it produces (as `Requant/testbenches/gen_requant_vectors.py` sits beside `tfliteRequant`). Not SIENNA's `regression.py` (being rewritten on `regression_sweep`, and SIENNA keeps exactly two Python scripts), not GPNAE (no ADD). It imports TensorFlow only inside `main()`, so `gen_add_vectors.py` and `check_add.py` import without it. Its ~5 x 10^7 outputs live compressed on `/proj/scratch/spramanik/int8_res_data/g0b`, outside git; G1 replays them through `check_add.py`.
 - **P-3 (spec gap):** an add set's lanes take `gp_zin_i` = the set's `add_zpo` (Review Focus 1). The spec names only the dropout drop value (`p_zp`).
 - **P-4 (fit reproducibility):** `fit_poly_coeffs.py --format int8` keeps scoring candidate tables on the 2a lane (ladder off), so it reproduces `poly_coeffs_int8.mem` byte for byte, as the G2 gate has required since 2a; with the ladder on, sigmoid might meet the tolerance at a lower degree and the fit would write a different table, which the spec forbids. The fit's report adds the with-ladder figures, and its verdict reads them.
 - **P-5 (spec ambiguity):** "a rescale for each t_i that lands codes on t_i - 1 and t_i" is two rescales per t_i (one lands a code on t_i - 1, one on t_i, each also landing the negated code on the negative value): one rescale cannot put two int8 codes one Q4.11 step apart at |x| > 255.
@@ -55,15 +55,15 @@ Five inputs or conditions the spec implies but no test in its Verification secti
 - **P-8 (G1 exhaustive):** the exhaustive pairs run in a TB loop whose results are dumped and checked by `check_add.py` against `ipu.tflite_add` or the interpreter, as `check_ipu.py` checks dumps; a vector file of 154 corner sets x 65,536 pairs would be 0.6 GB.
 - **P-9 (perf):** `regression.py --action perf` skips residual configs (its analyser groups sets by `accum_passes`), and its report says so; the perf model is not extended. (Reversed by Task 2.10b, Soham 2026-10-11: the model covers the residual tests and the lane fixes.)
 - **P-10 (gates):** the sigmoid hard gate is GPNAE's 5 gated sigmoid `INT8_CASES` (1,280 outputs) in `GPNAE/regression.py`, plus the dense 65,536 in `check_gpnae_model_int8.py`; tanh and SELU stay reported (spec).
-- **P-11 (rounding):** if G0b's winner is not DOUBLE (the conv's pin), stop before Task 1.5 and ask Soham: the ADD would need its own pin (`ADD_ROUNDING` in `sienna_fmt_pkg` and `ipu`).
+- **P-11 (rounding):** if G0b's winner is not DOUBLE (the conv's pin), stop before Task 1.5 and ask Soham: the ADD would need its own pin (`ADD_ROUNDING` in `fmt_pkg` and `ipu`).
 - **P-12 (hold_mem):** a register array in RTL (`[PER_LANE][NUM_LANES] x 8`); its occupancy bits `hm_v` exist only under `ifndef SYNTHESIS`, for `a_hold_push_empty` and `a_add_pop_full`.
 - **P-13 (G0b's evidence):** TFLite's DOUBLE and SINGLE roundings almost never differ on an ADD with realistic random scales (a numpy estimate on the existing primitives: 2 differing outputs over 60 models x 65,536 pairs), so random-scale models alone cannot pin the rounding. G0b adds 16 tie models per activation (s1 = s2 = 2^e, s_out = 2^(e+1) or 2^(e+2): outputs on exact halves), and G1's discriminator vectors draw from tie-structured constants.
 - **P-14 (generic int8, Task 2.6b):** the forks F1-F5 of `sienna_report/int8_generic_design.log`, accepted by Soham 2026-10-17; `add_words_t` lives in `src/sienna_add_pkg.sv` so `set_side_t`, `sienna_top` and `add_lanes`' one port share the type, and its shift field is spelled `shift` (the design's `e`).
 
 ## Ordering, branches and the merge point
 
-- **Phase 1 (Tasks 1.0 to 1.14, Ruling F8), now.** ArithmeticLibrary (`ipu.py`, `sienna_fmt_pkg`, `Add/`), GPNAE (`gpnae_poly_int8.sv`, `gpnae_model.py`, `fit_poly_coeffs.py`, `check_gpnae_model_int8.py`, `regression.py`'s `run_int8`), SystolicMesh (its ArithmeticLibrary pointer only). No SIENNA file changes: no testbench, no `regression.py`, no `model_runner.py`, no Makefile, no submodule pointer. GPNAE's `regression.py` is also touched by `regression_sweep` (its `make regression` section, appended at the end); this plan edits only `run_int8` and its helpers, so the hunks are apart. (Done early: the controller rebased Phase 1's branches onto the merged main on 2026-10-11, ledger "Rebase (controller...)"; Task 2.0 checks that state instead of rebasing.)
-- **Phase 2 (Tasks 2.0 to 2.12), after `regression_sweep` merges** into main in all four repos (Soham's word, checked in Task 2.0; merged: SIENNA 6e99e3a, GPNAE 22f0b44, SystolicMesh 2bf84b9, ArithmeticLibrary 815feba). `TB_sienna_top` then reads its TB-only settings from `test_knobs.mem` at run time ("one build per hardware-parameter group"), and `make regression` runs points `regression/<fmt>/N<n>_T<t>/<kind>`; Phase 2 tasks name both. Where a Phase 2 step edits a function that `regression_sweep` rewrote, it gives the new code and the merged function's name to put it in; `python3 regression.py --action points` and `--action selftest` confirm the merged names before editing.
+- **Phase 1 (Tasks 1.0 to 1.14, Ruling F8), now.** commonLib (`ipu.py`, `fmt_pkg`, `Add/`), GPNAE (`gpnae_poly_int8.sv`, `gpnae_model.py`, `fit_poly_coeffs.py`, `check_gpnae_model_int8.py`, `regression.py`'s `run_int8`), SystolicMesh (its commonLib pointer only). No SIENNA file changes: no testbench, no `regression.py`, no `model_runner.py`, no Makefile, no submodule pointer. GPNAE's `regression.py` is also touched by `regression_sweep` (its `make regression` section, appended at the end); this plan edits only `run_int8` and its helpers, so the hunks are apart. (Done early: the controller rebased Phase 1's branches onto the merged main on 2026-10-11, ledger "Rebase (controller...)"; Task 2.0 checks that state instead of rebasing.)
+- **Phase 2 (Tasks 2.0 to 2.12), after `regression_sweep` merges** into main in all four repos (Soham's word, checked in Task 2.0; merged: SIENNA 6e99e3a, GPNAE 22f0b44, SystolicMesh 2bf84b9, commonLib 815feba). `TB_sienna_top` then reads its TB-only settings from `test_knobs.mem` at run time ("one build per hardware-parameter group"), and `make regression` runs points `regression/<fmt>/N<n>_T<t>/<kind>`; Phase 2 tasks name both. Where a Phase 2 step edits a function that `regression_sweep` rewrote, it gives the new code and the merged function's name to put it in; `python3 regression.py --action points` and `--action selftest` confirm the merged names before editing.
 - Commits stay local on `int8_residual` until Task 2.12.
 
 ## Conventions used by every command below
@@ -71,7 +71,7 @@ Five inputs or conditions the spec implies but no test in its Verification secti
 ```bash
 J=/proj/work/spramanik/sienna_jobs
 T=/proj/scratch/spramanik/int8_res          # the clean clone (Task 1.0)
-A=SystolicMesh/ArithmeticLibrary            # paths inside $T
+A=SystolicMesh/commonLib            # paths inside $T
 L() { TREE=$T $J/cr_msgs/cr_launch.sh "$@"; }   # NAME MEM_GB HOURS cmd...: snapshots $T, runs cmd from the snapshot root on the farm
 ```
 
@@ -82,7 +82,7 @@ L() { TREE=$T $J/cr_msgs/cr_launch.sh "$@"; }   # NAME MEM_GB HOURS cmd...: snap
 
 ---
 
-# Phase 1: ArithmeticLibrary, GPNAE, models and the oracle
+# Phase 1: commonLib, GPNAE, models and the oracle
 
 ### Task 1.0: Clean clone, branches, job scripts and reference runs
 
@@ -110,13 +110,13 @@ cd int8_res
 git remote set-url origin git@github.com:SoHam-56/SIENNA.git && git fetch origin
 git submodule update --init --recursive
 git switch -c int8_residual
-for d in SystolicMesh/ArithmeticLibrary GPNAE/ArithmeticLibrary GPNAE SystolicMesh; do git -C $d switch -c int8_residual; done
-git -C SystolicMesh/ArithmeticLibrary remote set-url --push origin git@github.com:SoHam-56/ArithmeticLibrary.git
-git -C GPNAE/ArithmeticLibrary remote set-url --push origin git@github.com:SoHam-56/ArithmeticLibrary.git
+for d in SystolicMesh/commonLib GPNAE/commonLib GPNAE SystolicMesh; do git -C $d switch -c int8_residual; done
+git -C SystolicMesh/commonLib remote set-url --push origin git@github.com:SoHam-56/commonLib.git
+git -C GPNAE/commonLib remote set-url --push origin git@github.com:SoHam-56/commonLib.git
 git log --oneline -2; git submodule status --recursive
 ```
 
-Expected: HEAD is this plan's commit on top of `383b7e7`; `SystolicMesh` at `7a913e2`, `GPNAE` at `afd786b`, both ArithmeticLibrary checkouts at `1d04a26`; `git status --short` empty in all four.
+Expected: HEAD is this plan's commit on top of `383b7e7`; `SystolicMesh` at `7a913e2`, `GPNAE` at `afd786b`, both commonLib checkouts at `1d04a26`; `git status --short` empty in all four.
 
 - [ ] **Step 3: Write the job scripts**
 
@@ -372,9 +372,9 @@ Expected: `test_ipu: <n> checks, 0 failures` and `RESULT: PASSED`.
 
 Negative control: edit `ADD_LEFT_SHIFT = 20` to `19` by hand, rerun, see `[FAIL] tflite_add(10, 6, ...` and `[FAIL] ADD_LEFT_SHIFT` lines and `RESULT: FAILED`, then edit it back to `20` and rerun to `RESULT: PASSED` (do not `git checkout` the file: that would drop the new code).
 
-Farm copy: `L rs1_ipu 32 1 make -C SystolicMesh/ArithmeticLibrary/Common ipu` → `stdout.log` ends `RESULT: PASSED`.
+Farm copy: `L rs1_ipu 32 1 make -C SystolicMesh/commonLib/Common ipu` → `stdout.log` ends `RESULT: PASSED`.
 
-- [ ] **Step 5: Commit (ArithmeticLibrary)**
+- [ ] **Step 5: Commit (commonLib)**
 
 ```bash
 git -C $T/$A add Common/models/ipu.py Common/models/test_ipu.py
@@ -680,7 +680,7 @@ Expected: `add_oracle selftest: 0 failures`, `RESULT: PASSED`. Then break `fq_ra
 
 ```bash
 mkdir -p /proj/scratch/spramanik/int8_res_data && df -h /proj/scratch | tail -1
-L rs1_g0b_smoke 32 1 $J/cmds/res_py.sh SystolicMesh/ArithmeticLibrary/Add/testbenches add_oracle.py --models-per-act 4 --out /proj/scratch/spramanik/int8_res_data/g0b_smoke
+L rs1_g0b_smoke 32 1 $J/cmds/res_py.sh SystolicMesh/commonLib/Add/testbenches add_oracle.py --models-per-act 4 --out /proj/scratch/spramanik/int8_res_data/g0b_smoke
 ```
 
 Expected in `stdout.log`: 60 model lines (4 random-scale and 16 tie models per activation); `problem: ... not every zero point reached every position` (4 models cannot reach 256) and `G0b: FAIL` (correct for a smoke run: the gate is the full run); every model line shows `mismatches DOUBLE 0` or `SINGLE 0` and a non-zero `left shift 19` count. If a model line is missing and a `problem:` names "expected one ADD" or "fused activation", the converter did not make one fused ADD: stop and report the converter's op list (from the problem line) to Soham before changing the model construction.
@@ -688,12 +688,12 @@ Expected in `stdout.log`: 60 model lines (4 random-scale and 16 tie models per a
 - [ ] **Step 4: Run the gate**
 
 ```bash
-L rs1_g0b 32 6 $J/cmds/res_py.sh SystolicMesh/ArithmeticLibrary/Add/testbenches add_oracle.py --out /proj/scratch/spramanik/int8_res_data/g0b
+L rs1_g0b 32 6 $J/cmds/res_py.sh SystolicMesh/commonLib/Add/testbenches add_oracle.py --out /proj/scratch/spramanik/int8_res_data/g0b
 ```
 
 Expected: `totals: 816 models, outputs 53477376, mismatches DOUBLE 0 SINGLE <n>` with n in the hundreds of thousands (nearly all from the tie models), `discriminating >= 10000` and its random-scale part small (a numpy estimate gave 2 discriminating outputs in 60 random-scale models: TFLite's two roundings almost never differ on realistic ADD constants, which is why the tie models exist), `negative control (left shift 19) > 0`, every activation `distinct zero points ... 256 ... 256 ... 256`, `ADD ROUNDING: DOUBLE; the conv's G0 pin is DOUBLE: the same`, `G0b: PASS`. The report is `$J/runs/rs1_g0b/results/res/g0b_add_oracle.log` (copied into the SIENNA tree's report history in Task 2.11). If the winner is SINGLE, stop (P-11).
 
-- [ ] **Step 5: Commit (ArithmeticLibrary)**
+- [ ] **Step 5: Commit (commonLib)**
 
 ```bash
 git -C $T/$A add Add/testbenches/add_oracle.py Add/testbenches/gen_add_vectors.py
@@ -702,16 +702,16 @@ git -C $T/$A commit -m "Add/testbenches: add_oracle.py, gate G0b: 816 single-op 
 
 Fill the three numbers from the report before committing.
 
-### Task 1.3: `sienna_fmt_pkg::qadd_lat()`
+### Task 1.3: `fmt_pkg::qadd_lat()`
 
 **Files:**
-- Modify: `$A/Common/src/sienna_fmt_pkg.sv` (after `req_lat()`)
-- Test: `$A/Common/testbenches/TB_sienna_fmt_pkg.sv`
+- Modify: `$A/Common/src/fmt_pkg.sv` (after `req_lat()`)
+- Test: `$A/Common/testbenches/TB_fmt_pkg.sv`
 
 **Interfaces:**
 - Produces: `function automatic int qadd_lat();` returning 6 (`tfliteAdd`'s valid_i to done_o), usable in constant expressions.
 
-- [ ] **Step 1: Write the failing test** — in `TB_sienna_fmt_pkg.sv` add `localparam int QA8 = qadd_lat();` beside `RQ8`, and after the `RQ8 localparam` line:
+- [ ] **Step 1: Write the failing test** — in `TB_fmt_pkg.sv` add `localparam int QA8 = qadd_lat();` beside `RQ8`, and after the `RQ8 localparam` line:
 
 ```systemverilog
     expect_eq("qadd_lat()", qadd_lat(), 6);
@@ -723,7 +723,7 @@ Fill the three numbers from the report before committing.
 Run: `L rs1_pkg_fail 32 1 $J/cmds/int8_aril.sh Common pkg`
 Expected: the build stops with a `%Error` naming `qadd_lat`; no `RESULT: PASSED`; `exit=1`.
 
-- [ ] **Step 3: Implement** — in `sienna_fmt_pkg.sv` after `req_lat()`:
+- [ ] **Step 3: Implement** — in `fmt_pkg.sv` after `req_lat()`:
 
 ```systemverilog
   // valid_i to done_o of tfliteAdd, TFLite's int8 ADD; an estimate until the logic-depth probe (sienna-int8-residual).
@@ -734,13 +734,13 @@ Expected: the build stops with a `%Error` naming `qadd_lat`; no `RESULT: PASSED`
 
 - [ ] **Step 4: Run it to see it pass**
 
-Run: `L rs1_pkg 32 1 $J/cmds/int8_aril.sh Common pkg` → `TB_sienna_fmt_pkg: 0 errors`, `RESULT: PASSED`. Check that SIENNA's perf parser cannot match the new function: `command grep -c "function automatic int add_lat(" $T/$A/Common/src/sienna_fmt_pkg.sv` prints 1.
+Run: `L rs1_pkg 32 1 $J/cmds/int8_aril.sh Common pkg` → `TB_fmt_pkg: 0 errors`, `RESULT: PASSED`. Check that SIENNA's perf parser cannot match the new function: `command grep -c "function automatic int add_lat(" $T/$A/Common/src/fmt_pkg.sv` prints 1.
 
-- [ ] **Step 5: Commit (ArithmeticLibrary)**
+- [ ] **Step 5: Commit (commonLib)**
 
 ```bash
-git -C $T/$A add Common/src/sienna_fmt_pkg.sv Common/testbenches/TB_sienna_fmt_pkg.sv
-git -C $T/$A commit -m "sienna_fmt_pkg: qadd_lat() = 6, tfliteAdd's latency (an estimate until the logic-depth probe); named qadd_lat because add_lat(exp_w, man_w) is the adder's and functions do not overload. TB_sienna_fmt_pkg checks it, also as a localparam. Run rs1_pkg."
+git -C $T/$A add Common/src/fmt_pkg.sv Common/testbenches/TB_fmt_pkg.sv
+git -C $T/$A commit -m "fmt_pkg: qadd_lat() = 6, tfliteAdd's latency (an estimate until the logic-depth probe); named qadd_lat because add_lat(exp_w, man_w) is the adder's and functions do not overload. TB_fmt_pkg checks it, also as a localparam. Run rs1_pkg."
 ```
 
 ### Task 1.4: G1 vector writers and the dump checker
@@ -1016,7 +1016,7 @@ Expected: two `check_add: ...` lines (0 mismatches, then 1 mismatch with its `se
 - Create: `$A/Add/Makefile`
 
 **Interfaces:**
-- Consumes: Task 1.4's file formats; `sienna_fmt_pkg::qadd_lat()`; the `tfliteAdd` ports of the Global Constraints.
+- Consumes: Task 1.4's file formats; `fmt_pkg::qadd_lat()`; the `tfliteAdd` ports of the Global Constraints.
 - Produces: `make -C $A/Add verilator|exhaustive|oracle|both|vivado_tb|vectors|lint|lint_bad [ROUNDING=DOUBLE|SINGLE] [RANDOM=N] [ORACLE=dir] [PLUSARGS=...] [EXTRA_FLAGS=...]`; the TB prints `tfliteAdd ROUNDING=<R>: <n> ..., <e> errors, latency <l>` then `RESULT: PASSED|FAILED`.
 
 - [ ] **Step 1: Write the TB**
@@ -1028,7 +1028,7 @@ Expected: two `check_add: ...` lines (0 mismatches, then 1 mismatch with its `se
 module TB_tfliteAdd #(
     parameter string ROUNDING = "DOUBLE"
 );
-  localparam int LAT = sienna_fmt_pkg::qadd_lat();
+  localparam int LAT = fmt_pkg::qadd_lat();
   logic clk = 0, rstn = 0;
   always #5 clk = ~clk;
   logic valid = 0;
@@ -1168,7 +1168,7 @@ $(shell mkdir -p $(PRJ_DIR)/Verilator)  # Verilator makes --Mdir but not its par
 RLOW     = $(shell echo $(ROUNDING) | tr A-Z a-z)
 V        = $(PRJ_DIR)/Verilator
 DESIGN   = $(PRJ_DIR)/src/tfliteAdd.sv
-PKG      = $(PRJ_DIR)/../Common/src/sienna_fmt_pkg.sv
+PKG      = $(PRJ_DIR)/../Common/src/fmt_pkg.sv
 FLAGS    = --binary --timing --assert --sv -I$(TB_DIR) --Wno-WIDTHTRUNC --Wno-WIDTHEXPAND --Wno-WIDTHCONCAT --Wno-INITIALDLY $(EXTRA_FLAGS)
 GEN      = $(PYTHON) $(TB_DIR)/gen_add_vectors.py
 CHECK    = $(PYTHON) $(TB_DIR)/check_add.py
@@ -1234,7 +1234,7 @@ Expected: the vector file is written (`vec_double.txt: ... vectors`), then Veril
 - Create: `$A/Add/testbenches/vectors_double.mem`, `vectors_single.mem` (by `make vectors`)
 
 **Interfaces:**
-- Consumes: `sienna_fmt_pkg::REQ_ROUNDING`, `qadd_lat()`.
+- Consumes: `fmt_pkg::REQ_ROUNDING`, `qadd_lat()`.
 - Produces: module `tfliteAdd` with the Global Constraints' ports; latency `qadd_lat()` = 6; `done_o` one cycle per beat; `result_o` valid with `done_o` and held otherwise (D-8: no reset on data).
 
 - [ ] **Step 1: Write the RTL**
@@ -1244,7 +1244,7 @@ Expected: the vector file is written (`vec_double.txt: ... vectors`), then Veril
 
 // TFLite's int8 ADD (reference integer_ops/add.h), bit-exact, DOUBLE or SINGLE rounding: (q - zp) << 20 per input, scaled, summed, rescaled, + zpo, clamped; 6 stages.
 module tfliteAdd #(
-    parameter string ROUNDING = sienna_fmt_pkg::REQ_ROUNDING  // G0b's variant; the DV overrides it to run both
+    parameter string ROUNDING = fmt_pkg::REQ_ROUNDING  // G0b's variant; the DV overrides it to run both
 ) (
     input  logic               clk_i,
     input  logic               rstn_i,
@@ -1400,7 +1400,7 @@ L rs1_add_viv 32 1 $J/cmds/int8_aril.sh Add vivado_tb
 
 Expected: 20746 lines each (7546 corners, 2000 discriminators, 1200 input-stage discriminators, 10000 random); `rs1_add_viv` prints two `RESULT: PASSED` lines.
 
-- [ ] **Step 4: Commit (ArithmeticLibrary), RTL first**
+- [ ] **Step 4: Commit (commonLib), RTL first**
 
 ```bash
 cd $T/$A
@@ -1417,7 +1417,7 @@ git commit -m "tfliteAdd vector files for the Vivado testbench (make vectors: co
 **Files:**
 - Modify (local tooling): `$J/cmds/yosys_depth.sh` (a `tfliteAdd` case)
 - Create (local): `$J/cmds/res_g1.sh`; mutant patches `$J/res_mut/m_ls19.patch`, `m_round.patch`, `m_clampfirst.patch`, `m_so_sign.patch`
-- Modify (only if the probe says so): `$A/Add/src/tfliteAdd.sv`, `$A/Common/src/sienna_fmt_pkg.sv`
+- Modify (only if the probe says so): `$A/Add/src/tfliteAdd.sv`, `$A/Common/src/fmt_pkg.sv`
 
 **Interfaces:**
 - Consumes: Tasks 1.2 (G0b data), 1.6.
@@ -1461,7 +1461,7 @@ Expected: no `GATE-FAIL` line; `check_add: 53477376 results of 816 constant sets
 - [ ] **Step 3: Write the four mutants and show each fails** (spec G1: left_shift 19, the rounding variant swapped, the clamp before + zp_o, s_o's sign flipped)
 
 ```bash
-F=SystolicMesh/ArithmeticLibrary/Add/src/tfliteAdd.sv
+F=SystolicMesh/commonLib/Add/src/tfliteAdd.sv
 $J/cmds/res_mkmut.sh m_ls19 $F "41'sd1024) >>> 11" "41'sd2048) >>> 12" "8'sd11 - s" "8'sd12 - s"
 $J/cmds/res_mkmut.sh m_round $F 'localparam bit SINGLE = (ROUNDING == "SINGLE");' 'localparam bit SINGLE = (ROUNDING == "DOUBLE");'
 $J/cmds/res_mkmut.sh m_clampfirst $F "automatic logic signed [31:0] y = s5_r + 32'(s5_zpo);" "automatic logic signed [31:0] y = s5_r;" \
@@ -1486,20 +1486,20 @@ Expected: each `tfliteAdd` length (the deepest register-to-register path, i.e. t
 
 - [ ] **Step 5: Gate report** (`.log`, local until Task 2.11 copies it into the report history): write `$J/runs/rs1_g1/g1_add_gate.log` with the run names, the pass lines quoted from Step 2, the four mutant verdicts, the four depth numbers and `GATE G1 (tfliteAdd): PASS`. No commit (nothing in the tree changed unless Step 4 split a stage).
 
-### Task 1.8: ArithmeticLibrary in GPNAE and SystolicMesh; G3 by diff
+### Task 1.8: commonLib in GPNAE and SystolicMesh; G3 by diff
 
 **Files:**
-- Modify: `GPNAE/ArithmeticLibrary` (fast-forward), `GPNAE` (pointer commit), `SystolicMesh` (pointer commit)
+- Modify: `GPNAE/commonLib` (fast-forward), `GPNAE` (pointer commit), `SystolicMesh` (pointer commit)
 
 **Interfaces:**
-- Produces: both ArithmeticLibrary checkouts at the same commit (`AH`, the head after Task 1.7); G3's verdict.
+- Produces: both commonLib checkouts at the same commit (`AH`, the head after Task 1.7); G3's verdict.
 
 - [ ] **Step 1: Fast-forward GPNAE's copy and check both heads**
 
 ```bash
 AH=$(git -C $T/$A rev-parse HEAD)
-git -C $T/GPNAE/ArithmeticLibrary fetch $T/$A int8_residual && git -C $T/GPNAE/ArithmeticLibrary merge --ff-only FETCH_HEAD
-[ "$(git -C $T/GPNAE/ArithmeticLibrary rev-parse HEAD)" = "$AH" ] && echo SAME || echo DIFFERENT
+git -C $T/GPNAE/commonLib fetch $T/$A int8_residual && git -C $T/GPNAE/commonLib merge --ff-only FETCH_HEAD
+[ "$(git -C $T/GPNAE/commonLib rev-parse HEAD)" = "$AH" ] && echo SAME || echo DIFFERENT
 ```
 
 Expected: `SAME`.
@@ -1507,19 +1507,19 @@ Expected: `SAME`.
 - [ ] **Step 2: G3, the mesh does not change** — the only SystolicMesh change is its library pointer, and the library diff is additive:
 
 ```bash
-git -C $T/SystolicMesh status --short          # only ' M ArithmeticLibrary'
-git -C $T/$A diff --stat 1d04a26 HEAD           # Add/*, Common/models/ipu.py, test_ipu.py, sienna_fmt_pkg.sv, TB_sienna_fmt_pkg.sv only
-git -C $T/$A diff 1d04a26 HEAD -- Common/src/sienna_fmt_pkg.sv | command grep '^[-+][^-+]'   # only the qadd_lat lines, all '+'
+git -C $T/SystolicMesh status --short          # only ' M commonLib'
+git -C $T/$A diff --stat 1d04a26 HEAD           # Add/*, Common/models/ipu.py, test_ipu.py, fmt_pkg.sv, TB_fmt_pkg.sv only
+git -C $T/$A diff 1d04a26 HEAD -- Common/src/fmt_pkg.sv | command grep '^[-+][^-+]'   # only the qadd_lat lines, all '+'
 git -C $T/$A diff --quiet 1d04a26 HEAD -- Adders Multipliers Requant Converters Divider Common/src/credit_*.sv && echo UNITS-UNCHANGED
 ```
 
-Expected: as the comments say, and `UNITS-UNCHANGED`. G3 does not rerun (spec); its verdict line goes into the Task 1.13 report: `G3: mesh unchanged (SystolicMesh tree: pointer only; ArithmeticLibrary 1d04a26..<AH>: Add/ added, ipu.py and sienna_fmt_pkg.sv extended, no unit the mesh builds changed)`.
+Expected: as the comments say, and `UNITS-UNCHANGED`. G3 does not rerun (spec); its verdict line goes into the Task 1.13 report: `G3: mesh unchanged (SystolicMesh tree: pointer only; commonLib 1d04a26..<AH>: Add/ added, ipu.py and fmt_pkg.sv extended, no unit the mesh builds changed)`.
 
 - [ ] **Step 3: Commit the pointers**
 
 ```bash
-git -C $T/GPNAE add ArithmeticLibrary && git -C $T/GPNAE commit -m "Bump ArithmeticLibrary 1d04a26 -> $(git -C $T/$A rev-parse --short HEAD): tfliteAdd (TFLite's int8 ADD) and its bench, ipu.tflite_add / add_params / quantize_multiplier_smaller_than_one_exp, sienna_fmt_pkg::qadd_lat(). Nothing GPNAE builds changes."
-git -C $T/SystolicMesh add ArithmeticLibrary && git -C $T/SystolicMesh commit -m "Bump ArithmeticLibrary 1d04a26 -> $(git -C $T/$A rev-parse --short HEAD): tfliteAdd (TFLite's int8 ADD) and its bench, ipu's ADD model, sienna_fmt_pkg::qadd_lat(). No unit the mesh builds changes."
+git -C $T/GPNAE add commonLib && git -C $T/GPNAE commit -m "Bump commonLib 1d04a26 -> $(git -C $T/$A rev-parse --short HEAD): tfliteAdd (TFLite's int8 ADD) and its bench, ipu.tflite_add / add_params / quantize_multiplier_smaller_than_one_exp, fmt_pkg::qadd_lat(). Nothing GPNAE builds changes."
+git -C $T/SystolicMesh add commonLib && git -C $T/SystolicMesh commit -m "Bump commonLib 1d04a26 -> $(git -C $T/$A rev-parse --short HEAD): tfliteAdd (TFLite's int8 ADD) and its bench, ipu's ADD model, fmt_pkg::qadd_lat(). No unit the mesh builds changes."
 ```
 
 ### Task 1.9: `gpnae_model`: the sigmoid ladder
@@ -1987,7 +1987,7 @@ Expected: `0`, `TABLES-SAME`, hunks only in the int8 section, `selu/tanh/relu/li
 - [ ] **Step 5: Gate report and Phase 1 close** — write `$J/runs/rs1_g2/g2_ladder_gate.log` (run names; the Step 1 lines; the three mutant verdicts; the Step 3 results including the sigmoid change counts; the depth numbers; the G3 line from Task 1.8; `GATE G2 (sigmoid ladder): PASS`). Check the four repos:
 
 ```bash
-for d in $A GPNAE/ArithmeticLibrary GPNAE SystolicMesh .; do echo "$d: $(git -C $T/$d rev-parse --abbrev-ref HEAD) $(git -C $T/$d rev-parse --short HEAD) $(git -C $T/$d status --short | wc -l) changes"; done
+for d in $A GPNAE/commonLib GPNAE SystolicMesh .; do echo "$d: $(git -C $T/$d rev-parse --abbrev-ref HEAD) $(git -C $T/$d rev-parse --short HEAD) $(git -C $T/$d status --short | wc -l) changes"; done
 for d in $A GPNAE SystolicMesh; do git -C $T/$d log --format=%B origin/main..HEAD | command grep -ci co-authored-by; done
 ```
 
@@ -2009,13 +2009,13 @@ Expected: `int8_residual` everywhere, 0 uncommitted changes except SIENNA's ` M 
 
 # Phase 2: SIENNA (after `regression_sweep` merges)
 
-Every Phase 2 path is relative to `$T` unless it starts with `$A` (ArithmeticLibrary) or `$J`. `sienna_top.sv`, `sienna_layer.sv`, `sienna_set_side.svh` and `TB_model_run.sv` are identical from `383b7e7` to the merged main `6e99e3a` (checked: `git diff --stat 383b7e7 6e99e3a` on them is empty), so their line numbers below are the merged main's; `regression.py`, `Makefile`, `TB_sienna_top.sv` and `model_runner.py` were rewritten by `regression_sweep`, so their steps name functions, not lines (checked on `6e99e3a`: `SiennaSpec.points/parse/argv/verdict`, `KINDS`, `reg_lanes`, `mr.TB_KNOBS`, `mr._config_items`, `mr.write_test_config`, the Makefile's `TB_KNOBS`, `BUILD_KEY`, `check-files`, `regression/%`; `TB_sienna_top`'s `read_knobs`, `is_partial`, `act_of`, `apply_bias`, `side_now`, `stream_bounds`, `verify_slice`, `accum_null_pass`, `rq_id`/`rq_bank`/`rq_byp`; `read_word_file` from `int8_tb_util.svh`).
+Every Phase 2 path is relative to `$T` unless it starts with `$A` (commonLib) or `$J`. `sienna_top.sv`, `sienna_layer.sv`, `sienna_set_side.svh` and `TB_model_run.sv` are identical from `383b7e7` to the merged main `6e99e3a` (checked: `git diff --stat 383b7e7 6e99e3a` on them is empty), so their line numbers below are the merged main's; `regression.py`, `Makefile`, `TB_sienna_top.sv` and `model_runner.py` were rewritten by `regression_sweep`, so their steps name functions, not lines (checked on `6e99e3a`: `SiennaSpec.points/parse/argv/verdict`, `KINDS`, `reg_lanes`, `mr.TB_KNOBS`, `mr._config_items`, `mr.write_test_config`, the Makefile's `TB_KNOBS`, `BUILD_KEY`, `check-files`, `regression/%`; `TB_sienna_top`'s `read_knobs`, `is_partial`, `act_of`, `apply_bias`, `side_now`, `stream_bounds`, `verify_slice`, `accum_null_pass`, `rq_id`/`rq_bank`/`rq_byp`; `read_word_file` from `int8_tb_util.svh`).
 
 Standing rules for every Phase 2 step (Soham's, partly in the Global Constraints): every test gates on a reference and is shown able to fail; assertions sample registered terms; builds, simulations, Yosys and TensorFlow run on slurm (`L`); N = 8 and 16 at every valid tile size while testing (Soham, 2026-10-11: "test with lowest runtime tests, n=8 to 16 for each valid tile size"; `pow2_tile_sizes` gives 2, 4, 8 at N = 8 and 2, 4, 8, 16 at N = 16, listed below as `NT`), and N = 32 and 64 only in Task 2.12's final sweep after check-in, with the base tree beside them; reports are `.log`; comments are one line; no Co-Authored-By or generated-by trailers; farm tooling (`$J/cmds/*`) stays out of the repos; `make regression` takes `FMT` and `SMALL` only from its command line; the hardware stays general (runtime ADD words, any scales, zero points and clamps; no model-specific tuning). Single-point runs loop over every (N, T) of `NT="8,2 8,4 8,8 16,2 16,4 16,8 16,16"` with `for nt in $NT; do n=${nt%,*}; t=${nt#*,}; ...; done`; `res_g4_pts.sh` covers every tile size of its N by itself. A mutant needs one failing run, so mutants stay at one (N, T).
 
 Run rules (Soham, 2026-10-11, standing): every core of a node, with `make -k -j$(nproc)`; a lone small simulation (N <= 16) at `SIM_THREADS=1`, a large point (N >= 32) on its own node with its threads; `TRACE=0` always; SIENNA SMALL=1 split by format over nodes (one `res_g4_pts.sh` run per format and N); N = 8 and 16 only until the final sweep; one writer per tree at a time (no two tasks or jobs commit in `$T` together).
 
-True-function gates (Tasks 1.15a and 1.15b, `truth.py` in ArithmeticLibrary's `Common/models`): every Phase 2 test also passes them, per stage of every pass (matmul within 1% of sum|ab| in the floats and exact in int8 on the int32-wrapped sum, bf16 narrowing, requantize within 1 LSB of round(real), each activation within the waiver against its float64 function, max pooling and dropout exact). The residual ADD stage gets its own gate (Task 2.6), the one stage that is not a true-function gate: spec Decision 1 makes int8 ADD bit-exact to TFLite's reference kernel, and `truth.gate_add` says so where it is defined.
+True-function gates (Tasks 1.15a and 1.15b, `truth.py` in commonLib's `Common/models`): every Phase 2 test also passes them, per stage of every pass (matmul within 1% of sum|ab| in the floats and exact in int8 on the int32-wrapped sum, bf16 narrowing, requantize within 1 LSB of round(real), each activation within the waiver against its float64 function, max pooling and dropout exact). The residual ADD stage gets its own gate (Task 2.6), the one stage that is not a true-function gate: spec Decision 1 makes int8 ADD bit-exact to TFLite's reference kernel, and `truth.gate_add` says so where it is defined.
 
 Expected differences against the base tree (6e99e3a), with their causes, in every base-against-branch comparison (Tasks 2.2, 2.11, 2.12, and the perf report): bf16 words in tests with a sigmoid, tanh or SELU set, and bf16 cycles in tests with a sigmoid, tanh or SELU set, the shared fp32 tail (Tasks 1.14a and 1.16: `--words-acts sigmoid,tanh,selu --cycles-acts sigmoid,tanh,selu`); fp32 words in tests with a tanh set, where tanh(x) = x below T_TINY (Task 1.16: `--words-acts tanh`); int8 words in tests with a sigmoid set (GPNAE's ladder) or a SELU set (Task 1.16's block-float post stage: `--words-acts sigmoid,selu`). Since Task 2.6b (Soham's fork F4, 2026-10-17), int8 words may differ in every test: the generic `int8Requantizer` and `int8QuantizedAdder` replace TFLite's arithmetic, so the tests that set `req_random` redraw their requantize words from the new mantissa and shift ranges (their scales differ by design) and every other test moves by rounding at ties (round half up of the exact product); `res_cmp_points.py --words-acts '*' --split req_random` counts them per test in the two groups, every changed word is judged by the run's own true-function gates, and int8 cycles and results stay identical. Not allowed, since nothing should change: int8 ReLU through the lane (Task 1.16 fixed the lane's standalone ReLU, which SIENNA does not use: it runs int8 ReLU as the requantize clamp) and tfliteRequant's saturating left shift (no change inside TFLite's defined range). Points that exist only on the branch (`pipeline-ck0`, `pipeline-b2b`, `pipeline-ck0-b2b`, `model-ck0`, `gemm-ck0`, `tflite-ck0`, `residual`, `add-lanes`, `rq-lanes`) have no base counterpart: they are gated on their own verdicts, not compared.
 
@@ -2032,19 +2032,19 @@ Phase 1 sits on the merged main (the controller rebased it on 2026-10-11) and is
 - [ ] **Step 1: Check the branch state** (login node, git only)
 
 ```bash
-for d in . GPNAE SystolicMesh $A GPNAE/ArithmeticLibrary; do git -C $T/$d remote get-url origin; git -C $T/$d fetch origin main; done
-for d in . GPNAE SystolicMesh $A GPNAE/ArithmeticLibrary; do
+for d in . GPNAE SystolicMesh $A GPNAE/commonLib; do git -C $T/$d remote get-url origin; git -C $T/$d fetch origin main; done
+for d in . GPNAE SystolicMesh $A GPNAE/commonLib; do
   printf '%-28s %s %s main=%s %s dirty=%s\n' $d "$(git -C $T/$d branch --show-current)" "$(git -C $T/$d rev-parse --short HEAD)" \
     "$(git -C $T/$d rev-parse --short origin/main)" "$(git -C $T/$d merge-base --is-ancestor origin/main HEAD && echo on-main || echo OFF-MAIN)" \
     "$(git -C $T/$d status --short | wc -l)"
 done
-git -C $T ls-tree HEAD GPNAE SystolicMesh | awk '{print $4, substr($3, 1, 7)}'; git -C $T/SystolicMesh rev-parse --short HEAD:ArithmeticLibrary
+git -C $T ls-tree HEAD GPNAE SystolicMesh | awk '{print $4, substr($3, 1, 7)}'; git -C $T/SystolicMesh rev-parse --short HEAD:commonLib
 for d in GPNAE SystolicMesh $A; do echo "$d $(git -C $T/$d rev-list --count origin/main..int8_residual)"; done
 command grep -oE 'Task 1\.(14a|15a|15b|15c|16): complete' /proj/scratch/spramanik/n8_fix/.superpowers/sdd/implementation-plan/progress.md | sort -u | wc -l
 git -C $T/GPNAE rev-parse --short int8_residual | tee $J/runs/res_g14.txt
 ```
 
-Expected: every `remote get-url` prints a `github.com` URL (if one prints a path, fetch from `git@github.com:SoHam-56/<repo>.git main` and compare with `FETCH_HEAD` instead); `.` `int8_residual fe4d399 main=6e99e3a on-main dirty=0` (or the controller's later plan-sync commit on top of fe4d399, touching only `.claude/skills/sienna-int8-residual`); `GPNAE int8_residual c9aa860 main=22f0b44`, `SystolicMesh int8_residual cb2cf59 main=2bf84b9`, both ArithmeticLibrary checkouts `int8_residual a3ced4e main=815feba`, each `on-main dirty=0`; SIENNA's pointers `GPNAE c9aa860` and `SystolicMesh cb2cf59`, SystolicMesh's library pointer `a3ced4e`; branch commits `GPNAE 53`, `SystolicMesh 15`, `SystolicMesh/ArithmeticLibrary 27`; the ledger count `5`; `c9aa860` saved as G14. Any other head means the branch moved since this pass: stop and ask the controller.
+Expected: every `remote get-url` prints a `github.com` URL (if one prints a path, fetch from `git@github.com:SoHam-56/<repo>.git main` and compare with `FETCH_HEAD` instead); `.` `int8_residual fe4d399 main=6e99e3a on-main dirty=0` (or the controller's later plan-sync commit on top of fe4d399, touching only `.claude/skills/sienna-int8-residual`); `GPNAE int8_residual c9aa860 main=22f0b44`, `SystolicMesh int8_residual cb2cf59 main=2bf84b9`, both commonLib checkouts `int8_residual a3ced4e main=815feba`, each `on-main dirty=0`; SIENNA's pointers `GPNAE c9aa860` and `SystolicMesh cb2cf59`, SystolicMesh's library pointer `a3ced4e`; branch commits `GPNAE 53`, `SystolicMesh 15`, `SystolicMesh/commonLib 27`; the ledger count `5`; `c9aa860` saved as G14. Any other head means the branch moved since this pass: stop and ask the controller.
 
 Then the CLI, which every later step uses (login node, pure Python):
 
@@ -2066,9 +2066,9 @@ Expected: no `diff` output; `3` (Decisions 4, 5 and 6). Otherwise stop: Phase 2 
 
 - [ ] **Step 3: Done — GPNAE's int8 verdict.** The int8 lane's verdict needs `BITEXACT: PASS` and `ACCURACY: PASS` and fails on `^ACCURACY: FAIL` (GPNAE `regression.py` `LaneSpec.verdict`; `test_regression_sweep.py` checks the line and the exit code; Tasks 1.15a and 1.16). Check only (login node): `command grep -cF 'r"^BITEXACT: PASS", r"^ACCURACY: PASS"), (r"^ACCURACY: FAIL",)' $T/GPNAE/regression.py` → `1`; `cd $T/GPNAE && python3 -B test_regression_sweep.py | tail -1` → `ALL <n> PASSED`. No commit.
 
-- [ ] **Step 4: Done — Phase 1's gates on the branch.** Recorded in the ledger: ArithmeticLibrary `make regression` 39 of 39 at a3ced4e (Task 1.16), GPNAE `make -j8 regression` 10 of 10 at c9aa860 (`rs1_lf_r1_gpnae`), SystolicMesh SMALL=1 45 of 45 (Task 1.16), SIENNA SMALL=1 148 of 148 (Task 1.15c, `rs1_b2b_*`, GPNAE baa5148; the c9aa860 bump changed checks and docs only). No run here.
+- [ ] **Step 4: Done — Phase 1's gates on the branch.** Recorded in the ledger: commonLib `make regression` 39 of 39 at a3ced4e (Task 1.16), GPNAE `make -j8 regression` 10 of 10 at c9aa860 (`rs1_lf_r1_gpnae`), SystolicMesh SMALL=1 45 of 45 (Task 1.16), SIENNA SMALL=1 148 of 148 (Task 1.15c, `rs1_b2b_*`, GPNAE baa5148; the c9aa860 bump changed checks and docs only). No run here.
 
-- [ ] **Step 5: Done — the reference tree, the job scripts and the reference runs** (2026-10-11, ledger "Task 2.0 Step 5: done early" and `task-2.0-step5-report.md`): `TB=/proj/scratch/spramanik/int8_res_base` at 6e99e3a (GPNAE 22f0b44, SystolicMesh 2bf84b9, ArithmeticLibrary 815feba); `rs2_base_{fp32,bf16,int8}_n8` and `_n16` (84 points, all PASS); `rs2_base_ck0_int8_8`, `_16`, `_32` and `rs2_base_gptfl` (exit 0); `rs2_base_*_n32` cancelled (N = 32 moves to Task 2.12). The base tree has no -ck0 or -b2b point and no truth gate: the branch's -ck0, -b2b and -ck0-b2b points are gated on their own verdicts, not compared. The two scripts as they stand (local):
+- [ ] **Step 5: Done — the reference tree, the job scripts and the reference runs** (2026-10-11, ledger "Task 2.0 Step 5: done early" and `task-2.0-step5-report.md`): `TB=/proj/scratch/spramanik/int8_res_base` at 6e99e3a (GPNAE 22f0b44, SystolicMesh 2bf84b9, commonLib 815feba); `rs2_base_{fp32,bf16,int8}_n8` and `_n16` (84 points, all PASS); `rs2_base_ck0_int8_8`, `_16`, `_32` and `rs2_base_gptfl` (exit 0); `rs2_base_*_n32` cancelled (N = 32 moves to Task 2.12). The base tree has no -ck0 or -b2b point and no truth gate: the branch's -ck0, -b2b and -ck0-b2b points are gated on their own verdicts, not compared. The two scripts as they stand (local):
 
 `$J/cmds/res_g4_pts.sh` (decided, controller ruling Q5; a passing `make regression/<point>` deletes its private copy, so the pipeline kind runs in place to keep its per-test logs; `make regression-summary` expects every N, so this script counts the points' own verdicts instead; every core of the node: pipelines one at a time, single-threaded at N = 8 and 16 and on every core from N = 32, the other points side by side under make -k -j nproc; the run rules of the preamble):
 
@@ -2196,7 +2196,7 @@ Expected (login node, the scripts' own controls): `0 reference tests ...`, `DIFF
 
 - [ ] **Step 6: No commit.**
 
-### Task 2.1: ArithmeticLibrary's regression points for `Add`, and the variables a point drops
+### Task 2.1: commonLib's regression points for `Add`, and the variables a point drops
 
 **Files:**
 - Modify: `$A/regression.py` (`POINTS`, `LINT_RUNS`, `ArilSpec.drop`, two self-tests)
@@ -2260,11 +2260,11 @@ git -C $T/$A add regression.py
 git -C $T/$A commit -m "make regression: a point drops the caller's ROUNDING, RANDOM and ORACLE, which Add's Makefile takes with ?= (an exported RANDOM shrank Add/both's random vectors silently). Self-test test_point_drops_unit_variables (failed before)."
 ```
 
-- [ ] **Step 5: Run, then the pointers** — `L rs2_aril_reg2 32 6 make -C SystolicMesh/ArithmeticLibrary regression PYTHON=$J/venv/bin/python` → `ARITHMETICLIBRARY REGRESSION PASS: 44 of 44 gated points passed`, the five `Add/*` rows PASS. Then:
+- [ ] **Step 5: Run, then the pointers** — `L rs2_aril_reg2 32 6 make -C SystolicMesh/commonLib regression PYTHON=$J/venv/bin/python` → `COMMONLIB REGRESSION PASS: 44 of 44 gated points passed`, the five `Add/*` rows PASS. Then:
 
 ```bash
-git -C $T/GPNAE/ArithmeticLibrary fetch $T/$A int8_residual && git -C $T/GPNAE/ArithmeticLibrary merge --ff-only FETCH_HEAD
-for r in GPNAE SystolicMesh; do git -C $T/$r add ArithmeticLibrary && git -C $T/$r commit -m "Bump ArithmeticLibrary a3ced4e -> $(git -C $T/$A rev-parse --short HEAD): its make regression runs tfliteAdd's bench and checkers (run rs2_aril_reg2) and drops a caller's ROUNDING, RANDOM and ORACLE. Nothing this repo builds changes."; done
+git -C $T/GPNAE/commonLib fetch $T/$A int8_residual && git -C $T/GPNAE/commonLib merge --ff-only FETCH_HEAD
+for r in GPNAE SystolicMesh; do git -C $T/$r add commonLib && git -C $T/$r commit -m "Bump commonLib a3ced4e -> $(git -C $T/$A rev-parse --short HEAD): its make regression runs tfliteAdd's bench and checkers (run rs2_aril_reg2) and drops a caller's ROUNDING, RANDOM and ORACLE. Nothing this repo builds changes."; done
 git -C $T/GPNAE log --oneline $(cat $J/runs/res_g14.txt)..int8_residual; git -C $T/GPNAE rev-parse --short int8_residual | tee $J/runs/res_g21.txt
 ```
 
@@ -2284,7 +2284,7 @@ Expected: one commit (this bump; Task 2.0 makes none); the head, G21, is in `$J/
 make -s -C $T list-files | command grep -c 'Add/src/tfliteAdd.sv'; command grep -c 'Add/src/tfliteAdd.sv' $T/synth/sienna_rtl.f
 ```
 
-Expected now: `0` and `0`. Then, in the `Makefile`, after `Requant/src/tfliteRequant.sv` in `SM_LIB_FILES` add `	Add/src/tfliteAdd.sv` (the line before gets its ` \`), and in `synth/sienna_rtl.f` after `SystolicMesh/ArithmeticLibrary/Requant/src/tfliteRequant.sv` add `SystolicMesh/ArithmeticLibrary/Add/src/tfliteAdd.sv`; rerun → `1` and `1`, and `make -C $T check-files` (login node, file existence only) → `All <n> files present.` (one more than before).
+Expected now: `0` and `0`. Then, in the `Makefile`, after `Requant/src/tfliteRequant.sv` in `SM_LIB_FILES` add `	Add/src/tfliteAdd.sv` (the line before gets its ` \`), and in `synth/sienna_rtl.f` after `SystolicMesh/commonLib/Requant/src/tfliteRequant.sv` add `SystolicMesh/commonLib/Add/src/tfliteAdd.sv`; rerun → `1` and `1`, and `make -C $T check-files` (login node, file existence only) → `All <n> files present.` (one more than before).
 
 - [ ] **Step 2: Bump the pointers** — `git -C $T add GPNAE SystolicMesh`, then (G14 from Task 2.0, G21 from Task 2.1 Step 5):
 
@@ -2320,7 +2320,7 @@ Expected: both `wc -l` print `0` (G3: SystolicMesh's `src/` and the multiplier, 
 
 ```bash
 git -C $T add GPNAE SystolicMesh Makefile synth/sienna_rtl.f
-git -C $T commit -m "Bump GPNAE and SystolicMesh to Task 2.1's ArithmeticLibrary (make regression runs tfliteAdd's bench and checkers); the Makefile and synth/sienna_rtl.f list tfliteAdd.sv (unused until add_lanes). G3: SystolicMesh's src/ and the library units it builds are unchanged since main. Against the base tree 6e99e3a at N = 8 and 16, every tile size: fp32 <a>, bf16 <b> and int8 <c> words and bf16 <d> sigmoid cycles differ, all in the expected tests (Tasks 1.14a, 1.16 and the int8 ladder); runs rs2_bump_{fp32,bf16,int8}_n{8,16}."
+git -C $T commit -m "Bump GPNAE and SystolicMesh to Task 2.1's commonLib (make regression runs tfliteAdd's bench and checkers); the Makefile and synth/sienna_rtl.f list tfliteAdd.sv (unused until add_lanes). G3: SystolicMesh's src/ and the library units it builds are unchanged since main. Against the base tree 6e99e3a at N = 8 and 16, every tile size: fp32 <a>, bf16 <b> and int8 <c> words and bf16 <d> sigmoid cycles differ, all in the expected tests (Tasks 1.14a, 1.16 and the int8 ladder); runs rs2_bump_{fp32,bf16,int8}_n{8,16}."
 ```
 
 (`<a>`..`<d>` are the comparisons' counts.)
@@ -2463,7 +2463,7 @@ def tflite_add_codes(q1, q2, add: dict) -> np.ndarray:
 
 // add_lanes against ipu.tflite_add (add_lanes.mem): per set its ADD words, per beat each lane's q1 and q2; the tag rides qadd_lat() cycles.
 module TB_add_lanes;
-  localparam int NUM_LANES = 32, SETS = 6, PER = 8, TAG_W = 16, LAT = sienna_fmt_pkg::qadd_lat();
+  localparam int NUM_LANES = 32, SETS = 6, PER = 8, TAG_W = 16, LAT = fmt_pkg::qadd_lat();
   logic clk_i = 0, rstn_i = 0, valid_i = 0, valid_o;
   logic [NUM_LANES-1:0][7:0] q1_i = '0, q2_i = '0, result_o;
   logic [TAG_W-1:0] tag_i = '0, tag_o;
@@ -2471,7 +2471,7 @@ module TB_add_lanes;
   logic [31:0] m1_i = '0, m2_i = '0, mo_i = '0;
   always #5 clk_i = ~clk_i;
 
-  add_lanes #(.NUM_LANES(NUM_LANES), .TAG_W(TAG_W), .ROUNDING(sienna_fmt_pkg::REQ_ROUNDING)) dut (.*);
+  add_lanes #(.NUM_LANES(NUM_LANES), .TAG_W(TAG_W), .ROUNDING(fmt_pkg::REQ_ROUNDING)) dut (.*);
 
   logic [NUM_LANES-1:0][7:0] want_q[$];
   logic [TAG_W-1:0] tag_q[$];
@@ -2553,7 +2553,7 @@ ADDL_DIR = $(VERILATOR_DIR)/add_lanes
 add-lanes:
 	$(PYTHON) regression.py --action add-vectors $(TB_DIR)/add_lanes.mem
 	$(VERILATOR) --binary --timing --assert --sv $(filter --Wno-%,$(VERILATOR_FLAGS)) --top-module TB_add_lanes --Mdir $(ADDL_DIR) \
-	  $(SM_LIB_DIR)/Common/src/sienna_fmt_pkg.sv $(SM_LIB_DIR)/Add/src/tfliteAdd.sv $(SRC_DIR)/add_lanes.sv $(TB_DIR)/TB_add_lanes.sv -o sim
+	  $(SM_LIB_DIR)/Common/src/fmt_pkg.sv $(SM_LIB_DIR)/Add/src/tfliteAdd.sv $(SRC_DIR)/add_lanes.sv $(TB_DIR)/TB_add_lanes.sv -o sim
 	set -o pipefail; cd $(TB_DIR) && $(ADDL_DIR)/sim | tee $(ADDL_DIR)/sim.log && command grep -q '^RESULT: PASSED' $(ADDL_DIR)/sim.log && \
 	  ! command grep -qE '%Error|%Fatal|Assertion [f]ailed' $(ADDL_DIR)/sim.log || { echo "TB_add_lanes: failed ($(ADDL_DIR)/sim.log)"; exit 1; }
 ```
@@ -2571,7 +2571,7 @@ and `add-lanes` to the `.PHONY` list and the help text (`make add-lanes - add_la
 module add_lanes #(
     parameter int    NUM_LANES = 32,
     parameter int    TAG_W     = 1,  // the beat's destination as sienna_top packs it: {bypass, bank, packed, element index}
-    parameter string ROUNDING  = sienna_fmt_pkg::REQ_ROUNDING
+    parameter string ROUNDING  = fmt_pkg::REQ_ROUNDING
 ) (
     input  logic                      clk_i,
     input  logic                      rstn_i,
@@ -2585,7 +2585,7 @@ module add_lanes #(
     output logic [NUM_LANES-1:0][7:0] result_o,
     output logic [TAG_W-1:0]          tag_o
 );
-  localparam int QAL = sienna_fmt_pkg::qadd_lat();
+  localparam int QAL = fmt_pkg::qadd_lat();
   logic [NUM_LANES-1:0] done;
   logic [TAG_W-1:0] tag_q[QAL];
 
@@ -2930,7 +2930,7 @@ Expected: each run FAILS its one test (`Sweep Aborted: FAIL` or `Sweep Aborted: 
 
 **Files:**
 - Modify: `src/sienna_top.sv`
-- Modify: `testbenches/TB_sienna_top.sv` (Task 2.5 review): the residual truth dumps that need this task's signals. An `R` line per hold beat: a FIFO of (set id, beat index) pushed on `wide_rd_valid && g_hold`, popped at `hold_wr_s`, writing the requantized hold word. A `Q` line per add beat: a FIFO pushed at `add_in_s`, popped on `fill_v && fill_add`, writing q1, q2 and the ADD result. Both use Task 2.5 Step 4.9's line formats. regression.py's residual truth path then gates them through `truth.gate_add` (add it in ArithmeticLibrary truth.py: bit-exact against ipu.tflite_add, Decision 1's stated exception), and `$J/cmds/t25_truth_syn.py` becomes a committed self-test of that path. The TB's guarded requantize pop (TB:1175) counts a fill with no requantize beat as a failure.
+- Modify: `testbenches/TB_sienna_top.sv` (Task 2.5 review): the residual truth dumps that need this task's signals. An `R` line per hold beat: a FIFO of (set id, beat index) pushed on `wide_rd_valid && g_hold`, popped at `hold_wr_s`, writing the requantized hold word. A `Q` line per add beat: a FIFO pushed at `add_in_s`, popped on `fill_v && fill_add`, writing q1, q2 and the ADD result. Both use Task 2.5 Step 4.9's line formats. regression.py's residual truth path then gates them through `truth.gate_add` (add it in commonLib truth.py: bit-exact against ipu.tflite_add, Decision 1's stated exception), and `$J/cmds/t25_truth_syn.py` becomes a committed self-test of that path. The TB's guarded requantize pop (TB:1175) counts a fill with no requantize beat as a failure.
 
 **Interfaces:**
 - Consumes: Task 2.3's flags and words, Task 2.4's `add_lanes`.
@@ -2968,7 +2968,7 @@ with `a_real_has_bank`'s antecedent gaining `&& !set_hold[p_next_id]`.
 ```systemverilog
     assign byp_all_in = (rq_in == PER_LANE[FCNT_W-1:0]);  // the last beat is in: the stage may leave while it drains
     // int8 residual: hold beats wait in hold_mem by beat index; add beats meet them there and go through add_lanes.
-    localparam int QAL = sienna_fmt_pkg::qadd_lat();
+    localparam int QAL = fmt_pkg::qadd_lat();
     localparam int ATW = 3 + FCNT_W;  // add_lanes' tag: {bypass, bank, packed, element index}
     logic [NUM_LANES-1:0][7:0] hold_mem[PER_LANE];  // the hold set's requantized beats (N^2 bytes); no reset, read only after its own write
     logic hold_wr, add_in, rq_out, add_v;
@@ -2982,7 +2982,7 @@ with `a_real_has_bank`'s antecedent gaining `&& !set_hold[p_next_id]`.
     assign hold_idx = tg_idx[RQL-1];
     assign hold_done   = hold_wr && (tg_idx[RQL-1] == PER_LANE[FCNT_W-1:0] - 1'b1);
     always_ff @(posedge clk_i) if (hold_wr) hold_mem[tg_idx[RQL-1]] <= rq_d;
-    add_lanes #(.NUM_LANES(NUM_LANES), .TAG_W(ATW), .ROUNDING(sienna_fmt_pkg::REQ_ROUNDING)) addl (
+    add_lanes #(.NUM_LANES(NUM_LANES), .TAG_W(ATW), .ROUNDING(fmt_pkg::REQ_ROUNDING)) addl (
         .clk_i(clk_i), .rstn_i(rstn_i), .valid_i(add_in), .q1_i(hold_mem[hold_idx]), .q2_i(rq_d),
         .tag_i({tg_byp[RQL-1], tg_bank[RQL-1], tg_pack[RQL-1], tg_idx[RQL-1]}),
         .zp1_i(g_add_w.zp1), .zp2_i(g_add_w.zp2), .m1_i(g_add_w.m1), .s1_i(g_add_w.s1), .m2_i(g_add_w.m2),
@@ -3029,7 +3029,7 @@ for f in fp32 bf16 int8; do for n in 8 16; do L rs2_r_${f}_n$n 64 24 $J/cmds/res
 
 Expected: the eight residual tests `RESULT: PASSED` at every (N, T) of `NT` (`Passed : 8 / 8`, `Sanity Clean`, seven runs), each with `[HOLD/ADD]` lines whose pairs equal the test's hold/add pairs; across the eight tests at least one non-zero count of each reachable cross (`hold release with an L3 grant`, `hold done with a bank done`) and `grants held for an add drain` > 0 (an add set's last beat with the next accept is excluded by design: `a_add_last_no_accept`, Task 2.7) in `int8_residual_then_relu_nopool` (record which crosses stay 0: a 0 is reported as not reachable at that point, as the credits work did, not hidden); no `Assertion failed`. The six tables end `points PASS`, and `python3 $J/cmds/res_cmp_points.py rs2_side_<f>_n<n> rs2_r_<f>_n<n>` (N = 8 and 16) prints `IDENTICAL` for fp32 and bf16 and, for int8, lists the eight residual tests as new and every other test identical (the ADD path carries only add-set beats).
 
-- [ ] **Step 5b: The ADD stage's truth gate** (spec Decision 1: bit-exact to TFLite's reference kernel; the one gate that is not a float64 true function). In ArithmeticLibrary's `Common/models/truth.py`, independent of `ipu.py` as the other gates are of the models:
+- [ ] **Step 5b: The ADD stage's truth gate** (spec Decision 1: bit-exact to TFLite's reference kernel; the one gate that is not a float64 true function). In commonLib's `Common/models/truth.py`, independent of `ipu.py` as the other gates are of the models:
 
 ```python
 def _srdhm(a: int, b: int) -> int:
@@ -3071,7 +3071,7 @@ def gate_add(q1, q2, w: dict, out, rounding: str = "DOUBLE") -> Result:
                          lambda k: (int(k), int(a1[k]), int(a2[k]), int(g[k]), int(x[k])))
 ```
 
-`test_truth.py` gains a test, registered as its others are, that 100 random `add_params` word sets (scales 2^-10 to 2^2, every zero point drawn, NONE, RELU and RELU6 clamps) times 256 random pairs agree with `ipu.tflite_add` in both roundings (two independent implementations), and that `gate_add` fails a result with one code off by one. Run (login node): `cd $T/$A/Common && python3 -B models/test_truth.py` → its pass line; `python3 -B models/truth.py --selftest` (or the file's own self-test entry) → pass. Commit in ArithmeticLibrary (`truth: gate_add, the int8 ADD stage bit-exact against TFLite's reference kernel on Python integers (spec Decision 1, the exception to the float64 rule); test_truth checks it against ipu.tflite_add in both roundings.`), fast-forward GPNAE's copy, bump GPNAE and SystolicMesh (`Bump ArithmeticLibrary: truth.gate_add.`), and stage SIENNA's pointers with Step 7's commits. Then the mutant (the ADD's inputs swapped, which only the add gate and the outputs can see):
+`test_truth.py` gains a test, registered as its others are, that 100 random `add_params` word sets (scales 2^-10 to 2^2, every zero point drawn, NONE, RELU and RELU6 clamps) times 256 random pairs agree with `ipu.tflite_add` in both roundings (two independent implementations), and that `gate_add` fails a result with one code off by one. Run (login node): `cd $T/$A/Common && python3 -B models/test_truth.py` → its pass line; `python3 -B models/truth.py --selftest` (or the file's own self-test entry) → pass. Commit in commonLib (`truth: gate_add, the int8 ADD stage bit-exact against TFLite's reference kernel on Python integers (spec Decision 1, the exception to the float64 rule); test_truth checks it against ipu.tflite_add in both roundings.`), fast-forward GPNAE's copy, bump GPNAE and SystolicMesh (`Bump commonLib: truth.gate_add.`), and stage SIENNA's pointers with Step 7's commits. Then the mutant (the ADD's inputs swapped, which only the add gate and the outputs can see):
 
 ```bash
 $J/cmds/res_mkmut.sh m_addswap $S ".q1_i(hold_mem[hold_idx]), .q2_i(rq_d)," ".q1_i(rq_d), .q2_i(hold_mem[hold_idx]),"
@@ -3146,7 +3146,7 @@ Expected: each run leaves `results/yd/<tag>/depth.txt` (one line per register gr
 
 and `.q1_i(hold_q)`. Hold beat j is written before add beat j reaches stage `RQL-2` (set order, `a_rq_one_set`; a hold beat being written at `RQL-1` in that cycle has a higher index), so the early read never meets its own write. In the wrapper, `.q1_i(hold_q)` with `always_ff @(posedge clk_i) if (add_in_i) hold_q <= hold_mem[rd_idx_i];`. Rerun `rs2_yd_addl_dchr` (as `rs2_yd_addl_dchr_a`) and Step 5's runs (as `rs2_res_n<n>_t<t>_a` over `NT` and `rs2_r_<f>_n<n>_a`), with the same Expected lines; Task 2.7's `m_off` then patches `hold_mem[tg_idx[RQL-2]]` to `hold_mem[tg_idx[RQL-2] + 1'b1]`.
 
-(b) Only if (a) cannot be written (stage `RQL-2` does not exist, `RQL < 2`): one more stage on the ADD path, `qadd_lat()` 7, through Task 1.3's split. In ArithmeticLibrary: `tfliteAdd` registers stage 1's products before the `RDBPOT` (`sienna_fmt_pkg::qadd_lat()` returns 7, `TB_sienna_fmt_pkg` expects 7), then `L rs2_g1_7 32 8 $J/cmds/res_g1.sh` → no `GATE-FAIL` line and `exit=0`, then the Task 2.1 Step 5 bumps and Task 2.2's pointers; rerun this step's probe and Step 5's runs. Every other beat keeps `req_lat()`, so only add beats take the extra cycle.
+(b) Only if (a) cannot be written (stage `RQL-2` does not exist, `RQL < 2`): one more stage on the ADD path, `qadd_lat()` 7, through Task 1.3's split. In commonLib: `tfliteAdd` registers stage 1's products before the `RDBPOT` (`fmt_pkg::qadd_lat()` returns 7, `TB_fmt_pkg` expects 7), then `L rs2_g1_7 32 8 $J/cmds/res_g1.sh` → no `GATE-FAIL` line and `exit=0`, then the Task 2.1 Step 5 bumps and Task 2.2's pointers; rerun this step's probe and Step 5's runs. Every other beat keeps `req_lat()`, so only add beats take the extra cycle.
 
 Record which fallback ran, and its depth numbers, in the ledger and the RTL commit's message.
 
@@ -3167,7 +3167,7 @@ Record the Step 6 depth numbers in the RTL commit's message (`add_lanes with its
 
 Design of record: `/proj/work/spramanik/sienna_report/int8_generic_design.log`; brief `.superpowers/sdd/implementation-plan/task-2.6b-brief.md`; report `task-2.6b-report.md`. Done before Task 2.7, innermost repo first.
 
-- **ArithmeticLibrary:** `Requantizer/int8Requantizer` (24-bit mantissa M, 6-bit right shift e: y = clamp(sat10(round half up of acc M 2^-e) + zp, lo, hi), 4 stages) and `QuantizedAdder/int8QuantizedAdder` (M1, M2 unsigned 32-bit on one shared shift, 6 stages), each with a bench against a C reference through DPI and a true-function check; `ipu.encode_scale`, `encode_add` (refuses max(s1, s2) / s_out >= 2^23), `activation_clamp`, and the bit-exact diagnostics `ipu.requantize` and `ipu.qadd`; `truth.requant_true`, `add_true`, `gate_requantize`, `gate_quantized_add` (the decimal rule, an empty set fails) and `gate_scale`. `Requant/`, `Add/`, the TFLite transcriptions and `REQ_ROUNDING` are gone.
+- **commonLib:** `Requantizer/int8Requantizer` (24-bit mantissa M, 6-bit right shift e: y = clamp(sat10(round half up of acc M 2^-e) + zp, lo, hi), 4 stages) and `QuantizedAdder/int8QuantizedAdder` (M1, M2 unsigned 32-bit on one shared shift, 6 stages), each with a bench against a C reference through DPI and a true-function check; `ipu.encode_scale`, `encode_add` (refuses max(s1, s2) / s_out >= 2^23), `activation_clamp`, and the bit-exact diagnostics `ipu.requantize` and `ipu.qadd`; `truth.requant_true`, `add_true`, `gate_requantize`, `gate_quantized_add` (the decimal rule, an empty set fails) and `gate_scale`. `Requant/`, `Add/`, the TFLite transcriptions and `REQ_ROUNDING` are gone.
 - **GPNAE:** POSTQ is `int8Requantizer`; `gp_mout_i [23:0]`, `gp_shout_i [5:0]`; `selu_out_params` is `encode_scale` (no left-shift special case).
 - **SIENNA:** `requant_lanes` and `add_lanes` take the new units; `add_lanes` has one `words_i` port of `sienna_add_pkg::add_words_t` (zp1, zp2, m1, m2, shift, zpo, amin, amax: 110 bits) and a `busy_o` output, and `sienna_top`'s `rq_room` and `rq_drain` read `busy_o` (`at_v` is gone); `hold_rd_idx` is `hold_idx`. `set_side_t` carries `mult [N][23:0]`, `shift [N][5:0]`, `mout [23:0]`, `shout [5:0]` and `add`. `add_<k>.mem` holds the flags and the 8 ADD words; `truth_scales.json` holds each add set's real ratios (`add`). The stage gates are `gate_requantize` on each channel's real scale, `gate_quantized_add` on the real ratios, and `gate_scale`; the tflite and tflite-pack actions gate each output on the true function and report agreement with the interpreter; `--action oracle` generates the test vehicles and reports TFLite's misses (no rounding pin). `rounding.txt` and `_check_rounding` are gone. Cycles are unchanged (req_lat 4, qadd_lat 6, busy_o equal to the old at_v).
 - **Fix round 1 (review task-2.6b-review.md):** every int8 activation gate is the decimal rule, |hw - t| <= max(10% |t|, s_out) with t clamped to the output range (truth.gate; GPNAE's accuracy_int8 at its 6.25%); the one-code form is gone. pack's int8 linear and ReLU blocks gate on the true function, and `make tflite` runs tflite --pack at N >= 16. The neutral records exist (`LayerRecord`, `AddRecord` in model_runner) with the TFLite, ONNX and PyTorch importers emitting them (ONNX and PyTorch tested on hand-built tensors only: the venv has neither package). The testbenches refuse word containers wider than their fields.
@@ -3847,7 +3847,7 @@ RQL_DIR = $(VERILATOR_DIR)/rq_lanes
 rq-lanes:
 	$(PYTHON) regression.py --action rq-vectors $(TB_DIR)/rq_lanes.mem
 	$(VERILATOR) --binary --timing --assert --sv $(filter --Wno-%,$(VERILATOR_FLAGS)) -Werror-USERFATAL --top-module TB_requant_lanes --Mdir $(RQL_DIR) \
-	  $(SM_LIB_DIR)/Common/src/sienna_fmt_pkg.sv $(SM_LIB_DIR)/Multipliers/Int/src/intMultiplier.sv $(SM_LIB_DIR)/Adders/Int/src/intAdder.sv \
+	  $(SM_LIB_DIR)/Common/src/fmt_pkg.sv $(SM_LIB_DIR)/Multipliers/Int/src/intMultiplier.sv $(SM_LIB_DIR)/Adders/Int/src/intAdder.sv \
 	  $(SM_LIB_DIR)/Requant/src/tfliteRequant.sv $(SRC_DIR)/requant_lanes.sv $(TB_DIR)/TB_requant_lanes.sv -o sim
 	set -o pipefail; cd $(TB_DIR) && $(RQL_DIR)/sim | tee $(RQL_DIR)/sim.log && command grep -q '^RESULT: PASSED' $(RQL_DIR)/sim.log && \
 	  ! command grep -qE '%Error|%Fatal|\[FATAL\]|Assertion [f]ailed' $(RQL_DIR)/sim.log || { echo "TB_requant_lanes: failed ($(RQL_DIR)/sim.log)"; exit 1; }
@@ -3874,7 +3874,7 @@ git -C $T add regression.py Makefile
 git -C $T commit -m "make regression runs the int8 unit benches once (add-lanes, and rq-lanes: TB_requant_lanes, a new make target), each passing only on its bench's lines (test_unit_points failed before; a requant_lanes mutant fails rq-lanes: rs2_mut_rql). Runs rs2_rql, rs2_pt_units."
 ```
 
-- [ ] **Step 6: G1' on int8Requantizer, the exhaustive requantize harness** (Task 2.6b's gate G1', design log `int8_generic_design.log` 2.6b-1; not run in Task 2.6b) — lane C's Fmt int8 exhaustive harness (ArithmeticLibrary `Fmt/`, branch restructure, b8d5be5 or later; 3,610,634,122 rows) ran on `tfliteRequant` only (`rs3_r5_ex_int8`: requant FAIL 98,700,021, the +zp wrap rows; `rs3_r4_rqfix_int8` with the wrap fixed: 0 misses). In a scratch copy of that ArithmeticLibrary, point the harness's requant wrapper at `$A/Requantizer/src/int8Requantizer.sv`, driving its words from each row's real scale through `ipu.encode_scale` (24-bit M, 6-bit e) instead of QuantizeMultiplier's, then `TREE=<copy> $J/cr_msgs/cr_launch.sh rs2_g1p_ex_int8 32 4 $J/cmds/rs3_s1_fmt.sh rs2_g1p_ex_int8 ex_int8`. Expected: `requant PASS`, 0 misses under the decimal rule over every row, and the other six verdicts as rs3_r5_ex_int8 (PASS, worst 0). A miss is a unit bug or an encode_scale range gap: report it with the rows before any change.
+- [ ] **Step 6: G1' on int8Requantizer, the exhaustive requantize harness** (Task 2.6b's gate G1', design log `int8_generic_design.log` 2.6b-1; not run in Task 2.6b) — lane C's Fmt int8 exhaustive harness (commonLib `Fmt/`, branch restructure, b8d5be5 or later; 3,610,634,122 rows) ran on `tfliteRequant` only (`rs3_r5_ex_int8`: requant FAIL 98,700,021, the +zp wrap rows; `rs3_r4_rqfix_int8` with the wrap fixed: 0 misses). In a scratch copy of that commonLib, point the harness's requant wrapper at `$A/Requantizer/src/int8Requantizer.sv`, driving its words from each row's real scale through `ipu.encode_scale` (24-bit M, 6-bit e) instead of QuantizeMultiplier's, then `TREE=<copy> $J/cr_msgs/cr_launch.sh rs2_g1p_ex_int8 32 4 $J/cmds/rs3_s1_fmt.sh rs2_g1p_ex_int8 ex_int8`. Expected: `requant PASS`, 0 misses under the decimal rule over every row, and the other six verdicts as rs3_r5_ex_int8 (PASS, worst 0). A miss is a unit bug or an encode_scale range gap: report it with the rows before any change.
 
 ### Task 2.10b: The performance model: the bf16 and int8 lane fixes and the residual ADD, validated against measured cycles
 
@@ -4092,7 +4092,7 @@ done
 Expected: `COPIED` four times.
 
 - [ ] **Step 4: The docs** (README style: what it is and why it is fast, no file tours; skills: what is true now)
-  - `sienna-int8-residual/SKILL.md`: a status line at the top ("Implemented and verified <date> on branch `int8_residual` in all four repos, at N = 8 and 16 at every tile size; N = 32 and 64 in the final sweep") and an "As built" section listing every departure from the spec with its reason: `qadd_lat()` (P-1), G0b in ArithmeticLibrary (P-2), the lanes' z_in = zp_o (P-3), the fit scoring on the 2a lane (P-4), two rescales per threshold (P-5), the device-protocol half of the host interface (P-6, Ruling F26; spec row D5), the test split (P-7), the dump checker (P-8), perf skipping residual tests (P-9, reversed by Task 2.10b: the model covers them), the layer cases and TFLite blocks in both mesh modes (D6), the measured change counts (int8 sigmoid words; bf16 sigmoid, tanh and SELU words and sigmoid cycles, Decision 5), the cross counts reached, the depth numbers (`tfliteAdd` 52 against 53; `add_lanes` with its drivers). Keep Decisions 4 and 5 (bf16, Soham 2026-10-10 and 2026-10-11) in its decisions list.
+  - `sienna-int8-residual/SKILL.md`: a status line at the top ("Implemented and verified <date> on branch `int8_residual` in all four repos, at N = 8 and 16 at every tile size; N = 32 and 64 in the final sweep") and an "As built" section listing every departure from the spec with its reason: `qadd_lat()` (P-1), G0b in commonLib (P-2), the lanes' z_in = zp_o (P-3), the fit scoring on the 2a lane (P-4), two rescales per threshold (P-5), the device-protocol half of the host interface (P-6, Ruling F26; spec row D5), the test split (P-7), the dump checker (P-8), perf skipping residual tests (P-9, reversed by Task 2.10b: the model covers them), the layer cases and TFLite blocks in both mesh modes (D6), the measured change counts (int8 sigmoid words; bf16 sigmoid, tanh and SELU words and sigmoid cycles, Decision 5), the cross counts reached, the depth numbers (`tfliteAdd` 52 against 53; `add_lanes` with its drivers). Keep Decisions 4 and 5 (bf16, Soham 2026-10-10 and 2026-10-11) in its decisions list.
   - `sienna-int8/SKILL.md`: status line (2b's pre-synthesis RTL part done: the residual ADD and the sigmoid ladder); the G2 line's "sigmoid 3370/65536 outside" becomes history with the new figure (0 of 65,536, a hard gate).
   - `sienna-uniform-format/SKILL.md` (Ruling F7): the bf16 activation-accuracy lines give Task 1.14's measured bf16 sigmoid, tanh and SELU figures (before and after, with run names; spec Decision 5) and say which bf16 gates are hard; the earlier figures become history.
   - `sienna-rtl`: `add_lanes.sv` in the file map; the hold and add sets in the activation stage; the trap that a hold set needs an L3 grant (and so a free activation bank) though it fills none.
@@ -4100,14 +4100,14 @@ Expected: `COPIED` four times.
   - `sienna-credits`: one line under "Rules the RTL relies on": `hold_mem` is internal to the activation stage, set order (`a_rq_one_set`) fixes its occupancy, no new link.
   - `README.md` (SIENNA): one sentence in the int8 part: residual layers add TFLite's int8 ADD bit-exactly, at full rate, in the activation stage. `$A/README.md`: the `tfliteAdd` unit in the unit list. `GPNAE/README.md`: int8 sigmoid is exact past |x| = 2.5.
 
-- [ ] **Step 5: Commit** (innermost first: ArithmeticLibrary README, then GPNAE README, pointer bumps in GPNAE and SystolicMesh for the README commit, then SIENNA; one change per commit)
+- [ ] **Step 5: Commit** (innermost first: commonLib README, then GPNAE README, pointer bumps in GPNAE and SystolicMesh for the README commit, then SIENNA; one change per commit)
 
 ```bash
 git -C $T/$A add README.md && git -C $T/$A commit -m "README: tfliteAdd, TFLite's int8 ADD, bit-exact in both roundings."
-git -C $T/GPNAE/ArithmeticLibrary fetch $T/$A int8_residual && git -C $T/GPNAE/ArithmeticLibrary merge --ff-only FETCH_HEAD
+git -C $T/GPNAE/commonLib fetch $T/$A int8_residual && git -C $T/GPNAE/commonLib merge --ff-only FETCH_HEAD
 git -C $T/GPNAE add README.md && git -C $T/GPNAE commit -m "README: the int8 sigmoid is an exact ladder past |x| = 2.5 (0 of 65536 inputs outside GPNAE's tolerance)."
-for r in GPNAE SystolicMesh; do git -C $T/$r add ArithmeticLibrary && git -C $T/$r commit -m "Bump ArithmeticLibrary to $(git -C $T/$A rev-parse --short HEAD): its README names tfliteAdd. Nothing this repo builds changes."; done
-git -C $T add GPNAE SystolicMesh && git -C $T commit -m "Bump GPNAE and SystolicMesh: README commits only (ArithmeticLibrary names tfliteAdd; GPNAE's int8 sigmoid ladder)."
+for r in GPNAE SystolicMesh; do git -C $T/$r add commonLib && git -C $T/$r commit -m "Bump commonLib to $(git -C $T/$A rev-parse --short HEAD): its README names tfliteAdd. Nothing this repo builds changes."; done
+git -C $T add GPNAE SystolicMesh && git -C $T commit -m "Bump GPNAE and SystolicMesh: README commits only (commonLib names tfliteAdd; GPNAE's int8 sigmoid ladder)."
 git -C $T add README.md .claude/skills
 git -C $T commit -m "Skills, README and report history for the int8 residual ADD and the sigmoid ladder (sienna-int8-residual as built; sienna-int8, sienna-uniform-format's bf16 sigmoid lines, sienna-rtl, sienna-tooling, sienna-credits; the G0b, G1, G2 and G4 reports, run rs2_g4)."
 ```
@@ -4129,16 +4129,16 @@ git -C $T commit -m "Skills, README and report history for the int8 residual ADD
 
 ```bash
 declare -A URL=([.]=git@github.com:SoHam-56/SIENNA.git [GPNAE]=git@github.com:SoHam-56/GPNAE.git \
-                [SystolicMesh]=git@github.com:SoHam-56/SystolicMesh.git [$A]=git@github.com:SoHam-56/ArithmeticLibrary.git)
+                [SystolicMesh]=git@github.com:SoHam-56/SystolicMesh.git [$A]=git@github.com:SoHam-56/commonLib.git)
 for d in $A GPNAE SystolicMesh .; do
   git -C $T/$d fetch ${URL[$d]} main && echo "$d: main $(git -C $T/$d rev-parse --short FETCH_HEAD), on it: $(git -C $T/$d merge-base --is-ancestor FETCH_HEAD int8_residual && echo yes || echo NO), trailers $(git -C $T/$d log --format=%B FETCH_HEAD..int8_residual | command grep -ciE 'co-authored-by|generated with')"
 done
-[ "$(git -C $T/GPNAE/ArithmeticLibrary rev-parse HEAD)" = "$(git -C $T/$A rev-parse HEAD)" ] && echo ARIL-SAME
+[ "$(git -C $T/GPNAE/commonLib rev-parse HEAD)" = "$(git -C $T/$A rev-parse HEAD)" ] && echo LIB-SAME
 ```
 
-Expected: each line `on it: yes`, `trailers 0`; `ARIL-SAME`. A `NO` means main moved since Task 2.0: stop and ask the controller.
+Expected: each line `on it: yes`, `trailers 0`; `LIB-SAME`. A `NO` means main moved since Task 2.0: stop and ask the controller.
 
-- [ ] **Step 1b: Pre-check-in cleanup** (local history rewrites before any push, with Soham's OK from Step 1; one writer in `$T`; backup refs first: `for d in . GPNAE SystolicMesh $A GPNAE/ArithmeticLibrary; do git -C $T/$d branch int8_residual_pre_cleanup int8_residual; done`)
+- [ ] **Step 1b: Pre-check-in cleanup** (local history rewrites before any push, with Soham's OK from Step 1; one writer in `$T`; backup refs first: `for d in . GPNAE SystolicMesh $A GPNAE/commonLib; do git -C $T/$d branch int8_residual_pre_cleanup int8_residual; done`)
 
 (i) Task 1.15b's bump messages that name wrong starting hashes (it ran concurrently with the tfliteRequant assertion fix; ledger). Find them:
 
@@ -4166,25 +4166,25 @@ printf '%s\n' "$m"
 
 (ii) GPNAE's int8 regression is broken inside 89eb24c..cc2f0e6 (bisect only; ledger): 89eb24c drops `selu_pos`, `selu_pos_saturates`, `SELU_POS_SAT` and `rescale_wide`, and a later commit of the range migrates their callers. Find the migrating commit: `git -C $T/GPNAE log --oneline 89eb24c..cc2f0e6 -- regression.py check_gpnae_model_int8.py fit_poly_coeffs.py`, the one whose diff removes the last use of those names (`git -C $T/GPNAE log -S selu_pos_saturates --oneline 89eb24c..cc2f0e6`). Rebuild GPNAE's branch from 89eb24c's parent with that commit folded into 89eb24c (`git cherry-pick -n 89eb24c <migration>` and `git commit -C 89eb24c`, then `git cherry-pick` of the rest in order), recording each old commit's new hash in `$J/runs/res_gpnae_map.txt` (`old new` per line); `git -C $T/GPNAE diff int8_residual_pre_cleanup HEAD | wc -l` → `0`. SIENNA's pointer commits name the old GPNAE commits, so rewrite them too: `git -C $T filter-branch -f --index-filter 'g=$(git rev-parse :GPNAE 2>/dev/null); n=$(awk -v o=$g "\$1 == o {print \$2}" /proj/work/spramanik/sienna_jobs/runs/res_gpnae_map.txt); [ -z "$n" ] || git update-index --cacheinfo 160000,$n,GPNAE' --msg-filter $J/cmds/res_fix_bump_msgs.sh origin/main..int8_residual` (the map holds full hashes). Check every SIENNA commit's GPNAE pointer is on GPNAE's branch: `for c in $(git -C $T rev-list origin/main..int8_residual); do git -C $T/GPNAE merge-base --is-ancestor $(git -C $T rev-parse $c:GPNAE) int8_residual || echo "OFF $c"; done` → no output. Then the per-commit checks on GPNAE's rebuilt range, in a separate clone (one writer per tree): `BS=/proj/scratch/spramanik/int8_res_bisect; git clone $T/GPNAE $BS && git -C $BS submodule update --init --recursive`, and for each commit `c` from the rebuilt 89eb24c to the head: `git -C $BS checkout --recurse-submodules -q $c && TREE=$BS $J/cr_msgs/cr_launch.sh rs2_gp_pc_$(git -C $BS rev-parse --short $c) 32 2 make -k -j8 regression/check-model-int8 regression/int8/lane PYTHON=$J/venv/bin/python` (each launch snapshots the clone at once, so the next checkout may follow). Expected: every run's `check-model-int8: PASS` and `int8/lane: PASS`, exit 0 (the range bisects). Delete the backup refs and the clone only with Soham's go-ahead.
 
-(iii) Task 2.6b's non-bisectable ranges (review task-2.6b-review.md I5 and M1, re-review task-2.6b-rereview.md I5; red states found by inspection, the SIENNA ones also in the ledger at rs2_g6b_q1 and rs2_g6b_q3_selftest). Run after (ii); the hashes below are as before any rewrite, so translate each through the maps. Every repository is rebuilt innermost first with `git cherry-pick` from the first changed commit's parent; each old -> new hash goes in `$J/runs/res_<repo>_map.txt` (`old new`, full hashes). A cherry-picked bump re-applies the old pointer, so re-point it before moving on: `git -C $T/<repo> update-index --cacheinfo 160000,<new>,<submodule> && git -C $T/<repo> commit --amend -C HEAD`, `<new>` the target this list names (not blindly the map entry). Each final tree must equal its backup: ArithmeticLibrary `git -C $T/$A diff int8_residual_pre_cleanup int8_residual | wc -l` → `0`; GPNAE, SystolicMesh and SIENNA, whose pointer hashes all change, `git -C $T/<repo> diff --ignore-submodules=all int8_residual_pre_cleanup int8_residual | wc -l` → `0`, and separately each head pointer equals the mapped old one: `for s in <submodules>; do o=$(git -C $T/<repo> rev-parse int8_residual_pre_cleanup:$s); n=$(git -C $T/<repo> rev-parse int8_residual:$s); [ "$n" = "$(awk -v o=$o '$1 == o {print $2}' $J/runs/res_<subrepo>_map.txt)" ] || echo "POINTER $s $n"; done` → no output (GPNAE: ArithmeticLibrary; SystolicMesh: ArithmeticLibrary; SIENNA: GPNAE, SystolicMesh). A squash keeps the first commit's message, rewritten to say what the squashed range does as one change.
+(iii) Task 2.6b's non-bisectable ranges (review task-2.6b-review.md I5 and M1, re-review task-2.6b-rereview.md I5; red states found by inspection, the SIENNA ones also in the ledger at rs2_g6b_q1 and rs2_g6b_q3_selftest). Run after (ii); the hashes below are as before any rewrite, so translate each through the maps. Every repository is rebuilt innermost first with `git cherry-pick` from the first changed commit's parent; each old -> new hash goes in `$J/runs/res_<repo>_map.txt` (`old new`, full hashes). A cherry-picked bump re-applies the old pointer, so re-point it before moving on: `git -C $T/<repo> update-index --cacheinfo 160000,<new>,<submodule> && git -C $T/<repo> commit --amend -C HEAD`, `<new>` the target this list names (not blindly the map entry). Each final tree must equal its backup: commonLib `git -C $T/$A diff int8_residual_pre_cleanup int8_residual | wc -l` → `0`; GPNAE, SystolicMesh and SIENNA, whose pointer hashes all change, `git -C $T/<repo> diff --ignore-submodules=all int8_residual_pre_cleanup int8_residual | wc -l` → `0`, and separately each head pointer equals the mapped old one: `for s in <submodules>; do o=$(git -C $T/<repo> rev-parse int8_residual_pre_cleanup:$s); n=$(git -C $T/<repo> rev-parse int8_residual:$s); [ "$n" = "$(awk -v o=$o '$1 == o {print $2}' $J/runs/res_<subrepo>_map.txt)" ] || echo "POINTER $s $n"; done` → no output (GPNAE: commonLib; SystolicMesh: commonLib; SIENNA: GPNAE, SystolicMesh). A squash keeps the first commit's message, rewritten to say what the squashed range does as one change.
 
-1. **ArithmeticLibrary** (`$A`; `GPNAE/ArithmeticLibrary` then fetches the rewritten branch from `$A`, so both copies hold the same commits):
+1. **commonLib** (`$A`; `GPNAE/commonLib` then fetches the rewritten branch from `$A`, so both copies hold the same commits):
    - Split bda294f: the truth 2-D fix stays; its deletions of `Requant/` and `Add/` move into 768c13b (at bda294f, regression.py still lists the deleted units' points).
    - Move the 2-D fix and 1c34d48 (the 1 x 1 fix) before 28b3e45, or squash them into 4b1911f, so the first pointer bumps (GPNAE 327bcbe, SystolicMesh 7f53688) already carry them. After the move, 1c34d48's map entry is that early commit (or the rewritten 4b1911f, if squashed) and is never a bump target; the range's rewritten tip is the rewritten 768c13b, which carries the int8 benches, the deletions and both fixes.
 2. **GPNAE:**
    - Squash 97126f7, 94bcdc1 and 320e3f8 into one POSTQ swap (RTL, TB and model together): at 97126f7 and 94bcdc1 the RTL takes encode_scale words while gpnae_model still emits QuantizeMultiplier's.
    - Fix the message: 94bcdc1's says regression.py stops writing REQ_ROUNDING, but 94bcdc1:regression.py:69 still writes it; 320e3f8 makes that change, so the squashed message says it once, truly.
-   - Re-point 327bcbe at the rewritten 28b3e45 (which then carries the 2-D and 1 x 1 fixes) and 958df58 at the rewritten 768c13b (the rewritten tip); 958df58 stays after the POSTQ swap because GPNAE before the swap still builds tfliteRequant, which 768c13b deletes. 7ea31ca's pointer goes through the AriL map.
-3. **SystolicMesh:** replace 7f53688, b8b26f8 and 71f59b9 with one bump to the rewritten 768c13b, the rewritten tip (b8b26f8 is named by no SIENNA commit); 38580cb's pointer goes through the AriL map.
+   - Re-point 327bcbe at the rewritten 28b3e45 (which then carries the 2-D and 1 x 1 fixes) and 958df58 at the rewritten 768c13b (the rewritten tip); 958df58 stays after the POSTQ swap because GPNAE before the swap still builds tfliteRequant, which 768c13b deletes. 7ea31ca's pointer goes through the library map.
+3. **SystolicMesh:** replace 7f53688, b8b26f8 and 71f59b9 with one bump to the rewritten 768c13b, the rewritten tip (b8b26f8 is named by no SIENNA commit); 38580cb's pointer goes through the library map.
 4. **SIENNA** (after (i)'s message fix and (ii)'s GPNAE re-pointing):
    - Keep e9da7ac first.
    - Move the two `rounding.txt` deletions out of df0e022 into 4f269dc, the host commit (at df0e022 `ROUNDING` is None and `_check_rounding` raises on every int8 golden).
-   - Squash df0e022, 1ecbdc7, 84a760c, 4f269dc and c738a3c into one atomic swap whose GPNAE and SystolicMesh pointers already carry the fixed AriL (1ecbdc7's TBs miss the new ports, 84a760c's host writes old words, 4f269dc's pointers carry AriL 28b3e45 without the 2-D and 1 x 1 fixes). M1: the latency-independent refactors may go ahead of the swap as their own commits, each green on tfliteAdd: busy_o with the at_v removal, and hold_rd_idx to hold_idx.
+   - Squash df0e022, 1ecbdc7, 84a760c, 4f269dc and c738a3c into one atomic swap whose GPNAE and SystolicMesh pointers already carry the fixed library (1ecbdc7's TBs miss the new ports, 84a760c's host writes old words, 4f269dc's pointers carry library 28b3e45 without the 2-D and 1 x 1 fixes). M1: the latency-independent refactors may go ahead of the swap as their own commits, each green on tfliteAdd: busy_o with the at_v removal, and hold_rd_idx to hold_idx.
    - Keep 7ff05c6 (docs) after the swap.
    - Squash 2e15006 into 3fe01f4: 3fe01f4's zero-context staging put the tflite pack verdict at the end of regression.py, so at 3fe01f4 an N >= 16 tflite point is judged without its TFLITE_PACK line and test_point_verdicts fails.
    - Re-point the bumps 2328ee3 and 201a54f through the GPNAE and SystolicMesh maps, then run (i)'s message filter again.
    - Fix round 1 and 2's bundles stay as they are, each one review item and green at its commit: 3fe01f4 (pack's truth gate and tflite --pack), c2269a2 (the records, the three importers and M2), 4524a71 (explicit pads, the importer refusals, N5 and N6). Fix round 2 adds nothing non-bisectable.
-5. **Checks:** every pointer in every repository names a commit on its submodule's rewritten branch (the `merge-base --is-ancestor` loop of (ii), for GPNAE, SystolicMesh and both ArithmeticLibrary pointers) → no output; in the bisect clone `$BS` of (ii), per rewritten commit `c`: ArithmeticLibrary `make -k -j8 regression`, GPNAE `regression/check-model-int8 regression/int8/lane`, SIENNA `regression/selftest regression/int8/N8_T2/pipeline regression/int8/N8_T2/tflite regression/int8/N8_T2/pack`, each launched as `rs2_bis_<repo>_<short>` through `cr_launch.sh` with `TREE=$BS`. Expected: every run PASS, exit 0 (each range bisects). Delete the backup refs only with Soham's go-ahead.
+5. **Checks:** every pointer in every repository names a commit on its submodule's rewritten branch (the `merge-base --is-ancestor` loop of (ii), for GPNAE, SystolicMesh and both commonLib pointers) → no output; in the bisect clone `$BS` of (ii), per rewritten commit `c`: commonLib `make -k -j8 regression`, GPNAE `regression/check-model-int8 regression/int8/lane`, SIENNA `regression/selftest regression/int8/N8_T2/pipeline regression/int8/N8_T2/tflite regression/int8/N8_T2/pack`, each launched as `rs2_bis_<repo>_<short>` through `cr_launch.sh` with `TREE=$BS`. Expected: every run PASS, exit 0 (each range bisects). Delete the backup refs only with Soham's go-ahead.
 
 - [ ] **Step 2: Push, innermost first, each verified against GitHub** (after Soham's OK, not before; `URL` from Step 1)
 
@@ -4196,7 +4196,7 @@ for d in $A GPNAE SystolicMesh .; do
 done
 ```
 
-Expected: `PUSHED` four times (ArithmeticLibrary, GPNAE, SystolicMesh, SIENNA), each remote head equal to the local one; only then say "pushed". `GPNAE/ArithmeticLibrary` holds the same commit as `$A` (`ARIL-SAME`), so one ArithmeticLibrary push serves both. A `PUSH-FAIL` or `MISMATCH` stops the loop before any outer repository is pushed (each pointer must name a pushed commit); report it. (ArithmeticLibrary's library push needs the SSH URL, memory: SIENNA repo layout.) No merge into main follows here.
+Expected: `PUSHED` four times (commonLib, GPNAE, SystolicMesh, SIENNA), each remote head equal to the local one; only then say "pushed". `GPNAE/commonLib` holds the same commit as `$A` (`LIB-SAME`), so one commonLib push serves both. A `PUSH-FAIL` or `MISMATCH` stops the loop before any outer repository is pushed (each pointer must name a pushed commit); report it. (commonLib's library push needs the SSH URL, memory: SIENNA repo layout.) No merge into main follows here.
 
 - [ ] **Step 3: The N = 32 and N = 64 sweep** (all formats, both mesh modes; after check-in only; Soham 2026-10-11: testing stops at N = 16, so N = 32 runs here too)
 

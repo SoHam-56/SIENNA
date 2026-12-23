@@ -5,7 +5,7 @@ source gives one. All cycle counts are Verilator RTL simulation. GFLOPS figures 
 which no timing run supports.
 
 Conventions:
-- Repos: S = SIENNA, SM = SystolicMesh, G = GPNAE, AL = ArithmeticLibrary (SM's copy).
+- Repos: S = SIENNA, SM = SystolicMesh, G = GPNAE, AL = commonLib (SM's copy).
 - Dates are commit author dates (UTC-7). History file dates are local write dates and can differ by one day.
 - `H:<name>` = `history/2026-09-xx_<name>.txt`. `B2B` = `sienna-back-to-back/SKILL.md`. `UF` = `sienna-uniform-format/SKILL.md`.
   `VER` = `sienna-rtl/references/verification.md`. `TODAY` = the caller's 2026-09-28 measurements.
@@ -141,7 +141,7 @@ construction (in-order stages, no reorder buffer). Credits: `MAX_SETS_IN_FLIGHT 
 |---|---|---|---|---|---|---|
 | 09-26 | AL, SM, S | AL 49e484b; SM 1302351; S 534d6bd, 51b2f89, 14736ab, a9e43e9, 1702583 (bf16 branch) | Mixed bf16: A/B operands in bf16 (fpMulWiden, exact product into fp32); sums, GPNAE, pooling, results fp32 | First narrow format | fpMulWiden 0 mismatches (203,366 bf16 / 200,546 fp16 products). fp32 cycles identical on 27 tests; bf16 27/27 at N=16, each set 5 cycles shorter (multiplier 8 -> 3). Storage estimate N=16 207 -> 133 KiB (estimate, not synthesis) | commits; H:synthesis_readiness §5 |
 | 09-27 | S | 7878a24 | Uniform-format design approved: one format per build (EXP_W/MAN_W), truncating units, format package, bit-exact golden | Replace mixed precision | Design only | commit; UF |
-| 09-28 | AL | 77550e1 ... d97e270 | sienna_fmt_pkg, fpu.py model, fpMultiplier and fpAdder at any width (truncating), SoftFloat and Vivado TBs | Narrow units with fp32-grade DV | G1 PASS: at (8,23) 205,776 vectors identical to fp32 units; bf16 exhaustive 2^32 pairs, 0 errors per unit; mul_lat 3 (bf16) vs 8, add_lat 5 | H:aril_gate |
+| 09-28 | AL | 77550e1 ... d97e270 | fmt_pkg, fpu.py model, fpMultiplier and fpAdder at any width (truncating), SoftFloat and Vivado TBs | Narrow units with fp32-grade DV | G1 PASS: at (8,23) 205,776 vectors identical to fp32 units; bf16 exhaustive 2^32 pairs, 0 errors per unit; mul_lat 3 (bf16) vs 8, add_lat 5 | H:fl_gate |
 | 09-28 | G | b2d6f10 ... 41cad2d | barrel_mac, gpnae_tail, gpnae_poly in the build's format; bf16 coefficient refit (degrees 3/5/4 vs fp32 8/6/8) | fp32 degrees gave bf16 worst errors 5.3% / 21.7% / 331% | G2: bf16 bit-exact against model; worst error SELU 2.82%, sigmoid 7.22% (12.68% range 8), tanh 8.59% vs 6.25% tolerance (open decision). GPNAE TB cycles per input fp32 -> bf16: 18 -> 18, 16 -> 16, 20 -> 19 | H:gpnae_gate; H:poly_coeffs_fit |
 | 09-28 | SM, S | SM 7b925b9 ... 1cdfd49; S 42a87db, 5412178, 7bbcaf1, a95cc56, 39b5be9, 180c54d, bfd3383, d6b1474, e67d68e, 43e2d62, 5d9e0b6, 61336d4, 84c7611, bc762c0, 332a971 | Mesh, Maxpool (float compare, -inf pad at any width), dropout, top levels, testbenches, regression, model_runner, gemm_sweep, perf_analysis in one format; bit-exact mesh model; zero-row and signed-zero tests | Uniform bf16 end to end | N=16 T=4 cycles per set fp32 -> bf16: ident_selu 215 -> 157, random_sigm 273 -> 198, random_tanh 263 -> 190, conv_basic_selu 215 -> 157. bf16 GEMM error vs float64 grows with K: 6% at 256, 23% at 1024, 50% at 3072 | TODAY; UF |
 

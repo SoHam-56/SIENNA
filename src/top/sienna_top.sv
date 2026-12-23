@@ -18,13 +18,13 @@ module sienna_top #(
     // has copied it, H = 2 * N^2 / NUM_LANES + REQUANT_LATENCY + 5 cycles (fill, int8's requantize drain, copy, handshakes), while sets come
     // at best every I = max(N^2 / HOST_WORDS, N^2 / NUM_LANES) + 3 cycles (host rows or result beats): max(2, ceil(H / I)). Floats: 2 at
     // every N; int8 at REQUANT_LATENCY 11: 2 at N 8 and 16, 3 from N 32 (2 held int8 N 32 ReLU at 40.5 cycles per set against 36). Derived.
-    parameter int ACT_HOLD_BANKS    = ((2 * (N * N / NUM_LANES) + sienna_fmt_pkg::REQUANT_LATENCY + 5 + ((N * N / HOST_WORDS > N * N / NUM_LANES) ? N * N / HOST_WORDS : N * N / NUM_LANES) + 3 - 1) / (((N * N / HOST_WORDS > N * N / NUM_LANES) ? N * N / HOST_WORDS : N * N / NUM_LANES) + 3) > 2)
-                                      ? (2 * (N * N / NUM_LANES) + sienna_fmt_pkg::REQUANT_LATENCY + 5 + ((N * N / HOST_WORDS > N * N / NUM_LANES) ? N * N / HOST_WORDS : N * N / NUM_LANES) + 3 - 1) / (((N * N / HOST_WORDS > N * N / NUM_LANES) ? N * N / HOST_WORDS : N * N / NUM_LANES) + 3) : 2,
+    parameter int ACT_HOLD_BANKS    = ((2 * (N * N / NUM_LANES) + fmt_pkg::REQUANT_LATENCY + 5 + ((N * N / HOST_WORDS > N * N / NUM_LANES) ? N * N / HOST_WORDS : N * N / NUM_LANES) + 3 - 1) / (((N * N / HOST_WORDS > N * N / NUM_LANES) ? N * N / HOST_WORDS : N * N / NUM_LANES) + 3) > 2)
+                                      ? (2 * (N * N / NUM_LANES) + fmt_pkg::REQUANT_LATENCY + 5 + ((N * N / HOST_WORDS > N * N / NUM_LANES) ? N * N / HOST_WORDS : N * N / NUM_LANES) + 3 - 1) / (((N * N / HOST_WORDS > N * N / NUM_LANES) ? N * N / HOST_WORDS : N * N / NUM_LANES) + 3) : 2,
     // Lane sets per barrel group (sienna_pipe's JOIN, gpnae_pkg::lane_join): ceil((HORNER_STEP_LATENCY + 1) / n) for n = N^2 / NUM_LANES words
     // a lane, capped at the lane's K / n and FIFO / n (both 32 words), 1 from n = 32. Derived: not for overriding.
     parameter int LANE_JOIN         = (N * N / NUM_LANES >= 32) ? 1
-                                      : ((sienna_fmt_pkg::HORNER_STEP_LATENCY + N * N / NUM_LANES) / (N * N / NUM_LANES) > 32 / (N * N / NUM_LANES))
-                                      ? 32 / (N * N / NUM_LANES) : (sienna_fmt_pkg::HORNER_STEP_LATENCY + N * N / NUM_LANES) / (N * N / NUM_LANES),
+                                      : ((fmt_pkg::HORNER_STEP_LATENCY + N * N / NUM_LANES) / (N * N / NUM_LANES) > 32 / (N * N / NUM_LANES))
+                                      ? 32 / (N * N / NUM_LANES) : (fmt_pkg::HORNER_STEP_LATENCY + N * N / NUM_LANES) / (N * N / NUM_LANES),
     // ... and at least LANE_JOIN + 2: the sets waiting to fill a group hold a bank each, one more is being fed, one is with pooling. Where
     // sets join (LANE_JOIN > 1), 3 LANE_JOIN + 2: a group takes LANE_JOIN sets (gpnae SET_MAX), the overlapped lane holds two groups, and
     // the third's sets queue meanwhile, so the lanes never wait a refill (credits grow with it). 2 LANE_JOIN + 2 with groups free to grow
@@ -73,32 +73,32 @@ module sienna_top #(
     input logic [LFSR_WIDTH-1:0]    cfg_seed_i,
     // Where the build has them (int8; 1-bit dummies in floats): the layer's requantize and lane words (D-2), and the residual ADD's
     // words, whose in1_zero_point is ignored for cfg_lane_i's zero_point, the conv output's
-    input sienna_fmt_pkg::lane_entry_t cfg_lane_i,
-    input sienna_fmt_pkg::add_params_t cfg_add_i,
+    input fmt_pkg::lane_entry_t cfg_lane_i,
+    input fmt_pkg::add_params_t cfg_add_i,
     // Packing, taken with cfg_load_i: every set of the layer is packed this way (sienna-packing)
     input logic [2:0]                                 cfg_pack_shift_i,
     input logic [N/2-1:0][$clog2(PACK_ENTRIES)-1:0]   cfg_pack_map_i,
     input logic [PACK_ENTRIES-1:1][CONTROL_WIDTH-1:0] cfg_pack_act_i,
-    input sienna_fmt_pkg::lane_entry_t [PACK_ENTRIES-1:1] cfg_pack_lane_i,  // entries 1..: requantize and lane words, as cfg_lane_i
+    input fmt_pkg::lane_entry_t [PACK_ENTRIES-1:1] cfg_pack_lane_i,  // entries 1..: requantize and lane words, as cfg_lane_i
     output logic                    busy_o,
     output logic                    done_o,  // one cycle: the layer's last result has left
     credit_link_if.consumer         a_rows,  // L10: one row of N words per put (sienna_sched's contract)
     credit_link_if.consumer         w_rows,  // L10: the weight stream, one row of N words per put
-    input logic [N-1:0][sienna_fmt_pkg::ACC_DATA_WIDTH-1:0] w_bias_i,  // int8 only: with each block's bias row on the weight stream
-    input sienna_fmt_pkg::requant_scale_t [N-1:0] w_req_scale_i,  // int8 only: per channel, the requantize scale, with each block's bias row
+    input logic [N-1:0][fmt_pkg::ACC_DATA_WIDTH-1:0] w_bias_i,  // int8 only: with each block's bias row on the weight stream
+    input fmt_pkg::requant_scale_t [N-1:0] w_req_scale_i,  // int8 only: per channel, the requantize scale, with each block's bias row
     output logic                    set_done_o,  // a set left the pipeline with its last word (partial sums leave with no results)
 
     // ── The set contract (SET_PORT = 1), per copy where noted ──
     credit_link_if.consumer         host[COPIES],  // L0 per copy: a put per set, data its sideband (sienna_set_side.svh); put only the copy whose turn it is (copy_sel_o)
-    input logic [N-1:0][sienna_fmt_pkg::ACC_DATA_WIDTH-1:0] bias_i,  // with the put: added to column c when the sideband's bias_valid is set; floats: the row widened
+    input logic [N-1:0][fmt_pkg::ACC_DATA_WIDTH-1:0] bias_i,  // with the put: added to column c when the sideband's bias_valid is set; floats: the row widened
     credit_link_if.consumer         wc_region[2],  // L2: a put opens a fill of that cache region in every copy; its credit returns once every copy's has
     input logic                     wc_write_enable_i,  // weight cache write of north_write_data_i at word wc_write_addr_i, into every copy's cache
     input logic [WCAW-1:0]          wc_write_addr_i,
     input logic                     north_write_enable_i,  // the row buses reach only the copy whose turn it is
-    input logic [HOST_WORDS-1:0][sienna_fmt_pkg::DATA_WIDTH-1:0] north_write_data_i,
+    input logic [HOST_WORDS-1:0][fmt_pkg::DATA_WIDTH-1:0] north_write_data_i,
     input logic                     north_write_reset_i,
     input logic                     west_write_enable_i,
-    input logic [HOST_WORDS-1:0][sienna_fmt_pkg::DATA_WIDTH-1:0] west_write_data_i,
+    input logic [HOST_WORDS-1:0][fmt_pkg::DATA_WIDTH-1:0] west_write_data_i,
     input logic                     west_write_reset_i,
     input logic                     drained_i,  // checks only (COPIES > 1): the host has put its last set; no fill may be left reaching only some copies
     output logic [$clog2(COPIES+1)-1:0] copy_sel_o,  // copy whose turn it is: the host loads its rows and puts it next
@@ -118,12 +118,12 @@ module sienna_top #(
     // coef_ready_o is combinational: it falls in the same cycle as cfg_load_i (layer contract) or a host put (set contract), not registered.
     credit_link_if.producer         out[COPIES*NUM_LANES]
 );
-  localparam int DATA_WIDTH     = sienna_fmt_pkg::DATA_WIDTH;
-  localparam int ACC_DATA_WIDTH = sienna_fmt_pkg::ACC_DATA_WIDTH;
+  localparam int DATA_WIDTH     = fmt_pkg::DATA_WIDTH;
+  localparam int ACC_DATA_WIDTH = fmt_pkg::ACC_DATA_WIDTH;
   localparam int SW = $clog2(COPIES + 1);
   `include "sienna_set_side.svh"
   localparam int SIDE_W = $bits(set_side_t);
-  localparam int ENTRY_BITS = $bits(sienna_fmt_pkg::lane_entry_t);
+  localparam int ENTRY_BITS = $bits(fmt_pkg::lane_entry_t);
 
   logic idle_put;  // the unused contract's inputs put or write this cycle; a_idle_contract checks it registered, since a host may drive at the edge
   logic coef_ready, coef_take;  // the load interlock: a write reaches the lanes only while nothing is in flight
@@ -142,12 +142,12 @@ module sienna_top #(
   // I3: every plain-vector boundary port is as wide as the define's package says; WIDTH warnings are off in the Makefile, so a port written at another width would truncate silently.
   if ($bits(bias_i) != N * ACC_DATA_WIDTH || $bits(w_bias_i) != N * ACC_DATA_WIDTH ||
       $bits(north_write_data_i) != HOST_WORDS * DATA_WIDTH || $bits(west_write_data_i) != HOST_WORDS * DATA_WIDTH ||
-      $bits(w_req_scale_i) != N * $bits(sienna_fmt_pkg::requant_scale_t) || $bits(cfg_lane_i) != ENTRY_BITS ||
-      $bits(cfg_pack_lane_i) != (PACK_ENTRIES - 1) * ENTRY_BITS || $bits(cfg_add_i) != $bits(sienna_fmt_pkg::add_params_t)) begin : G_BAD_PORT_WIDTH
+      $bits(w_req_scale_i) != N * $bits(fmt_pkg::requant_scale_t) || $bits(cfg_lane_i) != ENTRY_BITS ||
+      $bits(cfg_pack_lane_i) != (PACK_ENTRIES - 1) * ENTRY_BITS || $bits(cfg_add_i) != $bits(fmt_pkg::add_params_t)) begin : G_BAD_PORT_WIDTH
     $fatal(1, "sienna_top: a port's width is not the %s define's: bias_i %0d w_bias_i %0d (want %0d), north/west_write_data_i %0d/%0d (want %0d), w_req_scale_i %0d (want %0d), cfg_lane_i %0d cfg_pack_lane_i %0d (want %0d, %0d), cfg_add_i %0d (want %0d)",
-           sienna_fmt_pkg::FORMAT_NAME, $bits(bias_i), $bits(w_bias_i), N * ACC_DATA_WIDTH, $bits(north_write_data_i), $bits(west_write_data_i),
-           HOST_WORDS * DATA_WIDTH, $bits(w_req_scale_i), N * $bits(sienna_fmt_pkg::requant_scale_t), $bits(cfg_lane_i), $bits(cfg_pack_lane_i),
-           ENTRY_BITS, (PACK_ENTRIES - 1) * ENTRY_BITS, $bits(cfg_add_i), $bits(sienna_fmt_pkg::add_params_t));
+           fmt_pkg::FORMAT_NAME, $bits(bias_i), $bits(w_bias_i), N * ACC_DATA_WIDTH, $bits(north_write_data_i), $bits(west_write_data_i),
+           HOST_WORDS * DATA_WIDTH, $bits(w_req_scale_i), N * $bits(fmt_pkg::requant_scale_t), $bits(cfg_lane_i), $bits(cfg_pack_lane_i),
+           ENTRY_BITS, (PACK_ENTRIES - 1) * ENTRY_BITS, $bits(cfg_add_i), $bits(fmt_pkg::add_params_t));
   end
 
 `ifndef SYNTHESIS  // interface widths are not elaboration constants in Verilator, so the host and output links are checked at time 0

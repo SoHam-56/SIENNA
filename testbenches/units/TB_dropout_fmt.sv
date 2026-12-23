@@ -5,8 +5,8 @@ module TB_dropout_fmt #(
     parameter int FAULT = 0  // 6: the input link's credit two bits wide against the output's one
 );
   localparam int EXP_W = 8, MAN_W = 7, W = 16;  // the bench's own bf16 encoder
-  if (!(sienna_fmt_pkg::DATA_WIDTH == 16 && sienna_fmt_pkg::EXPONENT_WIDTH == 8)) begin : G_BAD_FORMAT  // the bench's vectors are bf16 words
-    $fatal(1, "TB_dropout_fmt: build with FMT=bf16 (+define+FMT_BF16), not %s", sienna_fmt_pkg::FORMAT_NAME);
+  if (!(fmt_pkg::DATA_WIDTH == 16 && fmt_pkg::EXPONENT_WIDTH == 8)) begin : G_BAD_FORMAT  // the bench's vectors are bf16 words
+    $fatal(1, "TB_dropout_fmt: build with FMT=bf16 (+define+FMT_BF16), not %s", fmt_pkg::FORMAT_NAME);
   end
   localparam int SLOTS = 4;  // the TB's output slots: beats in flight through the multiplier never exceed them
   logic clk = 0, rst_n = 0, reseed = 0;

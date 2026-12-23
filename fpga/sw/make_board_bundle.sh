@@ -28,10 +28,10 @@ cp "$ROOT/GPNAE/scripts/gpnae_model.py" "$ROOT/GPNAE/scripts/gpnae_coef_default.
 cp "$ROOT/SystolicMesh/scripts/mesh_model.py" "$S/SystolicMesh/scripts/"
 # The library's models and format package, under each submodule as in the repository (each model finds its own copy)
 for sub in GPNAE SystolicMesh; do
-  AL=$sub/ArithmeticLibrary
-  mkdir -p "$S/$AL/models" "$S/$AL/src/fmt"
-  for m in fmt_pkg fpu ipu truth truefn fourstate; do cp "$ROOT/$AL/models/$m.py" "$S/$AL/models/"; done
-  cp "$ROOT/$AL/src/fmt/sienna_fmt_pkg.sv" "$S/$AL/src/fmt/"
+  AL=$sub/commonLib
+  mkdir -p "$S/$AL/Arithmetic/models" "$S/$AL/Arithmetic/src/fmt"
+  for m in fmt_pkg fpu ipu truth truefn fourstate; do cp "$ROOT/$AL/Arithmetic/models/$m.py" "$S/$AL/Arithmetic/models/"; done
+  cp "$ROOT/$AL/Arithmetic/src/fmt/fmt_pkg.sv" "$S/$AL/Arithmetic/src/fmt/"
 done
 for f in ad01_int8.tflite normal_id_01_00000000_hist_librosa.bin NOTICE LICENSE-Apache-2.0.md; do cp "$ROOT/models/$f" "$S/models/"; done
 cp "${DRIVER_DIR:-$HERE}/sienna_pynq.py" "$HERE/SIENNA_demo.ipynb" "$S/fpga/sw/"  # DRIVER_DIR: another kit's driver, for a bitstream whose VERSION this copy does not know

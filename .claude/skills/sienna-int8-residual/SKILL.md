@@ -3,17 +3,17 @@ name: sienna-int8-residual
 description: Use when designing, building or verifying SIENNA's int8 residual ADD (the generic affine int8QuantizedAdder gated on the true function - add_lanes, the hold/add set pair through the identity pass, hold_mem, the ADD words add_words_t) or the int8 GPNAE sigmoid breakpoint ladder for |x| >= 2.5; the pre-synthesis RTL part of int8 sub-project 2b.
 ---
 
-> **Names since the restructure (Batch A Stage 4, 2026-10-24).** `sienna_top` is the one top: today's pipeline body is `src/pipeline/sienna_pipe.sv`, `sienna_layer` is `sienna_sched` under `sienna_top` with `SET_PORT = 0`, `sienna_multi` is `sienna_top` with `SET_PORT = 1, COPIES > 1`. The format is the build's define (`make FMT=` gives `+define+FMT_<FMT>`): `EXP_W`, `MAN_W`, `IS_INT`, `ACC_W` and `OUT_W` are gone from SIENNA's RTL and test_config_pkg, in favour of `sienna_fmt_pkg`'s constants (`DATA_WIDTH`, `ACC_DATA_WIDTH`, `RESULT_DATA_WIDTH`, `HAS_REQUANT_EPILOGUE`, `HAS_RESIDUAL_ADD`, the latencies) and bundles (`lane_entry_t`, `requant_scale_t`, `add_params_t`). File:line references below predate it.
+> **Names since the restructure (Batch A Stage 4, 2026-10-24).** `sienna_top` is the one top: today's pipeline body is `src/pipeline/sienna_pipe.sv`, `sienna_layer` is `sienna_sched` under `sienna_top` with `SET_PORT = 0`, `sienna_multi` is `sienna_top` with `SET_PORT = 1, COPIES > 1`. The format is the build's define (`make FMT=` gives `+define+FMT_<FMT>`): `EXP_W`, `MAN_W`, `IS_INT`, `ACC_W` and `OUT_W` are gone from SIENNA's RTL and test_config_pkg, in favour of `fmt_pkg`'s constants (`DATA_WIDTH`, `ACC_DATA_WIDTH`, `RESULT_DATA_WIDTH`, `HAS_REQUANT_EPILOGUE`, `HAS_RESIDUAL_ADD`, the latencies) and bundles (`lane_entry_t`, `requant_scale_t`, `add_params_t`). File:line references below predate it.
 
 # int8 pre-synthesis RTL: residual ADD and the sigmoid ladder (spec; decisions approved by Soham 2026-10-10)
 
-Read from SIENNA main f884a10 (clean clone `/proj/scratch/spramanik/n8_fix`), GPNAE afd786b, ArithmeticLibrary 1d04a26,
+Read from SIENNA main f884a10 (clean clone `/proj/scratch/spramanik/n8_fix`), GPNAE afd786b, commonLib 1d04a26,
 TensorFlow 2.18.1 in `sienna_jobs/venv`. Nothing was built or simulated. The sigmoid numbers below come from evaluating
 `gpnae_model` (numpy, bit-exact with the RTL per G2) in this investigation, not from RTL runs.
 
 **Status: implemented and verified 2026-10-18 on branch `int8_residual` in all four repos, at N = 8 and 16 at every tile size (gate G4: PASS, run rs2_g4, `sienna-report/history/2026-10-18_sienna_int8_residual_g4.txt`); N = 32 and 64 run in the final sweep after the restructure.** The spec below is kept as written; "As built" lists where the build departs from it.
 
-**Status (Soham 2026-10-17, Task 2.6b): everything generic, in logic and names.** Decision 1's TFLite bit-exactness is reversed: the ADD is `int8QuantizedAdder` (ArithmeticLibrary `QuantizedAdder/`: y = clamp(sat10(round half up of ((q1 - zp1) m1 + (q2 - zp2) m2) 2^-shift) + zpo), m1 and m2 unsigned 32-bit on one shared shift, 6 stages, qadd_lat() 6) and the requantize is `int8Requantizer` (`Requantizer/`: 24-bit mantissa, 6-bit right shift, 4 stages), both gated on the true function (|hw - t| <= max(1% |t|, one step)); the host encodes real scales with `ipu.encode_scale` and `ipu.encode_add` (which refuses max(s1, s2) / s_out >= 2^23). `add_lanes` takes one `add_words_t` (`src/sienna_add_pkg.sv`: zp1, zp2, m1, m2, shift, zpo, amin, amax; 110 bits) and has `busy_o`, which `sienna_top`'s `rq_room` and `rq_drain` read. G0b, D1's left shift and Prepare, P-11 and P-13 are history; agreement with the TFLite interpreter is a reported count, not a gate. Design: `sienna_report/int8_generic_design.log`; the plan's Task 2.6b and its re-scoped Tasks 2.7-2.12.
+**Status (Soham 2026-10-17, Task 2.6b): everything generic, in logic and names.** Decision 1's TFLite bit-exactness is reversed: the ADD is `int8QuantizedAdder` (commonLib `QuantizedAdder/`: y = clamp(sat10(round half up of ((q1 - zp1) m1 + (q2 - zp2) m2) 2^-shift) + zpo), m1 and m2 unsigned 32-bit on one shared shift, 6 stages, qadd_lat() 6) and the requantize is `int8Requantizer` (`Requantizer/`: 24-bit mantissa, 6-bit right shift, 4 stages), both gated on the true function (|hw - t| <= max(1% |t|, one step)); the host encodes real scales with `ipu.encode_scale` and `ipu.encode_add` (which refuses max(s1, s2) / s_out >= 2^23). `add_lanes` takes one `add_words_t` (`src/sienna_add_pkg.sv`: zp1, zp2, m1, m2, shift, zpo, amin, amax; 110 bits) and has `busy_o`, which `sienna_top`'s `rq_room` and `rq_drain` read. G0b, D1's left shift and Prepare, P-11 and P-13 are history; agreement with the TFLite interpreter is a reported count, not a gate. Design: `sienna_report/int8_generic_design.log`; the plan's Task 2.6b and its re-scoped Tasks 2.7-2.12.
 
 ## As built (2026-10-18)
 
@@ -21,7 +21,7 @@ Departures from the spec, each with its reason (plan `implementation-plan.md`, d
 
 - **Generic units (Task 2.6b, Soham 2026-10-17, forks F1-F5).** Decision 1 is reversed: `int8QuantizedAdder` and `int8Requantizer` replace `tfliteAdd` and `tfliteRequant`, both gated on the true function (|hw - t| <= max(1% |t|, one step); activations at 10%). G0b and the rounding pin are history; agreement with the TFLite interpreter is reported, not gated. G4's criterion became F4: cycles identical to the base, every int8 word gated on the true function, changed int8 words counted per test.
 - **P-1** `qadd_lat()` (6), not `add_lat()`: the name was taken by the float adder's latency.
-- **P-2** G0b lived in ArithmeticLibrary beside the unit (history since Task 2.6b).
+- **P-2** G0b lived in commonLib beside the unit (history since Task 2.6b).
 - **P-3** an add set's lanes take `gp_zin_i` = the ADD's zp_o (`g_add_zpo`); mutant `m_zin` fails `truth: activation/tanh` (rerun at G4: rs2_g4_ctl_zin).
 - **P-4** the polynomial fit still scores tables on the 2a lane, so `poly_coeffs_int8.mem` is byte-identical.
 - **P-5** two rescales per threshold in the ladder edge sets.
@@ -65,7 +65,7 @@ therefore pins these semantics against the interpreter before any RTL is written
 clamp, before the ADD rescales it. The ADD therefore cannot be folded into the int32 sum bit-exactly.
 
 **D3, placement: option (b).** A new ADD stage sits between `requant_lanes` and the lane feed / bypass write: `add_lanes.sv`,
-with one ArithmeticLibrary `tfliteAdd` per lane. Rejected alternatives:
+with one commonLib `tfliteAdd` per lane. Rejected alternatives:
 - (a) A mode inside `requant_lanes` / `tfliteRequant`. It changes a G1-verified unit on every int8 set's path, and
   `req_lat()` feeds the drain-overlap chain, which had 0 margin (`a_rq_one_set`, retired 2026-12-03, see `sienna-int8`).
 - (c) The host. It needs no RTL, but ResNet-8 would no longer run end to end on SIENNA, and every ADD layer's output would
@@ -133,8 +133,8 @@ Rejected alternatives:
 
 ## RTL changes
 
-**ArithmeticLibrary (innermost, pushed first).** `Add/src/tfliteAdd.sv` takes parameter ROUNDING (default
-`sienna_fmt_pkg::REQ_ROUNDING`). Its ports:
+**commonLib (innermost, pushed first).** `Add/src/tfliteAdd.sv` takes parameter ROUNDING (default
+`fmt_pkg::REQ_ROUNDING`). Its ports:
 - Control: `clk_i`, `rstn_i`, `valid_i`.
 - Inputs: `q1_i`, `q2_i` [7:0]; `zp1_i`, `zp2_i` signed [7:0]; `m1_i`, `m2_i`, `mo_i` signed [31:0] (Q0.31); `s1_i`,
   `s2_i`, `so_i` signed [7:0] (asserted in [-31, 0]); `zpo_i`, `min_i`, `max_i` signed [7:0].
@@ -148,7 +148,7 @@ The unit takes its constants at stage 1 with each beat, as `tfliteRequant` does.
 5. RDBPOT by -s_o.
 6. + zp_o, then max(min), then min(max), TFLite's order.
 
-`add_lat()` = 6 goes in `sienna_fmt_pkg` as an estimate. The same Yosys/ABC depth probe used for the requantize split sets
+`add_lat()` = 6 goes in `fmt_pkg` as an estimate. The same Yosys/ABC depth probe used for the requantize split sets
 the final number, with the target that no stage is deeper than `tfliteRequant`'s worst (about 46 levels).
 
 **GPNAE (SIENNA's int8 poly lane only).** In `gpnae_poly_int8.sv`, sigmoid's `sat_buf` comes to mean |x| >= 5120, and
@@ -196,7 +196,7 @@ G_POST cycle, k moves into a 5-bit buffer written beside `x_buf`, still at no cy
 
 ## Bit-exact models
 
-- `ipu.py` (ArithmeticLibrary) adds:
+- `ipu.py` (commonLib) adds:
   - `tflite_add(q1, q2, zp1, zp2, m1, s1, m2, s2, mo, so, zpo, amin, amax, rounding)`, built on `mbqm`.
   - `quantize_multiplier_smaller_than_one_exp`.
   - `add_params(s1, s2, s_out)`, which repeats Prepare in doubles from float32 scales.

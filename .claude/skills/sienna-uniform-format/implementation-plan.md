@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Build SIENNA end to end in bf16, with every module in the build's format, by adding truncating bf16 units to AriL and swapping them in, while fp32 builds stay bit- and cycle-identical.
+**Goal:** Build SIENNA end to end in bf16, with every module in the build's format, by adding truncating bf16 units to library and swapping them in, while fp32 builds stay bit- and cycle-identical.
 
-**Architecture:** Two new AriL units (`fpMultiplier`, `fpAdder`) implement the fp32 units' algorithms at any width. A package, `sienna_fmt_pkg`, says which formats a build supports and gives their unit latencies. Every consumer (PE, reducer, barrel MAC, GPNAE tail and post stage, dropout) picks fp32 units at (8, 23), the new units at (8, 7), and fails elaboration otherwise. One Python bit-exact model of the two units (`fpu.py`) is checked against the RTL, then reused by the GPNAE, mesh and SIENNA goldens, so every bf16 output is compared bit for bit. Verification goes bottom up in four gated levels: AriL, then GPNAE, then SystolicMesh sweeps, then SIENNA sweeps.
+**Architecture:** Two new library units (`fpMultiplier`, `fpAdder`) implement the fp32 units' algorithms at any width. A package, `fmt_pkg`, says which formats a build supports and gives their unit latencies. Every consumer (PE, reducer, barrel MAC, GPNAE tail and post stage, dropout) picks fp32 units at (8, 23), the new units at (8, 7), and fails elaboration otherwise. One Python bit-exact model of the two units (`fpu.py`) is checked against the RTL, then reused by the GPNAE, mesh and SIENNA goldens, so every bf16 output is compared bit for bit. Verification goes bottom up in four gated levels: library, then GPNAE, then SystolicMesh sweeps, then SIENNA sweeps.
 
 **Tech Stack:** SystemVerilog, Verilator (farm, via `snap_launch.sh`), Berkeley SoftFloat 3e through DPI-C, Python 3 with numpy.
 
@@ -14,33 +14,33 @@
 
 - Format selection: `EXP_W`, `MAN_W` parameters; width `1 + EXP_W + MAN_W`; fp32 = 8/23, bf16 = 8/7.
 - Rounding in new units: **truncate**, exactly like fp32Multiplier/fp32Adder.
-- Unit latencies: from a shared package `sienna_fmt_pkg`, per format; PE, reducer and barrel MAC stop hard-coding 8 and 5.
+- Unit latencies: from a shared package `fmt_pkg`, per format; PE, reducer and barrel MAC stop hard-coding 8 and 5.
 - PE partial-sum slots: U = adder latency + 1 (from the package).
 - fp32 builds keep fp32Multiplier/fp32Adder unchanged; fp32 must stay bit- and cycle-identical.
-- fpMulWiden stays in ArithmeticLibrary, tested; SIENNA stops using it.
+- fpMulWiden stays in commonLib, tested; SIENNA stops using it.
 - GPNAE lane: only `gpnae_poly`; the published `gpnae.sv` lane is out of scope.
 - GPNAE coefficients: refit for bf16 into a new `poly_coeffs_bf16.mem`; fp32 files (`poly_coeffs.mem`, `taylor_coeffs.mem`) never change.
 - Golden model for narrow formats: **bit-exact** emulation, not a tolerance.
 - A format that is not fp32 must not silently pick an fp32 unit: generate blocks must be exhaustive and fail elaboration on an unsupported format.
-- Verification order (Soham, 2026-09-27): AriL first, then GPNAE, then sweeps at SystolicMesh level, then sweeps at SIENNA level. A level's gate passes and is reported before the next level starts.
+- Verification order (Soham, 2026-09-27): library first, then GPNAE, then sweeps at SystolicMesh level, then sweeps at SIENNA level. A level's gate passes and is reported before the next level starts.
 - Every build and simulation runs on the farm through `/proj/work/spramanik/sienna_jobs/snap_launch.sh NAME MEM_GB HOURS cmd...` (output in `sienna_jobs/runs/NAME/`); never on the login node.
-- Commits: one change per commit, RTL before testbench and scripts, and push. Push the innermost repo first: AriL (`git push git@github.com:SoHam-56/ArithmeticLibrary.git <branch>`, since its origin is HTTPS without credentials), then GPNAE and SystolicMesh, then SIENNA. Check each push succeeded. No Co-Authored-By or generated-by lines.
+- Commits: one change per commit, RTL before testbench and scripts, and push. Push the innermost repo first: library (`git push git@github.com:SoHam-56/commonLib.git <branch>`, since its origin is HTTPS without credentials), then GPNAE and SystolicMesh, then SIENNA. Check each push succeeded. No Co-Authored-By or generated-by lines.
 - Comments are one line. Generated reports are `.log`. Never delete a file without Soham's explicit go-ahead (build output directories under `Verilator/` excepted, which only `make clean` touches). GPNAE is published work: report math bugs, do not change them silently.
 - Keep the line endings a file already has (dropout.sv is CRLF): edit with tools that preserve them, and check `git diff --stat` shows only the intended lines.
 
 ## Branches and file map
 
-All work continues on the existing `bf16` branches (AriL `bf16` at 7ad20b7, SystolicMesh `bf16` at 934d99b, SIENNA `bf16` at 7878a24). GPNAE gets a new `bf16` branch from `main` (f1482f4). The mixed-bf16 operand split already on these branches is reworked in place into one format.
+All work continues on the existing `bf16` branches (library `bf16` at 7ad20b7, SystolicMesh `bf16` at 934d99b, SIENNA `bf16` at 7878a24). GPNAE gets a new `bf16` branch from `main` (f1482f4). The mixed-bf16 operand split already on these branches is reworked in place into one format.
 
 | Repo | Create | Modify |
 |---|---|---|
-| AriL | `Common/src/sienna_fmt_pkg.sv`, `Common/testbenches/{fp_stim.svh, fp_ref_core.h, fp_ref.cpp, gen_vectors.cpp, generate_vectors.sh, TB_sienna_fmt_pkg.sv, TB_fp32Dump.sv}`, `Common/models/{fpu.py, check_fpu.py}`, `Common/Makefile`, `Multipliers/FP/{Makefile, src/fpMultiplier.sv, testbenches/TB_fpMultiplier.sv, TB_fpMultiplierEq.sv, TB_fpMultiplierVIVADO.sv, vectors_bf16.mem}`, `Adders/FP/` (same set for `fpAdder`) | none (fp32 units, fpMulWiden untouched) |
-| GPNAE | `fit_poly_coeffs.py`, `gpnae_model.py`, `poly_coeffs_bf16.mem`, `src/TYTAN/Memory/poly_coeffs_bf16.mem` | `ArithmeticLibrary` pointer, `Makefile`, `src/TYTAN/barrel_mac.sv`, `src/gpnae_tail.sv`, `src/gpnae_poly.sv`, `testbenches/TB_gpnae_poly.sv`, `regression.py`, `gpnae_tests.py` |
-| SystolicMesh | `mesh_model.py`, `stim_format.py` | `ArithmeticLibrary` pointer, `Makefile`, `src/engine/ProcessingElement.sv`, `src/engine/AccumulationUnit.sv`, `src/top/SystolicArray.sv`, `src/top/SystolicMesh.sv`, `testbenches/TB_SystolicMesh.sv`, `regression.py`, `matmul_tests.py`, `conv_tests.py` |
+| library | `Common/src/fmt_pkg.sv`, `Common/testbenches/{fp_stim.svh, fp_ref_core.h, fp_ref.cpp, gen_vectors.cpp, generate_vectors.sh, TB_fmt_pkg.sv, TB_fp32Dump.sv}`, `Common/models/{fpu.py, check_fpu.py}`, `Common/Makefile`, `Multipliers/FP/{Makefile, src/fpMultiplier.sv, testbenches/TB_fpMultiplier.sv, TB_fpMultiplierEq.sv, TB_fpMultiplierVIVADO.sv, vectors_bf16.mem}`, `Adders/FP/` (same set for `fpAdder`) | none (fp32 units, fpMulWiden untouched) |
+| GPNAE | `fit_poly_coeffs.py`, `gpnae_model.py`, `poly_coeffs_bf16.mem`, `src/TYTAN/Memory/poly_coeffs_bf16.mem` | `commonLib` pointer, `Makefile`, `src/TYTAN/barrel_mac.sv`, `src/gpnae_tail.sv`, `src/gpnae_poly.sv`, `testbenches/TB_gpnae_poly.sv`, `regression.py`, `gpnae_tests.py` |
+| SystolicMesh | `mesh_model.py`, `stim_format.py` | `commonLib` pointer, `Makefile`, `src/engine/ProcessingElement.sv`, `src/engine/AccumulationUnit.sv`, `src/top/SystolicArray.sv`, `src/top/SystolicMesh.sv`, `testbenches/TB_SystolicMesh.sv`, `regression.py`, `matmul_tests.py`, `conv_tests.py` |
 | SIENNA | `.claude/skills/sienna-uniform-format/implementation-plan.md` (this file) | `SystolicMesh`, `GPNAE` pointers, `Makefile`, `synth/sienna_rtl.f`, `Maxpool/Maxpool_2D.sv`, `Dropout/dropout.sv`, `src/sienna_top.sv`, `src/sienna_layer.sv`, `src/sienna_multi.sv`, `testbenches/TB_sienna_{top,layer,multi,model}.sv`, `regression.py`, `model_runner.py`, `gemm_sweep.py`, the skill's status line |
 | sienna_jobs (no repo) | `cmd_aril.sh`, `cmd_aril_exh.sh`, `cmd_gpnae_reg.sh`, `cmd_mesh_fmt.sh`, `cmd_sienna_fmt.sh` | none |
 
-Why these homes: the package and the unit model describe AriL's units, so they live with them, and GPNAE and SystolicMesh both carry AriL as a submodule. `sienna_fmt_pkg` keeps the name the approved spec gives it.
+Why these homes: the package and the unit model describe the library's units, so they live with them, and GPNAE and SystolicMesh both carry library as a submodule. `fmt_pkg` keeps the name the approved spec gives it.
 
 ## Decisions this plan makes (flag at review)
 
@@ -69,7 +69,7 @@ Why these homes: the package and the unit model describe AriL's units, so they l
 - Create (GPNAE branch): `bf16` from `main`
 
 **Interfaces:**
-- Produces: `cmd_aril.sh UNIT TARGET [PLUSARGS]` runs `make TARGET` in `SystolicMesh/ArithmeticLibrary/<UNIT>` of a snapshot (UNIT is `Multipliers/FP`, `Adders/FP`, `Common`, `Multipliers/FP32`, `Adders/FP32`) and copies logs to `testbenches/results/uniform/`. `cmd_gpnae_reg.sh ARGS` runs `python3 regression.py ARGS` in `GPNAE/` and copies `results/` and the report.
+- Produces: `cmd_aril.sh UNIT TARGET [PLUSARGS]` runs `make TARGET` in `SystolicMesh/commonLib/<UNIT>` of a snapshot (UNIT is `Multipliers/FP`, `Adders/FP`, `Common`, `Multipliers/FP32`, `Adders/FP32`) and copies logs to `testbenches/results/uniform/`. `cmd_gpnae_reg.sh ARGS` runs `python3 regression.py ARGS` in `GPNAE/` and copies `results/` and the report.
 
 - [ ] **Step 1: Create the GPNAE branch**
 
@@ -78,7 +78,7 @@ cd /proj/work/spramanik/SIENNA/GPNAE && git status -s   # expect only the two ge
 git switch -c bf16 && git push -u origin bf16
 ```
 
-- [ ] **Step 2: Write the AriL job script**
+- [ ] **Step 2: Write the library job script**
 
 Every command in this plan uses `J=/proj/work/spramanik/sienna_jobs` and runs from `/proj/work/spramanik/SIENNA`. `snap_launch.sh` snapshots the working tree, including uncommitted edits, and runs the command on a farm node from the snapshot root.
 
@@ -86,10 +86,10 @@ Every command in this plan uses `J=/proj/work/spramanik/sienna_jobs` and runs fr
 
 ```bash
 #!/bin/bash
-# AriL unit checks on a snapshot: builds the SoftFloat copies it needs, runs make TARGET in SystolicMesh/ArithmeticLibrary/UNIT; args: UNIT TARGET [PLUSARGS]; run from a snapshot root.
+# library unit checks on a snapshot: builds the SoftFloat copies it needs, runs make TARGET in SystolicMesh/commonLib/UNIT; args: UNIT TARGET [PLUSARGS]; run from a snapshot root.
 export VERILATOR_ROOT="$HOME/.local/share/verilator"
 ROOT=$(pwd); UNIT=$1; TARGET=$2; shift 2
-A=SystolicMesh/ArithmeticLibrary
+A=SystolicMesh/commonLib
 for SF in $A/Adders/FP32/testbenches/berkeley-softfloat-3 $A/$UNIT/testbenches/berkeley-softfloat-3; do
   B=$SF/build/Linux-x86_64-GCC
   if [ -d $B ] && [ ! -f $B/softfloat.a ]; then make -C $B -j16 >> $ROOT/softfloat_build.log 2>&1 || { echo "SoftFloat build failed: $B"; exit 1; }; fi
@@ -134,7 +134,7 @@ Expected: the fp32 unit TBs print `SUCCESS: All N vectors passed!`. GPNAE poly p
 
 - [ ] **Step 5: Confirm D-1 (fp32Adder overflow on underflow) in simulation**
 
-Copy `SystolicMesh/ArithmeticLibrary/Adders/FP32/testbenches/TB_fp32Adder.sv` to `.claude/scratch/TB_fp32Adder_d1.sv`; the library file stays untouched. In the copy's `[Phase 2]` section, after the massive-cancellation vector, add:
+Copy `SystolicMesh/commonLib/Adders/FP32/testbenches/TB_fp32Adder.sv` to `.claude/scratch/TB_fp32Adder_d1.sv`; the library file stays untouched. In the copy's `[Phase 2]` section, after the massive-cancellation vector, add:
 
 ```systemverilog
     drive_bus(32'h01000001, 32'h81000000);  // 2^-125 (1 + 2^-23) - 2^-125: exact 2^-148, exponent goes negative
@@ -144,7 +144,7 @@ Copy `SystolicMesh/ArithmeticLibrary/Adders/FP32/testbenches/TB_fp32Adder.sv` to
 The job swaps the copy in on the node-local snapshot only:
 
 ```bash
-$J/snap_launch.sh u0_d1 8 1 bash -c "cp .claude/scratch/TB_fp32Adder_d1.sv SystolicMesh/ArithmeticLibrary/Adders/FP32/testbenches/TB_fp32Adder.sv && $J/cmd_aril.sh Adders/FP32 verilator"
+$J/snap_launch.sh u0_d1 8 1 bash -c "cp .claude/scratch/TB_fp32Adder_d1.sv SystolicMesh/commonLib/Adders/FP32/testbenches/TB_fp32Adder.sv && $J/cmd_aril.sh Adders/FP32 verilator"
 ```
 
 Expected: an error line `Expected [Ov=0 Un=1 Inv=0]` / `Got [Ov=1 Un=1 Inv=0]` for that vector, and no other errors. If it does not appear, D-1 is wrong. Stop, remove the quirk accounting from Tasks 2 and 5, and tell Soham.
@@ -155,33 +155,33 @@ Report to Soham: baselines recorded (path), D-1 confirmed or not. No repo change
 
 ---
 
-## Level 1: AriL (gate G1 in Task 7)
+## Level 1: library (gate G1 in Task 7)
 
-### Task 1: `sienna_fmt_pkg`
+### Task 1: `fmt_pkg`
 
 **Files:**
-- Create: `SystolicMesh/ArithmeticLibrary/Common/src/sienna_fmt_pkg.sv`
-- Create: `SystolicMesh/ArithmeticLibrary/Common/testbenches/TB_sienna_fmt_pkg.sv`
-- Create: `SystolicMesh/ArithmeticLibrary/Common/Makefile`
+- Create: `SystolicMesh/commonLib/Common/src/fmt_pkg.sv`
+- Create: `SystolicMesh/commonLib/Common/testbenches/TB_fmt_pkg.sv`
+- Create: `SystolicMesh/commonLib/Common/Makefile`
 
 **Interfaces:**
 - Produces (all `function automatic`, usable in constant expressions):
-  - `bit sienna_fmt_pkg::is_fp32(int exp_w, int man_w)`
-  - `bit sienna_fmt_pkg::supported(int exp_w, int man_w)`: true for (8, 23) and (8, 7) only
-  - `int sienna_fmt_pkg::mul_lat(int exp_w, int man_w)`: 8 if `man_w + 1 > 12`, else 3
-  - `int sienna_fmt_pkg::add_lat(int exp_w, int man_w)`: 5
-  - `logic [31:0] sienna_fmt_pkg::from_fp32(logic [31:0] x, int man_w)`: finite fp32 constant rounded nearest-even to `man_w` mantissa bits, right-aligned (8-bit exponent formats only)
+  - `bit fmt_pkg::is_fp32(int exp_w, int man_w)`
+  - `bit fmt_pkg::supported(int exp_w, int man_w)`: true for (8, 23) and (8, 7) only
+  - `int fmt_pkg::mul_lat(int exp_w, int man_w)`: 8 if `man_w + 1 > 12`, else 3
+  - `int fmt_pkg::add_lat(int exp_w, int man_w)`: 5
+  - `logic [31:0] fmt_pkg::from_fp32(logic [31:0] x, int man_w)`: finite fp32 constant rounded nearest-even to `man_w` mantissa bits, right-aligned (8-bit exponent formats only)
 
 - [ ] **Step 1: Write the failing test**
 
-`Common/testbenches/TB_sienna_fmt_pkg.sv`:
+`Common/testbenches/TB_fmt_pkg.sv`:
 
 ```systemverilog
 `timescale 1ns / 100ps
 
-// Checks sienna_fmt_pkg: supported formats, unit latencies, and constants narrowed from fp32.
-module TB_sienna_fmt_pkg;
-  import sienna_fmt_pkg::*;
+// Checks fmt_pkg: supported formats, unit latencies, and constants narrowed from fp32.
+module TB_fmt_pkg;
+  import fmt_pkg::*;
   int errs = 0;
 
   task automatic expect_eq(input string what, input longint got, input longint want);
@@ -207,7 +207,7 @@ module TB_sienna_fmt_pkg;
     expect_eq("tie to even down", from_fp32(32'h3F808000, 7), 32'h3F80);
     expect_eq("tie to even up", from_fp32(32'h3F818000, 7), 32'h3F82);
     expect_eq("fp32 unchanged", from_fp32(32'h3F867D5F, 23), 32'h3F867D5F);
-    $display("TB_sienna_fmt_pkg: %0d errors", errs);
+    $display("TB_fmt_pkg: %0d errors", errs);
     $display("RESULT: %s", errs == 0 ? "PASSED" : "FAILED");
     $finish;
   end
@@ -218,15 +218,15 @@ endmodule
 
 ```make
 SHELL := /bin/bash
-# Common AriL checks: the format package, and the fp32 units dumped for the Python model.
+# Common library checks: the format package, and the fp32 units dumped for the Python model.
 PRJ_DIR = $(shell pwd)
-ARIL    = $(PRJ_DIR)/..
+LIB    = $(PRJ_DIR)/..
 TB_DIR  = $(PRJ_DIR)/testbenches
 FLAGS   = --binary --timing --assert --sv -I$(TB_DIR) --Wno-WIDTHTRUNC --Wno-WIDTHEXPAND --Wno-WIDTHCONCAT --Wno-INITIALDLY $(EXTRA_FLAGS)
 PLUSARGS ?=
 
 pkg:
-	verilator $(FLAGS) --top-module TB_sienna_fmt_pkg --Mdir $(PRJ_DIR)/Verilator/pkg $(PRJ_DIR)/src/sienna_fmt_pkg.sv $(TB_DIR)/TB_sienna_fmt_pkg.sv -o sim
+	verilator $(FLAGS) --top-module TB_fmt_pkg --Mdir $(PRJ_DIR)/Verilator/pkg $(PRJ_DIR)/src/fmt_pkg.sv $(TB_DIR)/TB_fmt_pkg.sv -o sim
 	$(PRJ_DIR)/Verilator/pkg/sim
 
 .PHONY: pkg
@@ -235,17 +235,17 @@ pkg:
 - [ ] **Step 2: Run it to see it fail**
 
 Run: `$J/snap_launch.sh u1_pkg 4 1 $J/cmd_aril.sh Common pkg`
-Expected: build error `Cannot find file containing module/package: 'sienna_fmt_pkg'` (or missing `sienna_fmt_pkg.sv`).
+Expected: build error `Cannot find file containing module/package: 'fmt_pkg'` (or missing `fmt_pkg.sv`).
 
 - [ ] **Step 3: Write the package**
 
-`Common/src/sienna_fmt_pkg.sv`:
+`Common/src/fmt_pkg.sv`:
 
 ```systemverilog
 `timescale 1ns / 100ps
 
-// Number formats a SIENNA build may use and the latencies of their AriL units; generate blocks reject any format not listed.
-package sienna_fmt_pkg;
+// Number formats a SIENNA build may use and the latencies of their library units; generate blocks reject any format not listed.
+package fmt_pkg;
 
   // fp32: 8 exponent bits, 23 mantissa bits.
   function automatic bit is_fp32(input int exp_w, input int man_w);
@@ -280,15 +280,15 @@ endpackage
 - [ ] **Step 4: Run it to see it pass**
 
 Run: `$J/snap_launch.sh u1_pkg 4 1 $J/cmd_aril.sh Common pkg`
-Expected: `TB_sienna_fmt_pkg: 0 errors` and `RESULT: PASSED`.
+Expected: `TB_fmt_pkg: 0 errors` and `RESULT: PASSED`.
 
-- [ ] **Step 5: Commit (AriL, branch bf16)**
+- [ ] **Step 5: Commit (library, branch bf16)**
 
 ```bash
-cd /proj/work/spramanik/SIENNA/SystolicMesh/ArithmeticLibrary
-git add Common/src/sienna_fmt_pkg.sv && git commit -m "sienna_fmt_pkg: supported formats, unit latencies, constants narrowed from fp32"
-git add Common/testbenches/TB_sienna_fmt_pkg.sv Common/Makefile && git commit -m "TB_sienna_fmt_pkg: package self-test"
-git push git@github.com:SoHam-56/ArithmeticLibrary.git bf16
+cd /proj/work/spramanik/SIENNA/SystolicMesh/commonLib
+git add Common/src/fmt_pkg.sv && git commit -m "fmt_pkg: supported formats, unit latencies, constants narrowed from fp32"
+git add Common/testbenches/TB_fmt_pkg.sv Common/Makefile && git commit -m "TB_fmt_pkg: package self-test"
+git push git@github.com:SoHam-56/commonLib.git bf16
 ```
 
 ### Task 2: Bit-exact Python model, checked against the fp32 RTL units
@@ -468,8 +468,8 @@ endmodule
 Add the `dump32` target to `Common/Makefile` (below `pkg`, and add it to `.PHONY`):
 
 ```make
-FP32_UNITS = $(ARIL)/Multipliers/Radix4Booth/src/R4Booth.sv $(ARIL)/Multipliers/Karatsuba/src/karatsubaUnsigned.sv \
-             $(ARIL)/Multipliers/FP32/src/fp32Multiplier.sv $(ARIL)/Adders/FP32/src/LZC.sv $(ARIL)/Adders/FP32/src/fp32Adder.sv
+FP32_UNITS = $(LIB)/Multipliers/Radix4Booth/src/R4Booth.sv $(LIB)/Multipliers/Karatsuba/src/karatsubaUnsigned.sv \
+             $(LIB)/Multipliers/FP32/src/fp32Multiplier.sv $(LIB)/Adders/FP32/src/LZC.sv $(LIB)/Adders/FP32/src/fp32Adder.sv
 
 dump32:
 	verilator $(FLAGS) --top-module TB_fp32Dump --Mdir $(PRJ_DIR)/Verilator/dump32 $(FP32_UNITS) $(TB_DIR)/TB_fp32Dump.sv -o sim
@@ -507,17 +507,17 @@ def main() -> None:
     A = np.array([int(r[0], 16) for r in rows], dtype=np.int64)
     B = np.array([int(r[1], 16) for r in rows], dtype=np.int64)
     R = np.array([int(r[2], 16) for r in rows], dtype=np.int64)
-    FL = np.array([int(r[3], 2) for r in rows], dtype=np.int64)
+    LIB = np.array([int(r[3], 2) for r in rows], dtype=np.int64)
     if a.unit == "mul":
         res, ov, un, inv = fpu.mul(f, A, B)
     else:
         res, ov, un, inv = fpu.add(f, A, B, fp32_overflow_quirk=a.fp32_unit)
     flags = (ov.astype(np.int64) << 2) | (un.astype(np.int64) << 1) | inv.astype(np.int64)
-    bad = np.nonzero((res != R) | (flags != FL))[0]
+    bad = np.nonzero((res != R) | (flags != LIB))[0]
     d = (f.w + 3) // 4
     print(f"{a.unit} {a.format}: {len(rows)} results checked against fpu.py, {len(bad)} mismatches")
     for i in bad[:20]:
-        print(f"  {A[i]:0{d}x} {B[i]:0{d}x}: rtl {R[i]:0{d}x} {FL[i]:03b}, model {res[i]:0{d}x} {flags[i]:03b}")
+        print(f"  {A[i]:0{d}x} {B[i]:0{d}x}: rtl {R[i]:0{d}x} {LIB[i]:03b}, model {res[i]:0{d}x} {flags[i]:03b}")
     sys.exit(1 if len(bad) or not rows else 0)
 
 
@@ -535,7 +535,7 @@ Expected: `TB_fp32Dump: ... RESULT: PASSED`, then `ModuleNotFoundError: No modul
 `Common/models/fpu.py`:
 
 ```python
-"""Bit-exact models of AriL's float units, vectorized: fpMultiplier and fpAdder at any (EXP_W, MAN_W), and at (8, 23)
+"""Bit-exact models of the library's float units, vectorized: fpMultiplier and fpAdder at any (EXP_W, MAN_W), and at (8, 23)
 fp32Multiplier and fp32Adder. Operands and results are bit patterns in int64 arrays; each op returns (result, overflow,
 underflow, invalid). Truncating; subnormal inputs read as zero; tiny results flush to a signed zero; NaN is canonical."""
 import numpy as np
@@ -557,7 +557,7 @@ FORMATS = {"fp32": FP32, "bf16": BF16}
 
 
 def from_fp32(x: int, man_w: int) -> int:
-    """sienna_fmt_pkg::from_fp32: a finite fp32 constant rounded to nearest even at man_w bits."""
+    """fmt_pkg::from_fp32: a finite fp32 constant rounded to nearest even at man_w bits."""
     sh = 23 - man_w
     return x if sh == 0 else (x + (1 << (sh - 1)) - 1 + ((x >> sh) & 1)) >> sh
 
@@ -651,13 +651,13 @@ def add(f: Fmt, a, b, fp32_overflow_quirk: bool = False):
 Run: `$J/snap_launch.sh u2_dump 8 1 $J/cmd_aril.sh Common dump32`
 Expected: `mul fp32: N results checked against fpu.py, 0 mismatches` and `add fp32: N results checked against fpu.py, 0 mismatches` (N is about 222,000). A mismatch means the model misreads fp32Multiplier or fp32Adder. Fix the model, never the RTL. For each mismatch, read the stage of the RTL that decides the differing field.
 
-- [ ] **Step 7: Commit (AriL)**
+- [ ] **Step 7: Commit (library)**
 
 ```bash
 git add Common/testbenches/fp_stim.svh && git commit -m "fp_stim.svh: shared float-unit stimulus (specials, exponent edges, cancellations, random)"
 git add Common/models/fpu.py && git commit -m "fpu.py: bit-exact model of the float units at any width, fp32 units at (8, 23)"
 git add Common/models/check_fpu.py Common/testbenches/TB_fp32Dump.sv Common/Makefile && git commit -m "Check fpu.py against fp32Multiplier and fp32Adder: 0 mismatches"
-git push git@github.com:SoHam-56/ArithmeticLibrary.git bf16
+git push git@github.com:SoHam-56/commonLib.git bf16
 ```
 
 ### Task 3: `fpMultiplier` RTL, equivalent to fp32Multiplier at (8, 23)
@@ -668,8 +668,8 @@ git push git@github.com:SoHam-56/ArithmeticLibrary.git bf16
 - Create: `Multipliers/FP/Makefile`
 
 **Interfaces:**
-- Consumes: `sienna_fmt_pkg` (Task 1), `fp_stim.svh` (Task 2), `karatsubaUnsigned`, `R4Booth`, `fp32Multiplier` (exist).
-- Produces: `module fpMultiplier #(int EXP_W = 8, int MAN_W = 7, int W = 1 + EXP_W + MAN_W) (clk_i, rstn_i, valid_i, A[W-1:0], B[W-1:0], result_o[W-1:0], done_o, overflow_o, underflow_o, invalid_o)`. The ports and handshake are fp32Multiplier's, and the latency is `sienna_fmt_pkg::mul_lat(EXP_W, MAN_W)`.
+- Consumes: `fmt_pkg` (Task 1), `fp_stim.svh` (Task 2), `karatsubaUnsigned`, `R4Booth`, `fp32Multiplier` (exist).
+- Produces: `module fpMultiplier #(int EXP_W = 8, int MAN_W = 7, int W = 1 + EXP_W + MAN_W) (clk_i, rstn_i, valid_i, A[W-1:0], B[W-1:0], result_o[W-1:0], done_o, overflow_o, underflow_o, invalid_o)`. The ports and handshake are fp32Multiplier's, and the latency is `fmt_pkg::mul_lat(EXP_W, MAN_W)`.
 
 - [ ] **Step 1: Write the failing equivalence test**
 
@@ -748,22 +748,22 @@ endmodule
 SHELL := /bin/bash
 # fpMultiplier: eq (fp32Multiplier at 8/23), verilator (SoftFloat, bf16), check (bf16 against fpu.py), vivado_tb, vectors.
 PRJ_DIR = $(shell pwd)
-ARIL    = $(PRJ_DIR)/../..
-COMMON  = $(ARIL)/Common
+LIB    = $(PRJ_DIR)/../..
+COMMON  = $(LIB)/Common
 TB_DIR  = $(PRJ_DIR)/testbenches
-SF      = $(ARIL)/Adders/FP32/testbenches/berkeley-softfloat-3
+SF      = $(LIB)/Adders/FP32/testbenches/berkeley-softfloat-3
 SF_INC  = $(SF)/source/include
 SF_LIB  = $(SF)/build/Linux-x86_64-GCC/softfloat.a
 PLUSARGS ?=
-DESIGN  = $(COMMON)/src/sienna_fmt_pkg.sv $(ARIL)/Multipliers/Radix4Booth/src/R4Booth.sv \
-          $(ARIL)/Multipliers/Karatsuba/src/karatsubaUnsigned.sv $(PRJ_DIR)/src/fpMultiplier.sv
+DESIGN  = $(COMMON)/src/fmt_pkg.sv $(LIB)/Multipliers/Radix4Booth/src/R4Booth.sv \
+          $(LIB)/Multipliers/Karatsuba/src/karatsubaUnsigned.sv $(PRJ_DIR)/src/fpMultiplier.sv
 FLAGS   = --binary --timing --assert --sv -I$(COMMON)/testbenches -I$(TB_DIR) \
           --Wno-WIDTHTRUNC --Wno-WIDTHEXPAND --Wno-WIDTHCONCAT --Wno-INITIALDLY $(EXTRA_FLAGS)
 BF16    = -GEXP_W=8 -GMAN_W=7
 
 eq:
 	verilator $(FLAGS) --top-module TB_fpMultiplierEq --Mdir $(PRJ_DIR)/Verilator/eq $(DESIGN) \
-	  $(ARIL)/Multipliers/FP32/src/fp32Multiplier.sv $(TB_DIR)/TB_fpMultiplierEq.sv -o sim
+	  $(LIB)/Multipliers/FP32/src/fp32Multiplier.sv $(TB_DIR)/TB_fpMultiplierEq.sv -o sim
 	$(PRJ_DIR)/Verilator/eq/sim $(PLUSARGS)
 
 verilator: $(SF_LIB)
@@ -964,12 +964,12 @@ endmodule
 Run: `$J/snap_launch.sh u3_eq 8 1 $J/cmd_aril.sh Multipliers/FP eq`
 Expected: `fpMultiplier (8, 23) against fp32Multiplier: N products, 0 mismatches`, `RESULT: PASSED`. A done-cycle mismatch on every vector means PROD_LAT is wrong. Karatsuba's valid_o comes 6 edges after valid_i (stage 1, two in R4Booth, stages 4, 5 and 6). Count again rather than guess.
 
-- [ ] **Step 5: Commit (AriL)**
+- [ ] **Step 5: Commit (library)**
 
 ```bash
 git add Multipliers/FP/src/fpMultiplier.sv && git commit -m "fpMultiplier: fp32Multiplier's algorithm at any EXP_W/MAN_W, truncating"
 git add Multipliers/FP/testbenches/TB_fpMultiplierEq.sv Multipliers/FP/Makefile && git commit -m "TB_fpMultiplierEq: fpMultiplier at (8, 23) matches fp32Multiplier bit for bit"
-git push git@github.com:SoHam-56/ArithmeticLibrary.git bf16
+git push git@github.com:SoHam-56/commonLib.git bf16
 ```
 
 ### Task 4: fpMultiplier DV in bf16 (SoftFloat, Vivado vectors, model, exhaustive)
@@ -1103,13 +1103,13 @@ int main(int argc, char **argv) {
 #!/bin/bash
 # Builds gen_vectors against SoftFloat and writes the bf16 vectors for fpMultiplier's and fpAdder's Vivado testbenches.
 cd "$(dirname "$0")" || exit 1
-ARIL=../..
-SF=$ARIL/Adders/FP32/testbenches/berkeley-softfloat-3
+LIB=../..
+SF=$LIB/Adders/FP32/testbenches/berkeley-softfloat-3
 LIB=$SF/build/Linux-x86_64-GCC/softfloat.a
 [ -f $LIB ] || make -C $SF/build/Linux-x86_64-GCC || exit 1
 g++ -O2 -o gen_vectors gen_vectors.cpp $LIB -I$SF/source/include || exit 1
-./gen_vectors mul 7 10000 $ARIL/Multipliers/FP/testbenches/vectors_bf16.mem || exit 1
-[ -d $ARIL/Adders/FP/testbenches ] && { ./gen_vectors add 7 10000 $ARIL/Adders/FP/testbenches/vectors_bf16.mem || exit 1; }
+./gen_vectors mul 7 10000 $LIB/Multipliers/FP/testbenches/vectors_bf16.mem || exit 1
+[ -d $LIB/Adders/FP/testbenches ] && { ./gen_vectors add 7 10000 $LIB/Adders/FP/testbenches/vectors_bf16.mem || exit 1; }
 exit 0
 ```
 
@@ -1225,9 +1225,9 @@ module TB_fpMultiplier #(
       errs++;
       $display("[FAIL] %0d results never came out", q.size());
     end
-    if (lat != sienna_fmt_pkg::mul_lat(EXP_W, MAN_W)) begin
+    if (lat != fmt_pkg::mul_lat(EXP_W, MAN_W)) begin
       errs++;
-      $display("[FAIL] latency %0d, sienna_fmt_pkg::mul_lat says %0d", lat, sienna_fmt_pkg::mul_lat(EXP_W, MAN_W));
+      $display("[FAIL] latency %0d, fmt_pkg::mul_lat says %0d", lat, fmt_pkg::mul_lat(EXP_W, MAN_W));
     end
     $display("fpMultiplier EXP_W=%0d MAN_W=%0d: %0d products against SoftFloat, %0d errors, latency %0d", EXP_W, MAN_W,
              checked, errs, lat);
@@ -1322,8 +1322,8 @@ Expected: `fpMultiplier EXP_W=8 MAN_W=7: N products against SoftFloat, 0 errors,
 - [ ] **Step 5: Generate the vectors, run the Vivado testbench**
 
 ```bash
-$J/snap_launch.sh u4_vec 4 1 bash -c 'SystolicMesh/ArithmeticLibrary/Common/testbenches/generate_vectors.sh && mkdir -p testbenches/results/uniform && cp SystolicMesh/ArithmeticLibrary/Multipliers/FP/testbenches/vectors_bf16.mem testbenches/results/uniform/fpMultiplier_vectors_bf16.mem'
-cp /proj/work/spramanik/sienna_jobs/runs/u4_vec/results/uniform/fpMultiplier_vectors_bf16.mem SystolicMesh/ArithmeticLibrary/Multipliers/FP/testbenches/vectors_bf16.mem
+$J/snap_launch.sh u4_vec 4 1 bash -c 'SystolicMesh/commonLib/Common/testbenches/generate_vectors.sh && mkdir -p testbenches/results/uniform && cp SystolicMesh/commonLib/Multipliers/FP/testbenches/vectors_bf16.mem testbenches/results/uniform/fpMultiplier_vectors_bf16.mem'
+cp /proj/work/spramanik/sienna_jobs/runs/u4_vec/results/uniform/fpMultiplier_vectors_bf16.mem SystolicMesh/commonLib/Multipliers/FP/testbenches/vectors_bf16.mem
 $J/snap_launch.sh u4_viv 4 1 $J/cmd_aril.sh Multipliers/FP vivado_tb
 ```
 
@@ -1348,14 +1348,14 @@ for s in $(seq 0 15); do $J/snap_launch.sh u4_exh_$s 8 12 $J/cmd_aril_exh.sh Mul
 
 Expected: every slice prints `268435456 products against SoftFloat, 0 errors`. Record wall time per slice from `/usr/bin/time` in each `stdout.log`. If a slice exceeds 12 hours, report the count reached and relaunch that slice split in four; do not drop it.
 
-- [ ] **Step 7: Commit (AriL)**
+- [ ] **Step 7: Commit (library)**
 
 ```bash
 git add Common/testbenches/fp_ref_core.h Common/testbenches/fp_ref.cpp && git commit -m "fp_ref: SoftFloat reference for 8-bit-exponent formats, round to odd then nearest"
 git add Common/testbenches/gen_vectors.cpp Common/testbenches/generate_vectors.sh && git commit -m "gen_vectors: vectors files for the narrow units' Vivado testbenches"
 git add Multipliers/FP/testbenches/TB_fpMultiplier.sv && git commit -m "TB_fpMultiplier: bf16 against SoftFloat, shared stimulus or exhaustive, dump for fpu.py"
 git add Multipliers/FP/testbenches/TB_fpMultiplierVIVADO.sv Multipliers/FP/testbenches/vectors_bf16.mem && git commit -m "TB_fpMultiplierVIVADO and its bf16 vectors"
-git push git@github.com:SoHam-56/ArithmeticLibrary.git bf16
+git push git@github.com:SoHam-56/commonLib.git bf16
 ```
 
 ### Task 5: `fpAdder` RTL, equivalent to fp32Adder at (8, 23) except D-1
@@ -1364,8 +1364,8 @@ git push git@github.com:SoHam-56/ArithmeticLibrary.git bf16
 - Create: `Adders/FP/src/fpAdder.sv`, `Adders/FP/testbenches/TB_fpAdderEq.sv`, `Adders/FP/Makefile`
 
 **Interfaces:**
-- Consumes: `sienna_fmt_pkg`, `fp_stim.svh`, `fp32Adder` and `LZC.sv` (exist).
-- Produces: `module fpAdder #(int EXP_W = 8, int MAN_W = 7, int W = 1 + EXP_W + MAN_W)` with fp32Adder's ports. Latency is `sienna_fmt_pkg::add_lat` (5). Operand order matters for results that are exactly zero (the sign comes from A on a magnitude tie), as in fp32Adder.
+- Consumes: `fmt_pkg`, `fp_stim.svh`, `fp32Adder` and `LZC.sv` (exist).
+- Produces: `module fpAdder #(int EXP_W = 8, int MAN_W = 7, int W = 1 + EXP_W + MAN_W)` with fp32Adder's ports. Latency is `fmt_pkg::add_lat` (5). Operand order matters for results that are exactly zero (the sign comes from A on a magnitude tie), as in fp32Adder.
 
 - [ ] **Step 1: Write the failing equivalence test**
 
@@ -1453,21 +1453,21 @@ endmodule
 SHELL := /bin/bash
 # fpAdder: eq (fp32Adder at 8/23), verilator (SoftFloat, bf16), check (bf16 against fpu.py), vivado_tb, vectors.
 PRJ_DIR = $(shell pwd)
-ARIL    = $(PRJ_DIR)/../..
-COMMON  = $(ARIL)/Common
+LIB    = $(PRJ_DIR)/../..
+COMMON  = $(LIB)/Common
 TB_DIR  = $(PRJ_DIR)/testbenches
-SF      = $(ARIL)/Adders/FP32/testbenches/berkeley-softfloat-3
+SF      = $(LIB)/Adders/FP32/testbenches/berkeley-softfloat-3
 SF_INC  = $(SF)/source/include
 SF_LIB  = $(SF)/build/Linux-x86_64-GCC/softfloat.a
 PLUSARGS ?=
-DESIGN  = $(COMMON)/src/sienna_fmt_pkg.sv $(PRJ_DIR)/src/fpAdder.sv
+DESIGN  = $(COMMON)/src/fmt_pkg.sv $(PRJ_DIR)/src/fpAdder.sv
 FLAGS   = --binary --timing --assert --sv -I$(COMMON)/testbenches -I$(TB_DIR) \
           --Wno-WIDTHTRUNC --Wno-WIDTHEXPAND --Wno-WIDTHCONCAT --Wno-INITIALDLY $(EXTRA_FLAGS)
 BF16    = -GEXP_W=8 -GMAN_W=7
 
 eq:
 	verilator $(FLAGS) --top-module TB_fpAdderEq --Mdir $(PRJ_DIR)/Verilator/eq $(DESIGN) \
-	  $(ARIL)/Adders/FP32/src/LZC.sv $(ARIL)/Adders/FP32/src/fp32Adder.sv $(TB_DIR)/TB_fpAdderEq.sv -o sim
+	  $(LIB)/Adders/FP32/src/LZC.sv $(LIB)/Adders/FP32/src/fp32Adder.sv $(TB_DIR)/TB_fpAdderEq.sv -o sim
 	$(PRJ_DIR)/Verilator/eq/sim $(PLUSARGS)
 
 verilator: $(SF_LIB)
@@ -1700,12 +1700,12 @@ endmodule
 Run: `$J/snap_launch.sh u5_eq 8 1 $J/cmd_aril.sh Adders/FP eq`
 Expected: `fpAdder (8, 23) against fp32Adder: N sums, 0 mismatches, K D-1 overflow flags` with K > 0, since the stimulus's bottom-of-range cancellations reach it, and `RESULT: PASSED`. If K is 0, the stimulus missed D-1. Check with the Task 0 vector before accepting.
 
-- [ ] **Step 5: Commit (AriL)**
+- [ ] **Step 5: Commit (library)**
 
 ```bash
 git add Adders/FP/src/fpAdder.sv && git commit -m "fpAdder: fp32Adder's algorithm at any EXP_W/MAN_W, truncating"
 git add Adders/FP/testbenches/TB_fpAdderEq.sv Adders/FP/Makefile && git commit -m "TB_fpAdderEq: fpAdder at (8, 23) matches fp32Adder, D-1 overflow flags counted"
-git push git@github.com:SoHam-56/ArithmeticLibrary.git bf16
+git push git@github.com:SoHam-56/commonLib.git bf16
 ```
 
 ### Task 6: fpAdder DV in bf16 (SoftFloat, Vivado vectors, model, exhaustive)
@@ -1828,9 +1828,9 @@ module TB_fpAdder #(
       errs++;
       $display("[FAIL] %0d results never came out", q.size());
     end
-    if (lat != sienna_fmt_pkg::add_lat(EXP_W, MAN_W)) begin
+    if (lat != fmt_pkg::add_lat(EXP_W, MAN_W)) begin
       errs++;
-      $display("[FAIL] latency %0d, sienna_fmt_pkg::add_lat says %0d", lat, sienna_fmt_pkg::add_lat(EXP_W, MAN_W));
+      $display("[FAIL] latency %0d, fmt_pkg::add_lat says %0d", lat, fmt_pkg::add_lat(EXP_W, MAN_W));
     end
     $display("fpAdder EXP_W=%0d MAN_W=%0d: %0d sums against SoftFloat, %0d errors, latency %0d", EXP_W, MAN_W,
              checked, errs, lat);
@@ -1918,36 +1918,36 @@ endmodule
 ```bash
 $J/snap_launch.sh u6_sf 8 1 $J/cmd_aril.sh Adders/FP verilator
 $J/snap_launch.sh u6_chk 8 1 $J/cmd_aril.sh Adders/FP check
-$J/snap_launch.sh u6_vec 4 1 bash -c 'SystolicMesh/ArithmeticLibrary/Common/testbenches/generate_vectors.sh && mkdir -p testbenches/results/uniform && cp SystolicMesh/ArithmeticLibrary/Adders/FP/testbenches/vectors_bf16.mem testbenches/results/uniform/fpAdder_vectors_bf16.mem'
-cp /proj/work/spramanik/sienna_jobs/runs/u6_vec/results/uniform/fpAdder_vectors_bf16.mem SystolicMesh/ArithmeticLibrary/Adders/FP/testbenches/vectors_bf16.mem
+$J/snap_launch.sh u6_vec 4 1 bash -c 'SystolicMesh/commonLib/Common/testbenches/generate_vectors.sh && mkdir -p testbenches/results/uniform && cp SystolicMesh/commonLib/Adders/FP/testbenches/vectors_bf16.mem testbenches/results/uniform/fpAdder_vectors_bf16.mem'
+cp /proj/work/spramanik/sienna_jobs/runs/u6_vec/results/uniform/fpAdder_vectors_bf16.mem SystolicMesh/commonLib/Adders/FP/testbenches/vectors_bf16.mem
 $J/snap_launch.sh u6_viv 4 1 $J/cmd_aril.sh Adders/FP vivado_tb
 for s in $(seq 0 15); do $J/snap_launch.sh u6_exh_$s 8 12 $J/cmd_aril_exh.sh Adders/FP $((s*4096)) $(((s+1)*4096)); done
 ```
 
 Expected: 0 errors against SoftFloat with latency 5, 0 mismatches against fpu.py, 10000 vectors with 0 errors, and each exhaustive slice with 0 errors. A result beyond 3 ulp in a subtraction whose exponents differ by 2 or more is the truncating alignment, the same algorithm as fp32Adder. Before calling it a bug, compute the fp32Adder-style result by hand for that vector (the Python model gives it). If the model and RTL agree and SoftFloat differs by more than 3 ulp, report it to Soham as a property of the algorithm, with the vector. Do not widen the tolerance.
 
-- [ ] **Step 4: Commit (AriL)**
+- [ ] **Step 4: Commit (library)**
 
 ```bash
 git add Adders/FP/testbenches/TB_fpAdder.sv && git commit -m "TB_fpAdder: bf16 against SoftFloat, shared stimulus or exhaustive, dump for fpu.py"
 git add Adders/FP/testbenches/TB_fpAdderVIVADO.sv Adders/FP/testbenches/vectors_bf16.mem && git commit -m "TB_fpAdderVIVADO and its bf16 vectors"
-git push git@github.com:SoHam-56/ArithmeticLibrary.git bf16
+git push git@github.com:SoHam-56/commonLib.git bf16
 ```
 
-### Task 7: Gate G1, AriL
+### Task 7: Gate G1, library
 
 **Files:**
-- Create: `testbenches/results/uniform/aril_gate.log` (SIENNA; generated report)
+- Create: `testbenches/results/uniform/fl_gate.log` (SIENNA; generated report)
 
-- [ ] **Step 1: Run every AriL check, plus random power-up and lint, from one snapshot**
+- [ ] **Step 1: Run every library check, plus random power-up and lint, from one snapshot**
 
 `/proj/work/spramanik/sienna_jobs/cmd_aril_gate.sh` (`chmod +x`):
 
 ```bash
 #!/bin/bash
-# Gate G1: every AriL check on one snapshot, with random power-up and lint; run from a snapshot root.
+# Gate G1: every library check on one snapshot, with random power-up and lint; run from a snapshot root.
 export VERILATOR_ROOT="$HOME/.local/share/verilator"
-J=/proj/work/spramanik/sienna_jobs; R=$(pwd)/testbenches/results/uniform; A=SystolicMesh/ArithmeticLibrary
+J=/proj/work/spramanik/sienna_jobs; R=$(pwd)/testbenches/results/uniform; A=SystolicMesh/commonLib
 RI="-DNO_ZERO_INIT --x-initial unique --x-assign unique"
 mkdir -p $R
 fail() { echo "GATE-FAIL $*"; }
@@ -1975,9 +1975,9 @@ Expected:
 
 - [ ] **Step 2: Write the gate report**
 
-Write `testbenches/results/uniform/aril_gate.log` by hand from the job outputs, with these sections:
+Write `testbenches/results/uniform/fl_gate.log` by hand from the job outputs, with these sections:
 
-- the commit hashes (AriL);
+- the commit hashes (library);
 - per unit: equivalence counts (and the D-1 count for the adder), SoftFloat counts and latency, model mismatches, Vivado vectors, exhaustive slices (count, errors, wall time), random-init result, lint warning counts by type;
 - fp32 units and fpMulWiden unchanged;
 - what was not run.
@@ -1994,10 +1994,10 @@ Give the summary and the report's path. Level 2 starts only after Soham has seen
 
 All paths are relative to `/proj/work/spramanik/SIENNA/GPNAE` on branch `bf16` unless stated.
 
-### Task 8: GPNAE on the new AriL, fp32 unchanged
+### Task 8: GPNAE on the new library, fp32 unchanged
 
 **Files:**
-- Modify: `ArithmeticLibrary` (submodule pointer to the AriL `bf16` tip from Task 7)
+- Modify: `commonLib` (submodule pointer to the library `bf16` tip from Task 7)
 - Modify: `Makefile` (file list, `EXTRA_FLAGS`/`SIM_ARGS` hooks, `lint_fmt` target)
 
 **Interfaces:**
@@ -2006,8 +2006,8 @@ All paths are relative to `/proj/work/spramanik/SIENNA/GPNAE` on branch `bf16` u
 - [ ] **Step 1: Bump the submodule**
 
 ```bash
-cd ArithmeticLibrary && git fetch origin bf16 && git checkout <AriL bf16 tip from Task 7> && cd ..
-git -C ArithmeticLibrary log --oneline -1   # must print the Task 7 tip
+cd commonLib && git fetch origin bf16 && git checkout <library bf16 tip from Task 7> && cd ..
+git -C commonLib log --oneline -1   # must print the Task 7 tip
 ```
 
 - [ ] **Step 2: Add the new files and hooks to the Makefile**
@@ -2015,14 +2015,14 @@ git -C ArithmeticLibrary log --oneline -1   # must print the Task 7 tip
 In `DESIGN_FILES`, add these first, before `TYTAN/Memory/CoeffROM.v`, because the package must be read before its users:
 
 ```make
-	../ArithmeticLibrary/Common/src/sienna_fmt_pkg.sv \
+	../commonLib/Common/src/fmt_pkg.sv \
 ```
 
-Add these after `../ArithmeticLibrary/Multipliers/FP32/src/fp32Multiplier.sv \`:
+Add these after `../commonLib/Multipliers/FP32/src/fp32Multiplier.sv \`:
 
 ```make
-	../ArithmeticLibrary/Multipliers/FP/src/fpMultiplier.sv \
-	../ArithmeticLibrary/Adders/FP/src/fpAdder.sv \
+	../commonLib/Multipliers/FP/src/fpMultiplier.sv \
+	../commonLib/Adders/FP/src/fpAdder.sv \
 ```
 
 After the `VERILATOR_FLAGS` block, add:
@@ -2053,7 +2053,7 @@ Expected: for every pattern, the `RESULT`, `ERRSTAT` and `CYCLES` lines in `runs
 - [ ] **Step 4: Commit (GPNAE) and push**
 
 ```bash
-git add ArithmeticLibrary && git commit -m "Bump ArithmeticLibrary: format package, fpMultiplier, fpAdder"
+git add commonLib && git commit -m "Bump commonLib: format package, fpMultiplier, fpAdder"
 git add Makefile && git commit -m "Makefile: format package and narrow units, EXTRA_FLAGS/SIM_ARGS hooks, lint_fmt"
 git push origin bf16
 ```
@@ -2090,16 +2090,16 @@ module barrel_mac #(
 ```
 
 ```systemverilog
-  localparam int MUL_LAT = sienna_fmt_pkg::mul_lat(EXP_W, MAN_W);  // valid_i -> done_o of the format's multiplier
-  localparam int ADD_LAT = sienna_fmt_pkg::add_lat(EXP_W, MAN_W);  // and adder
+  localparam int MUL_LAT = fmt_pkg::mul_lat(EXP_W, MAN_W);  // valid_i -> done_o of the format's multiplier
+  localparam int ADD_LAT = fmt_pkg::add_lat(EXP_W, MAN_W);  // and adder
 ```
 
 Replace the `fp32Multiplier MUL (...)` and `fp32Adder ADD (...)` instances with:
 
 ```systemverilog
-  if (!sienna_fmt_pkg::supported(EXP_W, MAN_W)) begin : G_BAD_FORMAT
+  if (!fmt_pkg::supported(EXP_W, MAN_W)) begin : G_BAD_FORMAT
     $error("barrel_mac: unsupported format EXP_W=%0d MAN_W=%0d", EXP_W, MAN_W);
-  end else if (sienna_fmt_pkg::is_fp32(EXP_W, MAN_W)) begin : G_FP32
+  end else if (fmt_pkg::is_fp32(EXP_W, MAN_W)) begin : G_FP32
     fp32Multiplier MUL (
         .clk_i(clk_i), .rstn_i(rstn_i), .valid_i(mul_valid),
         .A(mul_a), .B(mul_b), .result_o(mul_res), .done_o(mul_done),
@@ -2192,7 +2192,7 @@ module gpnae_tail #(
   localparam int CW = (C > 1) ? $clog2(C) : 1;
 
   function automatic logic [W-1:0] K_(input logic [31:0] fp32);  // an fp32 constant in this format
-    return W'(sienna_fmt_pkg::from_fp32(fp32, MAN_W));
+    return W'(fmt_pkg::from_fp32(fp32, MAN_W));
   endfunction
 
   localparam logic [W-1:0] ONE = K_(32'h3F800000);
@@ -2230,9 +2230,9 @@ Field replacements (every occurrence):
 Units: replace `fp32Multiplier TMUL (...)` and `fp32Adder TADD (...)` with:
 
 ```systemverilog
-  if (!sienna_fmt_pkg::supported(EXP_W, MAN_W)) begin : G_BAD_FORMAT
+  if (!fmt_pkg::supported(EXP_W, MAN_W)) begin : G_BAD_FORMAT
     $error("gpnae_tail: unsupported format EXP_W=%0d MAN_W=%0d", EXP_W, MAN_W);
-  end else if (sienna_fmt_pkg::is_fp32(EXP_W, MAN_W)) begin : G_FP32
+  end else if (fmt_pkg::is_fp32(EXP_W, MAN_W)) begin : G_FP32
     fp32Multiplier TMUL (.clk_i(clk_i), .rstn_i(rstn_i), .valid_i(mul_valid), .A(mul_a), .B(mul_b), .result_o(mul_res),
                          .done_o(mul_done), .overflow_o(), .underflow_o(), .invalid_o());
     fp32Adder TADD (.clk_i(clk_i), .rstn_i(rstn_i), .valid_i(add_valid), .A(add_a), .B(add_b), .result_o(add_res),
@@ -2272,7 +2272,7 @@ git push origin bf16
 - Modify: `gpnae_tests.py` (golden for `hw`, threshold pattern), `regression.py` (`--model hw`, `EXACT_MATCH`, `COEFF_FILE` in the header), `testbenches/TB_gpnae_poly.sv` (exact mode)
 
 **Interfaces:**
-- Consumes: `fpu.py` via `ArithmeticLibrary/Common/models`.
+- Consumes: `fpu.py` via `commonLib/Common/models`.
 - Produces:
   - `gpnae_model.Lane(f: fpu.Fmt, rom: list[int])`, with `.element(x_bits: int, code: int) -> int`, `.run(x_bits: np.ndarray, code: int) -> np.ndarray` (element over an array, any shape), `.poly(x_bits: np.ndarray, code: int, rom=None) -> np.ndarray` (polynomial path only), `.tail(x_bits: int, code: int) -> int` and `.in_tail(x_bits, code) -> bool`. Codes are 1 SELU, 2 sigmoid, 3 tanh, 4 ReLU, 5 linear.
   - `gpnae_model.coeff_file(f) -> str` gives `"poly_coeffs.mem"` for fp32 and `"poly_coeffs_<name>.mem"` otherwise. `gpnae_model.read_rom(path) -> list[int]`.
@@ -2286,7 +2286,7 @@ git push origin bf16
 
 ```python
 #!/usr/bin/env python3
-"""Bit-exact model of gpnae_poly and gpnae_tail, op for op and operand for operand, in the lane's format; built on AriL's fpu.py.
+"""Bit-exact model of gpnae_poly and gpnae_tail, op for op and operand for operand, in the lane's format; built on the library's fpu.py.
 fp32's negative sigmoid goes through fp32_down, modelled as fpAdder(P, -1); Task 11 measures whether that holds."""
 import os
 import sys
@@ -2294,7 +2294,7 @@ import sys
 import numpy as np
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(ROOT, "ArithmeticLibrary", "Common", "models"))
+sys.path.insert(0, os.path.join(ROOT, "commonLib", "Common", "models"))
 import fpu  # noqa: E402
 
 SETS = {1: (0, 8), 2: (9, 6), 3: (16, 8)}  # control word: (ROM base, degree), gpnae_poly's BASE_* and DEG_*
@@ -2728,24 +2728,24 @@ module gpnae_poly #(
     parameter int    CONTROL_WIDTH = 3,  // 001 SELU, 010 sigmoid, 011 tanh, 100 ReLU, 101 linear
     parameter int    K             = 16,
     parameter int    TAIL_CONTEXTS = 4,  // tail elements gpnae_tail works on at once
-    parameter string COEFF_FILE    = sienna_fmt_pkg::is_fp32(EXP_W, MAN_W) ? "poly_coeffs.mem" : "poly_coeffs_bf16.mem"
+    parameter string COEFF_FILE    = fmt_pkg::is_fp32(EXP_W, MAN_W) ? "poly_coeffs.mem" : "poly_coeffs_bf16.mem"
 ) (
 ```
 
 Localparams, replacing `MUL_LAT`, `DN_LAT` and `LAMDA`:
 
 ```systemverilog
-  localparam bit FP32 = sienna_fmt_pkg::is_fp32(EXP_W, MAN_W);
-  localparam int MUL_LAT = sienna_fmt_pkg::mul_lat(EXP_W, MAN_W);  // the format's multiplier, valid_i at t, done_o at t+MUL_LAT
-  localparam int DN_LAT = FP32 ? 6 : sienna_fmt_pkg::add_lat(EXP_W, MAN_W);  // fp32_down: done_o = valid_stage6; else fpAdder
-  localparam logic [DATA_WIDTH-1:0] LAMDA = DATA_WIDTH'(sienna_fmt_pkg::from_fp32(32'h3F867D5F, MAN_W));
-  localparam logic [DATA_WIDTH-1:0] NEG_ONE = DATA_WIDTH'(sienna_fmt_pkg::from_fp32(32'hBF800000, MAN_W));
-  localparam logic [DATA_WIDTH-1:0] T4_W = DATA_WIDTH'(sienna_fmt_pkg::from_fp32(32'h40800000, MAN_W));  // 4.0
-  localparam logic [DATA_WIDTH-1:0] T35_W = DATA_WIDTH'(sienna_fmt_pkg::from_fp32(32'h40600000, MAN_W));  // 3.5
+  localparam bit FP32 = fmt_pkg::is_fp32(EXP_W, MAN_W);
+  localparam int MUL_LAT = fmt_pkg::mul_lat(EXP_W, MAN_W);  // the format's multiplier, valid_i at t, done_o at t+MUL_LAT
+  localparam int DN_LAT = FP32 ? 6 : fmt_pkg::add_lat(EXP_W, MAN_W);  // fp32_down: done_o = valid_stage6; else fpAdder
+  localparam logic [DATA_WIDTH-1:0] LAMDA = DATA_WIDTH'(fmt_pkg::from_fp32(32'h3F867D5F, MAN_W));
+  localparam logic [DATA_WIDTH-1:0] NEG_ONE = DATA_WIDTH'(fmt_pkg::from_fp32(32'hBF800000, MAN_W));
+  localparam logic [DATA_WIDTH-1:0] T4_W = DATA_WIDTH'(fmt_pkg::from_fp32(32'h40800000, MAN_W));  // 4.0
+  localparam logic [DATA_WIDTH-1:0] T35_W = DATA_WIDTH'(fmt_pkg::from_fp32(32'h40600000, MAN_W));  // 3.5
   localparam logic [DATA_WIDTH-2:0] T4 = T4_W[DATA_WIDTH-2:0];
   localparam logic [DATA_WIDTH-2:0] T35 = T35_W[DATA_WIDTH-2:0];
 
-  if (!sienna_fmt_pkg::supported(EXP_W, MAN_W)) begin : G_BAD_FORMAT
+  if (!fmt_pkg::supported(EXP_W, MAN_W)) begin : G_BAD_FORMAT
     $error("gpnae_poly: unsupported format EXP_W=%0d MAN_W=%0d", EXP_W, MAN_W);
   end
 ```
@@ -2868,7 +2868,7 @@ Paths are relative to `/proj/work/spramanik/SIENNA/SystolicMesh` on branch `bf16
 ### Task 15: One format through the mesh
 
 **Files:**
-- Modify: `ArithmeticLibrary` pointer (AriL `bf16` tip from Task 7), `Makefile` (`DESIGN_FILES`)
+- Modify: `commonLib` pointer (library `bf16` tip from Task 7), `Makefile` (`DESIGN_FILES`)
 - Modify: `src/engine/ProcessingElement.sv`, `src/engine/AccumulationUnit.sv`, `src/top/SystolicArray.sv`, `src/top/SystolicMesh.sv`
 
 **Interfaces:**
@@ -2883,10 +2883,10 @@ Paths are relative to `/proj/work/spramanik/SIENNA/SystolicMesh` on branch `bf16
 # Mesh checks by format; args: lint EXP MAN | reg N FMT COLLAPSE [extra regression args]; run from a snapshot root.
 export VERILATOR_ROOT="$HOME/.local/share/verilator"
 cd SystolicMesh || exit 1
-F="ArithmeticLibrary/Common/src/sienna_fmt_pkg.sv ArithmeticLibrary/Multipliers/Radix4Booth/src/R4Booth.sv
-   ArithmeticLibrary/Multipliers/Karatsuba/src/karatsubaUnsigned.sv ArithmeticLibrary/Multipliers/FP32/src/fp32Multiplier.sv
-   ArithmeticLibrary/Multipliers/FP/src/fpMultiplier.sv ArithmeticLibrary/Adders/FP32/src/LZC.sv
-   ArithmeticLibrary/Adders/FP32/src/fp32Adder.sv ArithmeticLibrary/Adders/FP/src/fpAdder.sv
+F="commonLib/Common/src/fmt_pkg.sv commonLib/Multipliers/Radix4Booth/src/R4Booth.sv
+   commonLib/Multipliers/Karatsuba/src/karatsubaUnsigned.sv commonLib/Multipliers/FP32/src/fp32Multiplier.sv
+   commonLib/Multipliers/FP/src/fpMultiplier.sv commonLib/Adders/FP32/src/LZC.sv
+   commonLib/Adders/FP32/src/fp32Adder.sv commonLib/Adders/FP/src/fpAdder.sv
    src/engine/ProcessingElement.sv src/engine/AccumulationUnit.sv src/mem/MeshOutputSram.sv src/top/SystolicArray.sv src/top/SystolicMesh.sv"
 case $1 in
   lint) verilator --lint-only -Wall -Wno-fatal -DSYNTHESIS --top-module SystolicMesh -GMATRIX_SIZE=16 -GTILE_SIZE=4 -GEXP_W=$2 -GMAN_W=$3 $F ;;
@@ -2904,13 +2904,13 @@ $J/snap_launch.sh m15_bad 4 1 bash -c "$J/cmd_mesh_fmt.sh lint 5 10 2>&1 | tee l
 
 Expected now: `NOT-REJECTED`. Until Step 3 the build fails for other reasons: `EXP_W` does not exist yet, and `fpMultiplier` is not in the file list.
 
-- [ ] **Step 2: Bump AriL, update the file list**
+- [ ] **Step 2: Bump library, update the file list**
 
 ```bash
-cd ArithmeticLibrary && git fetch origin bf16 && git checkout <Task 7 tip> && cd ..
+cd commonLib && git fetch origin bf16 && git checkout <Task 7 tip> && cd ..
 ```
 
-In `Makefile` `DESIGN_FILES`, add `../ArithmeticLibrary/Common/src/sienna_fmt_pkg.sv` as the first entry. Add `../ArithmeticLibrary/Multipliers/FP/src/fpMultiplier.sv` and `../ArithmeticLibrary/Adders/FP/src/fpAdder.sv`. Remove the `fpMulWiden.sv` line; the file stays in AriL.
+In `Makefile` `DESIGN_FILES`, add `../commonLib/Common/src/fmt_pkg.sv` as the first entry. Add `../commonLib/Multipliers/FP/src/fpMultiplier.sv` and `../commonLib/Adders/FP/src/fpAdder.sv`. Remove the `fpMulWiden.sv` line; the file stays in library.
 
 - [ ] **Step 3: ProcessingElement**
 
@@ -2923,7 +2923,7 @@ module ProcessingElement #(
     parameter int DATA_WIDTH = 1 + EXP_W + MAN_W,  // operands, products and sums
     parameter int K          = 4,  // products per set
     parameter int BANKS      = 3,  // sets held at once: one accumulating, the older ones finishing or being read
-    parameter int U          = (K < sienna_fmt_pkg::add_lat(EXP_W, MAN_W) + 1) ? K : sienna_fmt_pkg::add_lat(EXP_W, MAN_W) + 1,
+    parameter int U          = (K < fmt_pkg::add_lat(EXP_W, MAN_W) + 1) ? K : fmt_pkg::add_lat(EXP_W, MAN_W) + 1,
     parameter int BW         = (BANKS > 1) ? $clog2(BANKS) : 1
 ) (
     input  logic                            clk_i,
@@ -2943,16 +2943,16 @@ module ProcessingElement #(
     input  logic                            release_i,   // the reader is done with rd_bank_i
     output logic [               BANKS-1:0] final_o      // per bank: a finished set, all adds written back
 );
-  localparam int ADD_LAT = sienna_fmt_pkg::add_lat(EXP_W, MAN_W);  // valid_i at t, done_o at t+ADD_LAT
-  localparam int MUL_LAT = sienna_fmt_pkg::mul_lat(EXP_W, MAN_W);  // valid_i at t, done_o at t+MUL_LAT
+  localparam int ADD_LAT = fmt_pkg::add_lat(EXP_W, MAN_W);  // valid_i at t, done_o at t+ADD_LAT
+  localparam int MUL_LAT = fmt_pkg::mul_lat(EXP_W, MAN_W);  // valid_i at t, done_o at t+MUL_LAT
 ```
 
 Delete the `OP_EXP_W`, `OP_MAN_W`, `OP_W` and `OP_FP32` lines. Replace the `G_MUL32`/`G_MULW` generate with the multiplier half of the block below. Replace the `fp32Adder ADD (...)` instance with the adder half:
 
 ```systemverilog
-  if (!sienna_fmt_pkg::supported(EXP_W, MAN_W)) begin : G_BAD_FORMAT
+  if (!fmt_pkg::supported(EXP_W, MAN_W)) begin : G_BAD_FORMAT
     $error("ProcessingElement: unsupported format EXP_W=%0d MAN_W=%0d", EXP_W, MAN_W);
-  end else if (sienna_fmt_pkg::is_fp32(EXP_W, MAN_W)) begin : G_FP32
+  end else if (fmt_pkg::is_fp32(EXP_W, MAN_W)) begin : G_FP32
     fp32Multiplier MUL (.clk_i(clk_i), .rstn_i(rstn_i), .valid_i(v_i), .A(a_i), .B(b_i), .result_o(prod), .done_o(prod_v),
                         .overflow_o(), .underflow_o(), .invalid_o());
     fp32Adder ADD (.clk_i(clk_i), .rstn_i(rstn_i), .valid_i(prod_v), .A(add_a), .B(prod), .result_o(sum), .done_o(sum_v),
@@ -2969,10 +2969,10 @@ Delete the `OP_EXP_W`, `OP_MAN_W`, `OP_W` and `OP_FP32` lines. Replace the `G_MU
 
 - [ ] **Step 4: AccumulationUnit**
 
-Add `parameter int EXP_W = 8, parameter int MAN_W = 23` before `DATA_WIDTH`. Make `DATA_WIDTH` default to `1 + EXP_W + MAN_W`. Replace `localparam int ADD_LAT = 5;` with `localparam int ADD_LAT = sienna_fmt_pkg::add_lat(EXP_W, MAN_W);  // the format's adder`. In `NODE`'s `ADD` branch, replace `fp32Adder adder (...)` with:
+Add `parameter int EXP_W = 8, parameter int MAN_W = 23` before `DATA_WIDTH`. Make `DATA_WIDTH` default to `1 + EXP_W + MAN_W`. Replace `localparam int ADD_LAT = 5;` with `localparam int ADD_LAT = fmt_pkg::add_lat(EXP_W, MAN_W);  // the format's adder`. In `NODE`'s `ADD` branch, replace `fp32Adder adder (...)` with:
 
 ```systemverilog
-        if (sienna_fmt_pkg::is_fp32(EXP_W, MAN_W)) begin : G_FP32
+        if (fmt_pkg::is_fp32(EXP_W, MAN_W)) begin : G_FP32
           fp32Adder adder (.clk_i(clk_i), .rstn_i(rstn_i), .valid_i(lvl_v[l]), .A(lvl_d[l][2*m]), .B(lvl_d[l][2*m+1]),
                            .result_o(lvl_d[l+1][m]), .done_o(done_bits[m]), .overflow_o(), .underflow_o(), .invalid_o());
         end else begin : G_FP
@@ -2985,7 +2985,7 @@ Add `parameter int EXP_W = 8, parameter int MAN_W = 23` before `DATA_WIDTH`. Mak
 Near the top, add the module-level format check:
 
 ```systemverilog
-  if (!sienna_fmt_pkg::supported(EXP_W, MAN_W)) begin : G_BAD_FORMAT
+  if (!fmt_pkg::supported(EXP_W, MAN_W)) begin : G_BAD_FORMAT
     $error("AccumulationUnit: unsupported format EXP_W=%0d MAN_W=%0d", EXP_W, MAN_W);
   end
 ```
@@ -2995,7 +2995,7 @@ Near the top, add the module-level format check:
 In both, rename `OP_EXP_W`→`EXP_W` and `OP_MAN_W`→`MAN_W`. Delete the `OP_W` parameter, replace every `OP_W` with `DATA_WIDTH`, and set `DATA_WIDTH`'s default to `1 + EXP_W + MAN_W`. Fix the parameter comments: `// the build's format: fp32 8/23 by default, bf16 8/7` on `EXP_W`, and `// every word: operands, sums, bias, results` on `DATA_WIDTH`. In `SystolicArray`, `U`'s default becomes the ProcessingElement expression from Step 3, with `K`. In `SystolicMesh`:
 
 ```systemverilog
-  localparam int ADD_LAT = sienna_fmt_pkg::add_lat(EXP_W, MAN_W);
+  localparam int ADD_LAT = fmt_pkg::add_lat(EXP_W, MAN_W);
   localparam int U = (AK < ADD_LAT + 1) ? AK : ADD_LAT + 1;  // partial sums per array pixel: the adder latency plus one
 ```
 
@@ -3025,9 +3025,9 @@ The mesh TB still only builds fp32 here; Task 16 adds bf16.
 - [ ] **Step 7: Commit (SystolicMesh) and push**
 
 ```bash
-git add ArithmeticLibrary && git commit -m "Bump ArithmeticLibrary: format package, fpMultiplier, fpAdder"
+git add commonLib && git commit -m "Bump commonLib: format package, fpMultiplier, fpAdder"
 git add src/engine/ProcessingElement.sv src/engine/AccumulationUnit.sv src/top/SystolicArray.sv src/top/SystolicMesh.sv \
-  && git commit -m "One number format through the mesh: EXP_W/MAN_W pick the units, latencies from sienna_fmt_pkg"
+  && git commit -m "One number format through the mesh: EXP_W/MAN_W pick the units, latencies from fmt_pkg"
 git add Makefile && git commit -m "Makefile: format package and narrow units; fpMulWiden no longer used"
 git push origin bf16
 ```
@@ -3041,7 +3041,7 @@ The RTL commit changes four files, because the parameter rename has to land in a
 - Modify: `matmul_tests.py` (`_write_set`, one new generator), `conv_tests.py` (`_write_set`), `regression.py` (`--format`, `--collapse-k`, TB patching, width check, report name), `testbenches/TB_SystolicMesh.sv`
 
 **Interfaces:**
-- Consumes: `fpu.py` from `ArithmeticLibrary/Common/models`.
+- Consumes: `fpu.py` from `commonLib/Common/models`.
 - Produces:
   - `mesh_model.matmul(f, passes, N, T, collapse_k=1, bias=None) -> np.ndarray[N, N] of int64 bits`. `passes` is a list of `(A_bits, B_bits)` N×N arrays, summed in order as one set: SIENNA's partial passes, then the final one. `bias` is a length-N row of bits, or None for +0.
   - `stim_format.configure(fmt: str, tile: int, collapse_k: int)`, `stim_format.FORMAT`, `stim_format.digits() -> int`, `stim_format.write_set(A, B, stim_dir, suffix) -> np.ndarray` (C as floats), `stim_format.check_widths(stim_dir) -> None` (raises on a word of the wrong width).
@@ -3061,10 +3061,10 @@ import sys
 
 import numpy as np
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ArithmeticLibrary", "Common", "models"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "commonLib", "Common", "models"))
 import fpu  # noqa: E402
 
-ADD_LAT = 5  # sienna_fmt_pkg::add_lat, every supported format
+ADD_LAT = 5  # fmt_pkg::add_lat, every supported format
 
 
 def matmul(f, passes, N, T, collapse_k=1, bias=None):
@@ -3490,7 +3490,7 @@ endmodule
 Check `dropout.sv`'s port names before running (`clk, rst_n, in_valid, training_mode, data_in, reseed_i, seed_i, data_out, valid_out`, as sienna_top connects them). Run:
 
 ```bash
-$J/snap_launch.sh s19 4 1 bash -c 'A=SystolicMesh/ArithmeticLibrary; verilator --binary --timing -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND --top-module TB_dropout_fmt $A/Common/src/sienna_fmt_pkg.sv $A/Multipliers/Radix4Booth/src/R4Booth.sv $A/Multipliers/Karatsuba/src/karatsubaUnsigned.sv $A/Multipliers/FP32/src/fp32Multiplier.sv $A/Multipliers/FP/src/fpMultiplier.sv Dropout/dropout.sv testbenches/TB_dropout_fmt.sv -o sim --Mdir Verilator_do && Verilator_do/sim'
+$J/snap_launch.sh s19 4 1 bash -c 'A=SystolicMesh/commonLib; verilator --binary --timing -Wno-WIDTHTRUNC -Wno-WIDTHEXPAND --top-module TB_dropout_fmt $A/Common/src/fmt_pkg.sv $A/Multipliers/Radix4Booth/src/R4Booth.sv $A/Multipliers/Karatsuba/src/karatsubaUnsigned.sv $A/Multipliers/FP32/src/fp32Multiplier.sv $A/Multipliers/FP/src/fpMultiplier.sv Dropout/dropout.sv testbenches/TB_dropout_fmt.sv -o sim --Mdir Verilator_do && Verilator_do/sim'
 ```
 
 Expected now: a build failure (no `EXP_W`), or mismatches, since fp32Multiplier is used at width 16.
@@ -3506,16 +3506,16 @@ Parameters:
     parameter int                    DROPOUT_P_PERCENT = 50,
     parameter int                    LFSR_WIDTH        = 32,
     parameter logic [DATA_WIDTH-1:0] CONST_ZERO        = '0,
-    parameter logic [DATA_WIDTH-1:0] CONST_ONE         = DATA_WIDTH'(sienna_fmt_pkg::from_fp32(32'h3F800000, MAN_W)),
-    parameter logic [DATA_WIDTH-1:0] CONST_SCALE       = DATA_WIDTH'(sienna_fmt_pkg::from_fp32(32'h40000000, MAN_W))
+    parameter logic [DATA_WIDTH-1:0] CONST_ONE         = DATA_WIDTH'(fmt_pkg::from_fp32(32'h3F800000, MAN_W)),
+    parameter logic [DATA_WIDTH-1:0] CONST_SCALE       = DATA_WIDTH'(fmt_pkg::from_fp32(32'h40000000, MAN_W))
 ```
 
-The check becomes `if (DROPOUT_P_PERCENT != 50 && CONST_SCALE == DATA_WIDTH'(sienna_fmt_pkg::from_fp32(32'h40000000, MAN_W)))`. The multiplier:
+The check becomes `if (DROPOUT_P_PERCENT != 50 && CONST_SCALE == DATA_WIDTH'(fmt_pkg::from_fp32(32'h40000000, MAN_W)))`. The multiplier:
 
 ```systemverilog
-  if (!sienna_fmt_pkg::supported(EXP_W, MAN_W)) begin : G_BAD_FORMAT
+  if (!fmt_pkg::supported(EXP_W, MAN_W)) begin : G_BAD_FORMAT
     $error("dropout: unsupported format EXP_W=%0d MAN_W=%0d", EXP_W, MAN_W);
-  end else if (sienna_fmt_pkg::is_fp32(EXP_W, MAN_W)) begin : G_FP32
+  end else if (fmt_pkg::is_fp32(EXP_W, MAN_W)) begin : G_FP32
     fp32Multiplier MUL (.clk_i(clk), .rstn_i(rst_n), .valid_i(mult_valid_in), .A(data_in), .B(CONST_SCALE),
                         .result_o(mult_out), .done_o(mult_done), .overflow_o(), .underflow_o(), .invalid_o());
   end else begin : G_FP
@@ -3533,7 +3533,7 @@ Line endings: after editing, `file Dropout/dropout.sv` must say `CRLF`. If the e
 The Step 1 command must print `RESULT: PASSED`. Then:
 
 ```bash
-$J/snap_launch.sh s19_bad 4 1 bash -c 'A=SystolicMesh/ArithmeticLibrary; verilator --lint-only -Wno-fatal --top-module dropout -GEXP_W=5 -GMAN_W=10 $A/Common/src/sienna_fmt_pkg.sv $A/Multipliers/FP/src/fpMultiplier.sv $A/Multipliers/FP32/src/fp32Multiplier.sv $A/Multipliers/Karatsuba/src/karatsubaUnsigned.sv $A/Multipliers/Radix4Booth/src/R4Booth.sv Dropout/dropout.sv 2>&1 | grep -q "dropout: unsupported format" && echo REJECTED || echo NOT-REJECTED'
+$J/snap_launch.sh s19_bad 4 1 bash -c 'A=SystolicMesh/commonLib; verilator --lint-only -Wno-fatal --top-module dropout -GEXP_W=5 -GMAN_W=10 $A/Common/src/fmt_pkg.sv $A/Multipliers/FP/src/fpMultiplier.sv $A/Multipliers/FP32/src/fp32Multiplier.sv $A/Multipliers/Karatsuba/src/karatsubaUnsigned.sv $A/Multipliers/Radix4Booth/src/R4Booth.sv Dropout/dropout.sv 2>&1 | grep -q "dropout: unsupported format" && echo REJECTED || echo NOT-REJECTED'
 ```
 
 Expected: `REJECTED`.
@@ -3587,12 +3587,12 @@ Expected now: the `-GEXP_W` parameters do not exist yet, so there is no `unsuppo
 
 ```bash
 cd SystolicMesh && git checkout <Task 16 tip> && cd .. && cd GPNAE && git checkout <Task 13 tip> && cd ..
-test "$(git -C SystolicMesh/ArithmeticLibrary rev-parse HEAD)" = "$(git -C GPNAE/ArithmeticLibrary rev-parse HEAD)" && echo SAME-ARIL
+test "$(git -C SystolicMesh/commonLib rev-parse HEAD)" = "$(git -C GPNAE/commonLib rev-parse HEAD)" && echo SAME-LIB
 ```
 
-Both AriL copies must be the same commit. The golden imports `fpu.py` through both, and Python loads it once.
+Both library copies must be the same commit. The golden imports `fpu.py` through both, and Python loads it once.
 
-`Makefile` `SM_LIB_FILES`: add `Common/src/sienna_fmt_pkg.sv` first, and `Multipliers/FP/src/fpMultiplier.sv` and `Adders/FP/src/fpAdder.sv`. Remove `Multipliers/FPWiden/src/fpMulWiden.sv`. In `synth/sienna_rtl.f`, make the same change with the `SystolicMesh/ArithmeticLibrary/` prefix, the package on the first line.
+`Makefile` `SM_LIB_FILES`: add `Common/src/fmt_pkg.sv` first, and `Multipliers/FP/src/fpMultiplier.sv` and `Adders/FP/src/fpAdder.sv`. Remove `Multipliers/FPWiden/src/fpMulWiden.sv`. In `synth/sienna_rtl.f`, make the same change with the `SystolicMesh/commonLib/` prefix, the package on the first line.
 
 - [ ] **Step 3: RTL rename and constants**
 
@@ -3893,7 +3893,7 @@ Replace the status line with `**Status: uniform bf16 implemented and verified <d
 
 - [ ] **Step 2: Commit and push, innermost first**
 
-AriL (nothing left, or report fixes), GPNAE, SystolicMesh, then SIENNA:
+library (nothing left, or report fixes), GPNAE, SystolicMesh, then SIENNA:
 
 ```bash
 git add .claude/skills/sienna-uniform-format/SKILL.md && git commit -m "skill: sienna-uniform-format implemented for bf16; status and departures from the design"
@@ -3908,7 +3908,7 @@ Check each push succeeded with `git status -sb` showing no `ahead`.
 |---|---|
 | EXP_W/MAN_W, width 1+E+M | 1, 3, 5, 9, 10, 13, 15, 18, 19, 20 |
 | Truncate like the fp32 units | 3, 5 (equivalence with fp32 units at 8/23) |
-| Latencies from `sienna_fmt_pkg` | 1; used in 9, 13, 15; checked in 4, 6 |
+| Latencies from `fmt_pkg` | 1; used in 9, 13, 15; checked in 4, 6 |
 | U = adder latency + 1 | 15 |
 | fp32 builds keep fp32 units, bit- and cycle-identical | generate branches in 9, 10, 13, 15, 19; identity checks in 8-10, 13, 15, 16, 20, 21 |
 | fpMulWiden stays, unused | 7 (still tested), 15, 20 (removed from file lists) |
@@ -3921,4 +3921,4 @@ Check each push succeeded with `git status -sb` showing no `ahead`.
 | System checks: regression, models, GEMM, random-init, lint, fp32 identical | 20-23 |
 | Exhaustive generate blocks, fail on unsupported format | 9, 10, 13, 15, 19, 20 |
 | Constants re-encoded (1.0, −∞, NaN, λ, λα, thresholds) | 10, 13, 18, 19, 20 |
-| Verification order AriL → GPNAE → mesh → SIENNA | gates 7, 14, 17, 23 |
+| Verification order library → GPNAE → mesh → SIENNA | gates 7, 14, 17, 23 |

@@ -3,7 +3,7 @@ name: sienna-int8
 description: Use when building or verifying SIENNA's int8 build (sub-project 2 of sienna-uniform-format) - int8 mesh with int32 accumulation, the generic affine requantize stage (int8Requantizer), fixed-point GPNAE, int8 pooling and dropout, the TFLite oracle, or the int8 golden models. Also use when someone asks how SIENNA's int8 results are gated and how they compare with the TFLite interpreter, why GPNAE is fixed point in int8, or what 2a covers against 2b.
 ---
 
-> **Names since the restructure (Batch A Stage 4, 2026-10-24).** `sienna_top` is the one top: today's pipeline body is `src/pipeline/sienna_pipe.sv`, `sienna_layer` is `sienna_sched` under `sienna_top` with `SET_PORT = 0`, `sienna_multi` is `sienna_top` with `SET_PORT = 1, COPIES > 1`. The format is the build's define (`make FMT=` gives `+define+FMT_<FMT>`): `EXP_W`, `MAN_W`, `IS_INT`, `ACC_W` and `OUT_W` are gone from SIENNA's RTL and test_config_pkg, in favour of `sienna_fmt_pkg`'s constants (`DATA_WIDTH`, `ACC_DATA_WIDTH`, `RESULT_DATA_WIDTH`, `HAS_REQUANT_EPILOGUE`, `HAS_RESIDUAL_ADD`, the latencies) and bundles (`lane_entry_t`, `requant_scale_t`, `add_params_t`). File:line references below predate it.
+> **Names since the restructure (Batch A Stage 4, 2026-10-24).** `sienna_top` is the one top: today's pipeline body is `src/pipeline/sienna_pipe.sv`, `sienna_layer` is `sienna_sched` under `sienna_top` with `SET_PORT = 0`, `sienna_multi` is `sienna_top` with `SET_PORT = 1, COPIES > 1`. The format is the build's define (`make FMT=` gives `+define+FMT_<FMT>`): `EXP_W`, `MAN_W`, `IS_INT`, `ACC_W` and `OUT_W` are gone from SIENNA's RTL and test_config_pkg, in favour of `fmt_pkg`'s constants (`DATA_WIDTH`, `ACC_DATA_WIDTH`, `RESULT_DATA_WIDTH`, `HAS_REQUANT_EPILOGUE`, `HAS_RESIDUAL_ADD`, the latencies) and bundles (`lane_entry_t`, `requant_scale_t`, `add_params_t`). File:line references below predate it.
 
 # SIENNA: the int8 build (sub-project 2a)
 
@@ -34,7 +34,7 @@ Gate reports, verbatim in the `sienna-report` skill's `history/`:
   block-float post stage: no 487.29 limit, see the Superseded bullet under As built); the int8 regression's `matmul_large_selu` (lane inputs 19-68 at
   N = 8-64, default seed) now has 0 saturated inputs (measured at N = 16 and 32; at N = 8 and 64 it follows from
   68 < 487.29) and passes against the unsaturated golden)
-- G1 ArithmeticLibrary: `2026-09-29_aril_gate_int8.txt` (Task 8; VERDICT: PASS, all units bit-exact; fxMac sweeps
+- G1 commonLib: `2026-09-29_aril_gate_int8.txt` (Task 8; VERDICT: PASS, all units bit-exact; fxMac sweeps
   2.58e10 results, 0 errors)
 - G0 oracle: `2026-09-29_g0_oracle_int8.txt` (Task 2; G0: PASS, ROUNDING: DOUBLE pinned; 24,832,000 outputs,
   0 mismatches against BUILTIN_REF with DOUBLE rounding, SINGLE differs in 11,332; TensorFlow 2.18.1)
@@ -61,10 +61,10 @@ int8 models. **2b** (own spec, after 2a passes) runs the four MLPerf Tiny int8 m
 | Decision | Choice | Why |
 |---|---|---|
 | Reference (oracle) | TensorFlow installed into `sienna_jobs/venv`; its interpreter with the reference kernels (`BUILTIN_REF` op resolver); its converter for single-layer int8 test models | Soham: TFLite's own kernels, not our reading of them |
-| Format selection | `EXP_W = 0, MAN_W = 7` is int8; `DATA_WIDTH = 1 + EXP_W + MAN_W = 8` unchanged; `sienna_fmt_pkg::is_int(exp_w)`; `supported()` accepts (0, 7); anything else fails elaboration with `$fatal` | same two knobs as fp32 / bf16 |
-| Accumulate width | `ACC_W` = `sienna_fmt_pkg::acc_w` = 32 in every format (int32 for int8, fp32 for floats): PE products and partial sums, reducer tree, bias input. `OUT_W` = `out_w`, the mesh result word: 32 for int8 (mesh result memory and wide read into requantize), `DATA_WIDTH` for floats (bf16 results narrowed to 16 bits at the reducer's write) | a dot product of int8 needs int32; bf16 sums in fp32 since 2026-10-09 (`sienna-bf16-fp32-accum`), the uniform principle's second exception |
+| Format selection | `EXP_W = 0, MAN_W = 7` is int8; `DATA_WIDTH = 1 + EXP_W + MAN_W = 8` unchanged; `fmt_pkg::is_int(exp_w)`; `supported()` accepts (0, 7); anything else fails elaboration with `$fatal` | same two knobs as fp32 / bf16 |
+| Accumulate width | `ACC_W` = `fmt_pkg::acc_w` = 32 in every format (int32 for int8, fp32 for floats): PE products and partial sums, reducer tree, bias input. `OUT_W` = `out_w`, the mesh result word: 32 for int8 (mesh result memory and wide read into requantize), `DATA_WIDTH` for floats (bf16 results narrowed to 16 bits at the reducer's write) | a dot product of int8 needs int32; bf16 sums in fp32 since 2026-10-09 (`sienna-bf16-fp32-accum`), the uniform principle's second exception |
 | Storage | int8 for host operands, staging banks, weight cache; int8 again from requantize on (lanes, activation banks, pooling, dropout, output) | where int8 saves area and bandwidth |
-| Mesh arithmetic | int8 x int8 -> int16 sign-extended into an int32 two's-complement accumulate (wraps like TFLite); 1-cycle registered multiply and add, latencies from `sienna_fmt_pkg`, so U follows | no float unit needed; overflow impossible for K <= 133,000 (127 x 127 per product), documented, no saturation logic |
+| Mesh arithmetic | int8 x int8 -> int16 sign-extended into an int32 two's-complement accumulate (wraps like TFLite); 1-cycle registered multiply and add, latencies from `fmt_pkg`, so U follows | no float unit needed; overflow impossible for K <= 133,000 (127 x 127 per product), documented, no saturation logic |
 | Zero points | none in the mesh: weights are symmetric (zero point 0); the input zero-point term -z_a * sum(w_c) is folded into the int32 bias by software; conv padding with z_a is done in the software im2col | TFLite's own algebra; keeps the mesh a plain integer array |
 | Requantize | new stage, generated only when `is_int`: per int32 output of channel c, `y = MultiplyByQuantizedMultiplier(acc, M_c, shift_c) + z_out`, then `clamp(y, act_min, act_max)` (int8 range, ReLU, ReLU6 in one clamp) | exactly TFLite's conv / FC epilogue |
 | Requantize rounding | whichever of TFLite's two variants (single or double rounding) the installed reference kernels use; found and pinned by a test at G0, never assumed | the variants differ in the last bit |
@@ -85,7 +85,7 @@ int8 models. **2b** (own spec, after 2a passes) runs the four MLPerf Tiny int8 m
 - **G0, oracle:** TensorFlow installed (quota checked first); requantize and int8 conv / FC Python reference, bit-exact
   against the TFLite interpreter (reference kernels) on thousands of random cases; the rounding variant recorded;
   single-layer int8 TFLite models (3x3 conv, fully connected) with known quantization generated for G4.
-- **G1, ArithmeticLibrary:** each new unit gets the float units' DV (DPI reference TB, Makefile).
+- **G1, commonLib:** each new unit gets the float units' DV (DPI reference TB, Makefile).
   int8 x int8 multiplier exhaustive (65,536 pairs); int32 adder corners incl. wrap plus random; 16-bit fixed-point
   multiply / add exhaustive where feasible; requantize unit corners (INT_MIN, largest multiplier, every shift) plus
   10^6 random against the G0 reference. fp32 / bf16 units unchanged.
@@ -113,7 +113,7 @@ and bf16 reruns keep snapshotting a clean tree (`snap_launch_tree.sh` with `TREE
   the bias comes with the first pass (the mesh's rule). Partial passes may carry anything: the regression gives them decoys.
 - The requantize stage is `src/lanes/requant_lanes.sv` (one `tfliteRequant` per lane, channel `(k * PER_LANE + b) % N`), 4 cycles
   (`req_lat()`; 3 before the split below) at the lane feed; `sienna_top` holds each set's parameters by set id and copies the per-channel words at `g_accept`.
-  It rounds with `sienna_fmt_pkg::REQ_ROUNDING`, G0's variant (Task 3); `model_runner._check_rounding()` checks that the
+  It rounds with `fmt_pkg::REQ_ROUNDING`, G0's variant (Task 3); `model_runner._check_rounding()` checks that the
   package, `ipu.REQ_ROUNDING` and `rounding.txt` agree.
 - `sienna_layer` in int8 always takes a bias beat per column block; its int32 bias, multipliers and shifts come on
   `w_bias_i`, `w_req_mult_i`, `w_req_shift_i` beside it. A residual pass adds raw int8 codes (no rescale: 2b); in
@@ -126,7 +126,7 @@ and bf16 reruns keep snapshotting a clean tree (`snap_launch_tree.sh` with `TREE
   matches SINGLE instead, so the pin is tied to that TensorFlow build.
 - Task 10: the int8 degrees are `SETS_INT8 = {1: (0, 2), 2: (9, 3), 3: (16, 3)}` (SELU 2, sigmoid 3, tanh 3), from the
   fit on the dense sweep; Task 12's refit over the full Q4.11 range left the table byte-identical.
-- Task 10: `gpnae_model`'s SELU rounding reads `REQ_ROUNDING` from GPNAE's own `sienna_fmt_pkg.sv`, not SIENNA's
+- Task 10: `gpnae_model`'s SELU rounding reads `REQ_ROUNDING` from GPNAE's own `fmt_pkg.sv`, not SIENNA's
   `rounding.txt`, so the GPNAE checkout stands alone.
 - Task 11: `gpnae_poly_int8`'s G_RUN leaves on barrel_mac's `done_o` for a one-element group (the float lane's G_RUN,
   copied, hung); the published float lanes' same latent hang is fixed the same way since (Soham 2026-09-30):
@@ -192,9 +192,9 @@ and bf16 reruns keep snapshotting a clean tree (`snap_launch_tree.sh` with `TREE
   tail element on its 4 contexts, on the bit-exact mesh model's inputs. Against the g8p and ov_5a runs (N = 8-64, every
   T and format) it is exact or 1-7 cycles (at most 0.4%) low; gpnae_tail's shared-unit grants and one result per cycle
   are left out, so it is a lower bound per set. Since the split it reads mul_lat, add_lat, fx_lat and req_lat from
-  `sienna_fmt_pkg` and K and TAIL_CONTEXTS from `gpnae_poly` (it fails if they change form or sienna_top overrides
+  `fmt_pkg` and K and TAIL_CONTEXTS from `gpnae_poly` (it fails if they change form or sienna_top overrides
   them); at `req_lat()` 4 it equals measured on every int8 lane config at N = 8, 16 and 32.
-- Requantize split (Soham 2026-10-01): `tfliteRequant` is 4 stages and `req_lat()` 4 (AriL cb46ced). A Yosys / ABC
+- Requantize split (Soham 2026-10-01): `tfliteRequant` is 4 stages and `req_lat()` 4 (library cb46ced). A Yosys / ABC
   generic-gate depth study (`testbenches/results/int8/logic_depth.log`) found stage 3, four carry chains in series (the
   RoundingDivideByPOT compare, its +1, the + zp add, two clamps), at 69 gates in DOUBLE and 75 in SINGLE, against 25 and
   24 for the fp32 multiplier and adder; stage 3 now ends at q, the rounded shift (zp, act_min, act_max carried beside it),

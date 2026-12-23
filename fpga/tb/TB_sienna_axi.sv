@@ -34,7 +34,7 @@ module TB_sienna #(
     parameter int COLLAPSE_K  = test_config_pkg::COLLAPSE_K
 );
   localparam int K = `TB_AXI_INSTANCES;
-  localparam int DATA_WIDTH = sienna_fmt_pkg::DATA_WIDTH, ACC_DATA_WIDTH = sienna_fmt_pkg::ACC_DATA_WIDTH;
+  localparam int DATA_WIDTH = fmt_pkg::DATA_WIDTH, ACC_DATA_WIDTH = fmt_pkg::ACC_DATA_WIDTH;
   localparam int PACK_ENTRIES = 8, WC_TILES = 128;
   localparam int AXIS_W = N * DATA_WIDTH;
   localparam int WPB = AXIS_W / DATA_WIDTH;  // result words per beat
@@ -42,7 +42,7 @@ module TB_sienna #(
   localparam int POLL = 64;  // cycles between STATUS reads while a layer runs
   `include "sienna_set_side.svh"
   `include "tb_side_pack.svh"
-  localparam int SCALE_W = $bits(sienna_fmt_pkg::requant_scale_t);
+  localparam int SCALE_W = $bits(fmt_pkg::requant_scale_t);
   localparam int BIAS_BEATS = (N * ACC_DATA_WIDTH + N * SCALE_W + AXIS_W - 1) / AXIS_W;
   localparam int PMW = $clog2(PACK_ENTRIES);
   localparam int CFG_BITS = 3 * 16 + 1 + 1 + CONTROL_WIDTH + 2 + 1 + LFSR_WIDTH + ENTRY_BITS + ADD_BITS + 3 + (N / 2) * PMW
@@ -166,7 +166,7 @@ module TB_sienna #(
     end
     wire home = ax.a_cc.cnt == 0 && ax.w_cc.cnt == 0 && lane_home == '1 && !o_tvalid[g];
     wire drained = ax.dut.G_LAYER.pipe.drained;
-    wire hm_any = sienna_fmt_pkg::HAS_RESIDUAL_ADD ? ax.dut.G_LAYER.pipe.hm_any : 1'b0;
+    wire hm_any = fmt_pkg::HAS_RESIDUAL_ADD ? ax.dut.G_LAYER.pipe.hm_any : 1'b0;
 
     // int8 per-stage dump, TB_sienna's, with each set's number mapped back to the whole layer's (instance g ran blocks g, g+K, ...).
     localparam int PER_LANE = N * N / NUM_LANES;
@@ -185,7 +185,7 @@ module TB_sienna #(
     logic sd_fadd = 1'b0, sd_ain = 1'b0;
     logic [SDW-1:0] sd_hid = '0, sd_gnid = '0, sd_gsid = '0;
     logic [NUM_LANES-1:0][7:0] sd_hd = '0, sd_fd = '0, sd_q1 = '0, sd_q2 = '0;
-    if (sienna_fmt_pkg::HAS_REQUANT_EPILOGUE) begin : G_DUMP
+    if (fmt_pkg::HAS_REQUANT_EPILOGUE) begin : G_DUMP
       always @(posedge clk_i) begin
         sd_rst <= !rstn_i || sd_restart;
         {sd_hacc, sd_gacc, sd_rd, sd_ghold, sd_gpack, sd_hwr, sd_fv, sd_fadd, sd_ain} <=
@@ -383,12 +383,12 @@ module TB_sienna #(
     rc = $fscanf(fin, "%s %d %d %d %d %d %d %d %d %d %d %d", kind, m, kb, n, res, bias, act, train, seed, na, nw, pk);
     if (rc != 12 || kind != "L") $fatal(1, "TB_sienna (AXI): %s is not a layer file", layer_f);
     {qzp, qmin, qmax, qmx, qshx, qmout, qshout, qzout} = '0;
-    if (sienna_fmt_pkg::HAS_REQUANT_EPILOGUE) begin
+    if (fmt_pkg::HAS_REQUANT_EPILOGUE) begin
       rc = $fscanf(fin, "%s %d %d %d %d %d %d %d %d", kind, qzp, qmin, qmax, qmx, qshx, qmout, qshout, qzout);
       if (rc != 9 || kind != "Q") $fatal(1, "TB_sienna (AXI): %s: an int8 layer file needs its Q line", layer_f);
     end
     {azp2, am1, am2, ash, azpo, aamin, aamax} = '0;
-    if (sienna_fmt_pkg::HAS_RESIDUAL_ADD && res != 0) begin
+    if (fmt_pkg::HAS_RESIDUAL_ADD && res != 0) begin
       rc = $fscanf(fin, "%s %d %d %d %d %d %d %d", kind, azp2, am1, am2, ash, azpo, aamin, aamax);
       if (rc != 8 || kind != "A") $fatal(1, "TB_sienna (AXI): %s: an int8 residual layer file needs its A line", layer_f);
     end
@@ -420,7 +420,7 @@ module TB_sienna #(
     end
     rt = (m + N - 1) / N;
     ct = (n + N - 1) / N;
-    ne = sienna_fmt_pkg::HAS_REQUANT_EPILOGUE ? ct : 0;
+    ne = fmt_pkg::HAS_REQUANT_EPILOGUE ? ct : 0;
     for (int i = 0; i < ne * 3 * N; i++) begin
       rc = $fscanf(fin, "%h", w32);
       ep.push_back(w32);
@@ -445,7 +445,7 @@ module TB_sienna #(
         for (int c = 0; c < N; c++) beat[c*DATA_WIDTH +: DATA_WIDTH] = a_rows[((b * ar) + r) * N + c];
         a_q[i].push_back(beat);
       end
-      if (sienna_fmt_pkg::HAS_REQUANT_EPILOGUE) begin
+      if (fmt_pkg::HAS_REQUANT_EPILOGUE) begin
         rec = '0;
         for (int c = 0; c < N; c++) begin
           rec[c*ACC_DATA_WIDTH +: ACC_DATA_WIDTH] = ACC_DATA_WIDTH'(ep[(3*b)*N+c]);
@@ -537,7 +537,7 @@ module TB_sienna #(
     cn = (blocks[i][nb-1] == ct - 1) ? (nb - 1) * N + (n - (ct - 1) * N) : nb * N;
     addw = '{zp1: 8'(qzp), zp2: 8'(azp2), m1: 32'(am1), m2: 32'(am2), shift: 6'(ash), zpo: 8'(azpo), amin: 8'(aamin), amax: 8'(aamax)};
     cv = '0;
-    cv[CFG_BITS-1:0] = {sienna_fmt_pkg::HAS_REQUANT_EPILOGUE ? ((PACK_ENTRIES - 1) * ENTRY_BITS)'(pk_raw) : ((PACK_ENTRIES - 1) * ENTRY_BITS)'(0),
+    cv[CFG_BITS-1:0] = {fmt_pkg::HAS_REQUANT_EPILOGUE ? ((PACK_ENTRIES - 1) * ENTRY_BITS)'(pk_raw) : ((PACK_ENTRIES - 1) * ENTRY_BITS)'(0),
                         pk_act, pk_map, pk_shift, tb_side_add(addw),
                         tb_lane_entry(tb_entry(8'(qzp), 8'(qmin), 8'(qmax), 16'(qmx), 5'(qshx), 24'(qmout), 6'(qshout), 8'(qzout))),
                         LFSR_WIDTH'(seed), train[0], 2'(tier), CONTROL_WIDTH'(act), bias[0], res[0], 16'(cn), 16'(kb), 16'(m)};
@@ -759,7 +759,7 @@ module TB_sienna #(
     read_layer();
     dump_rt = rt;
     dump_np = np_;
-    if (sienna_fmt_pkg::HAS_REQUANT_EPILOGUE && $value$plusargs("dump=%s", dump_f)) begin
+    if (fmt_pkg::HAS_REQUANT_EPILOGUE && $value$plusargs("dump=%s", dump_f)) begin
       dump_fd = $fopen(dump_f, "w");
       if (dump_fd == 0) $fatal(1, "TB_sienna (AXI): cannot open %s", dump_f);
     end

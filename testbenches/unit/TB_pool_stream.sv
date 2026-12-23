@@ -17,7 +17,7 @@ module TB_pool_stream #(
     parameter int SEED        = 1,
     parameter int MAXCYC      = 20000
 );
-  localparam int DW  = sienna_fmt_pkg::DATA_WIDTH;
+  localparam int DW  = fmt_pkg::DATA_WIDTH;
   localparam int PER = N * N / NUM_LANES;
   localparam int LAW = (PER > 1) ? $clog2(PER) : 1;
   localparam int IN_ROWS = N * N / IN_COLS;

@@ -16,7 +16,7 @@ tasks. Old files are deleted in the task that absorbs them.
 
 ## Global Constraints
 
-- Branch `tooling` (SIENNA only). SystolicMesh, GPNAE and ArithmeticLibrary are not touched; their scripts stay.
+- Branch `tooling` (SIENNA only). SystolicMesh, GPNAE and commonLib are not touched; their scripts stay.
 - After the move, the only Python files tracked in SIENNA outside the submodules are `regression.py` and
   `model_runner.py` (check: `git ls-files '*.py' | command grep -v '^GPNAE/\|^SystolicMesh/'`).
 - Dependency direction: regression.py may import model_runner; model_runner never imports regression.

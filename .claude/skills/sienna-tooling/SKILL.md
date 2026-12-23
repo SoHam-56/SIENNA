@@ -3,8 +3,8 @@ name: sienna-tooling
 description: Use when running, changing or extending SIENNA's Python tooling - the two scripts regression.py (hardware sanity: regressions, unit benches, packed layers, GEMM sweep, perf, tool self-tests, make regression's points and table) and model_runner.py (the host software stack: TFLite loading, lowering, tiling, packing, the device protocol to TB_sienna (layer), backends, reference numerics). Also use when someone asks how a software developer should build on SIENNA, what the layer-file protocol is, or where a former script (pack_regression.py, gemm_sweep.py, perf_analysis.py, tflite_*.py, test_*.py) went.
 ---
 
-> **Names since the restructure (Batch A Stage 4, 2026-10-24).** `sienna_top` is the one top: today's pipeline body is `src/pipeline/sienna_pipe.sv`, `sienna_layer` is `sienna_sched` under `sienna_top` with `SET_PORT = 0`, `sienna_multi` is `sienna_top` with `SET_PORT = 1, COPIES > 1`. The format is the build's define (`make FMT=` gives `+define+FMT_<FMT>`): `EXP_W`, `MAN_W`, `IS_INT`, `ACC_W` and `OUT_W` are gone from SIENNA's RTL and test_config_pkg, in favour of `sienna_fmt_pkg`'s constants (`DATA_WIDTH`, `ACC_DATA_WIDTH`, `RESULT_DATA_WIDTH`, `HAS_REQUANT_EPILOGUE`, `HAS_RESIDUAL_ADD`, the latencies) and bundles (`lane_entry_t`, `requant_scale_t`, `add_params_t`). File:line references below predate it.
-> Since then: `make regression` adds `default/N8_T2/pipeline` (no define; it must equal fp32's) and `<fmt>/N8_T2/pipeline-multi` (`make multi`, `--action multi`); regression.py and model_runner.py read the package through ArithmeticLibrary's `fmt_pkg.py`, and `test_build_key_per_format` checks that `make build-key` differs per define.
+> **Names since the restructure (Batch A Stage 4, 2026-10-24).** `sienna_top` is the one top: today's pipeline body is `src/pipeline/sienna_pipe.sv`, `sienna_layer` is `sienna_sched` under `sienna_top` with `SET_PORT = 0`, `sienna_multi` is `sienna_top` with `SET_PORT = 1, COPIES > 1`. The format is the build's define (`make FMT=` gives `+define+FMT_<FMT>`): `EXP_W`, `MAN_W`, `IS_INT`, `ACC_W` and `OUT_W` are gone from SIENNA's RTL and test_config_pkg, in favour of `fmt_pkg`'s constants (`DATA_WIDTH`, `ACC_DATA_WIDTH`, `RESULT_DATA_WIDTH`, `HAS_REQUANT_EPILOGUE`, `HAS_RESIDUAL_ADD`, the latencies) and bundles (`lane_entry_t`, `requant_scale_t`, `add_params_t`). File:line references below predate it.
+> Since then: `make regression` adds `default/N8_T2/pipeline` (no define; it must equal fp32's) and `<fmt>/N8_T2/pipeline-multi` (`make multi`, `--action multi`); regression.py and model_runner.py read the package through commonLib's `fmt_pkg.py`, and `test_build_key_per_format` checks that `make build-key` differs per define.
 
 # SIENNA tooling: two scripts
 
@@ -99,13 +99,13 @@ Every target keeps its name and arguments and calls the new script: `regression`
 at N = 16, T = 4 (`--action all`); records dated before that (skills, reports) mean that gate.
 
 Each repo owns its regression (Soham, 2026-10-10): SIENNA's runs SIENNA's tests only. SystolicMesh (`make regression
-[SMALL=1] [FMT=]`: model-tests, aril-fpu, aril-narrow once, the mesh at every N, tile size and format in collapse-k 1 and 0 (collapse-k 0
+[SMALL=1] [FMT=]`: model-tests, lib-fpu, lib-narrow once, the mesh at every N, tile size and format in collapse-k 1 and 0 (collapse-k 0
 at N = 64 needs 108 to 430+ GB and the large code model, LARGE_CODE=1); the one-N run is `make mesh-regression MATRIX_SIZE=<n>`, which SIENNA's `make sm-verilator` calls), GPNAE (`make regression
 [FMT=]`: selftest, check-model, check-fmt and check-hier once; per format lint, the barrel bench, the lane's words against the true function at each tier
-(1%, 5%, 10%), the protocol, load-path, cycles and fault points) and ArithmeticLibrary (`make regression`: every
+(1%, 5%, 10%), the protocol, load-path, cycles and fault points) and commonLib (`make regression`: every
 unit bench and model check once, each lint on its count lines) have their own, on the same engine.
 
-- **Engine.** `SystolicMesh/ArithmeticLibrary/scripts/regress.py` (loaded by path as `aril_regress`, since every repo has
+- **Engine.** `SystolicMesh/commonLib/scripts/regress.py` (loaded by path as `lib_regress`, since every repo has
   a `regression.py`): a repo's `Spec` gives the points and each point's command, environment, verdict and reason not to
   run; the engine runs a point in a private copy of the tree (`copy_tree`: git's tracked and untracked, not ignored,
   files of the repo and its submodules, so ignored stale stimulus and old builds never reach a run), with TRACE=0,
@@ -113,7 +113,7 @@ unit bench and model check once, each lint on its count lines) have their own, o
   unlimited -j; every Verilator Makefile passes it to `--threads`: Verilator's threads spin, and four 8-thread
   simulations on 8 cores took a 30 s GPNAE run past 55 min) and none of the caller's make variables, writes
   `<REG_DIR>/<point>.log` and `.json` (rc, seconds, run, host), keeps a failing point's `testbenches/results` in
-  `<point>.artifacts/`, and writes the table. Its own self-tests are ArithmeticLibrary's `regression.py --action selftest`.
+  `<point>.artifacts/`, and writes the table. Its own self-tests are commonLib's `regression.py --action selftest`.
 - **SIENNA's points** (`SiennaSpec` in regression.py): `selftest` once, and per N in {8, 16, 32, 64} (SMALL=1: {8, 16})
   x every power-of-2 tile size x format: `pipeline` (`make pipeline`) with `pipeline-b2b` (-DBACK_TO_BACK), and at N = 8
   and 16 `pipeline-ck0` and `pipeline-ck0-b2b` (COLLAPSE_K=0), `model` and `model-ck0` in fp32 and bf16 (`make model
@@ -147,7 +147,7 @@ unit bench and model check once, each lint on its count lines) have their own, o
 - **Run times, today's points** (measured 2026-10-18, run rs2_g4, SIENNA 307e4d1, 8-core machines): SIENNA SMALL=1, 199 points,
   split over 18 machines each running `make -k -j8` over its points (the rs2_t210b_fin split; the four collapse-k 0 points at
   N = 16, T = 2 alone), longest machine 1 h 24 min 43 s; the point times add up to 43.2 h (points shared their machine, so
-  that is not a one-at-a-time time). SystolicMesh SMALL=1 48 min on one machine (make -j8), ArithmeticLibrary 3 min, GPNAE
+  that is not a one-at-a-time time). SystolicMesh SMALL=1 48 min on one machine (make -j8), commonLib 3 min, GPNAE
   9 min. N = 32 and 64 were not timed with today's points; they run in the final sweep.
 - **Run times, 85-point era** (measured 2026-10-10, before the -ck0, -b2b, residual and unit points; 8-core machines, one build per group): SIENNA SMALL=1 (85 points) 3.4 h one point
   at a time, 20 min with every point in parallel, model points the largest share (108 of 203 min); a fresh clone's
@@ -155,7 +155,7 @@ unit bench and model check once, each lint on its count lines) have their own, o
   model fp32 11, bf16 8. N = 64 T = 16: pipeline fp32 3 h 57 min, bf16 1 h 59 min, int8 55 min; model fp32 48 min,
   bf16 29; pack fp32 21 min; gemm fp32 10 min. The full sweep was not run after these changes: about 2.7 days one
   point at a time, estimated from one tile size per N. SystolicMesh SMALL=1 22 min one point at a time (fp32 N = 64
-  T = 16 mesh 57 min), ArithmeticLibrary 10 min, GPNAE 2 min.
+  T = 16 mesh 57 min), commonLib 10 min, GPNAE 2 min.
 
 ### One build per hardware group (2026-10-10)
 
@@ -205,7 +205,7 @@ driver needs.
 
 ## As built (2026-10-05)
 
-Commits on `tooling` (SIENNA; the submodules are untouched: SystolicMesh b1a2c31, GPNAE 0d407a7, AriL cb46ced):
+Commits on `tooling` (SIENNA; the submodules are untouched: SystolicMesh b1a2c31, GPNAE 0d407a7, library cb46ced):
 5b8586e (TB_sienna_layer -> TB_sienna (layer)), 095281c (Task 1), 6134b61 (Task 2), bf45754 and 1442233 (Task 3), b0563b8
 (Task 4), b4bb397 (comments) and the skill commits. The only tracked Python outside the submodules is `model_runner.py`
 (1,349 lines) and `regression.py` (3,017 lines); the check is the global-constraints command in the implementation plan.
@@ -258,7 +258,7 @@ Log and result file names did not change (`pack_regression_*.log`, `gemm_sweep_N
 3. **model_runner appends the submodule directories to `sys.path`** (not insert): GPNAE and SystolicMesh each have a
    `regression.py`, and with insert `import regression` after `import model_runner` loaded SystolicMesh's.
 4. **perf reads the RTL in `perf_init()`, not at import** (ruling, Task 3 review): verbatim, `import regression` parsed
-   sienna_fmt_pkg.sv, the lane RTL and sienna_top.sv, so an RTL change perf cannot read broke every action. perf's
+   fmt_pkg.sv, the lane RTL and sienna_top.sv, so an RTL change perf cannot read broke every action. perf's
    results are identical; its errors start "regression.py --action perf:".
 5. **Self-tests are an explicit registry** (`@selftest`, `@perf_selftest` runs `perf_init()` first), not collected by
    name: the oracle's helper `test_inputs` is a global `test_*` too. Clashing fixture names were renamed (ENV ->

@@ -440,11 +440,11 @@ of the project. `TB_gpnae.sv` itself is unchanged and still has the dead
 
 ---
 
-## 9. Duplicate module definitions across the build — FIXED (one ArithmeticLibrary in the top build)
+## 9. Duplicate module definitions across the build — FIXED (one commonLib in the top build)
 
-**Was latent, and flagged by FPGA synthesis.** The root `Makefile` listed both `ArithmeticLibrary` checkouts (`SM_LIB_FILES` and `GPNAE_LIB_FILES`), so `fp32Adder`, `LZC`, `fp32Multiplier`, `R4Booth` and `karatsubaUnsigned` were each compiled twice, and Verilator was silenced with `--Wno-MODDUP`. The `cntlz8` copy in GPNAE's former `LZC.v` had already been removed.
+**Was latent, and flagged by FPGA synthesis.** The root `Makefile` listed both `commonLib` checkouts (`SM_LIB_FILES` and `GPNAE_LIB_FILES`), so `fp32Adder`, `LZC`, `fp32Multiplier`, `R4Booth` and `karatsubaUnsigned` were each compiled twice, and Verilator was silenced with `--Wno-MODDUP`. The `cntlz8` copy in GPNAE's former `LZC.v` had already been removed.
 
-**Fixed.** The root `Makefile` now compiles only `SystolicMesh/ArithmeticLibrary` and only the GPNAE files the `gpnae_poly` lanes use (the published `gpnae.sv` with `InputFIFO`, `SeLu` and `sigtan` builds in GPNAE's own `Makefile`), and `--Wno-MODDUP` is gone; `src/sienna_rtl.f` lists the same set. The two checkouts remain because each submodule must build standalone; keep them on the same commit by fast-forwarding `GPNAE/ArithmeticLibrary` from `SystolicMesh/ArithmeticLibrary` and bumping both pointers together.
+**Fixed.** The root `Makefile` now compiles only `SystolicMesh/commonLib` and only the GPNAE files the `gpnae_poly` lanes use (the published `gpnae.sv` with `InputFIFO`, `SeLu` and `sigtan` builds in GPNAE's own `Makefile`), and `--Wno-MODDUP` is gone; `src/sienna_rtl.f` lists the same set. The two checkouts remain because each submodule must build standalone; keep them on the same commit by fast-forwarding `GPNAE/commonLib` from `SystolicMesh/commonLib` and bumping both pointers together.
 
 ---
 
@@ -455,7 +455,7 @@ of the project. `TB_gpnae.sv` itself is unchanged and still has the dead
 | File | Instantiated | Status |
 |---|---|---|
 | `SystolicMesh/testbenches/TB_Mesh_2x2.sv`, `TB_Mesh_3x3.sv`, `TB_Mesh_5x5.sv`, `TB_Mesh_8x8.sv` | `Mesh` | no such module; deleted (SystolicMesh c260ef0) |
-| `TB_Divider_FP32.sv` (ArithmeticLibrary's divider bench) | `divide_32` | no such module; deleted (ArithmeticLibrary dd14986) |
+| `TB_Divider_FP32.sv` (commonLib's divider bench) | `divide_32` | no such module; deleted (commonLib dd14986) |
 
 The four `TB_Mesh_*` files were one testbench regenerated per size for an older mesh interface with a `select_accumulator_i` input. `TB_Divider_FP32.sv` declared itself `module TB_Multi_FP32` and checked nothing. `fp32Divider.sv` and `divu.sv` stay: `sigtan` in the published `gpnae.sv` uses them.
 
@@ -463,7 +463,7 @@ The four `TB_Mesh_*` files were one testbench regenerated per size for an older 
 
 ## 11. `R4Booth` contains a dead adder tree — FIXED (removed)
 
-**Confirmed (reproduced by synthesis), then removed** (ArithmeticLibrary f5b09d8). `R4Booth.sv` had two summation blocks. The sequential one was dead:
+**Confirmed (reproduced by synthesis), then removed** (commonLib f5b09d8). `R4Booth.sv` had two summation blocks. The sequential one was dead:
 
 ```systemverilog
 sum_final <= '0;
@@ -507,24 +507,24 @@ Synthesis completes with 0 errors, but the design essentially fills the part wit
 
 ```
 WARNING: [Synth 8-4767] Trying to implement RAM 'mem_reg' in registers.
-  Block RAM or DRAM implementation is not possible  [src/fifo/fwft.sv:50]
+  Block RAM or DRAM implementation is not possible  [SystolicMesh/commonLib/Memory/src/fifo/fifo_1w1r_fwft_credit.sv:50]
 WARNING: [Synth 8-4767] Trying to implement RAM 'gpnae_out_mem_reg' in registers.
   [src/top/sienna_top.sv:343]
 ```
 
-`fwft`'s asynchronous reset over the whole memory array and `gpnae_out_mem`'s access pattern both block BRAM inference. Converting those to BRAM-friendly forms — synchronous-reset or no-reset memory, single write port, registered read — is the highest-leverage area reduction available.
+`fifo_1w1r_fwft_credit`'s asynchronous reset over the whole memory array and `gpnae_out_mem`'s access pattern both block BRAM inference. Converting those to BRAM-friendly forms — synchronous-reset or no-reset memory, single write port, registered read — is the highest-leverage area reduction available.
 
 0 DSPs is expected rather than a defect: the FP32 units are custom logic built from `R4Booth` and Karatsuba stages, not `A*B` expressions that synthesis would map onto DSP slices.
 
-There is also a cluster of `[Synth 8-7137] ... has both Set and reset with same priority ... may cause simulation mismatches` warnings on `fwft`'s `mem_reg` and on `sienna_top`'s `fifo2_wr_data_reg`, which are worth resolving on their own.
+There is also a cluster of `[Synth 8-7137] ... has both Set and reset with same priority ... may cause simulation mismatches` warnings on `fifo_1w1r_fwft_credit`'s `mem_reg` and on `sienna_top`'s `fifo2_wr_data_reg`, which are worth resolving on their own.
 
 ---
 
-## 14. `fwft` silently drops data when full — FIXED (credit links)
+## 14. `fifo_1w1r_fwft_credit` silently drops data when full — FIXED (credit links)
 
-**Fixed 2026-10-07** in SIENNA `credits` 8824c31: fwft is a credit-link consumer (it advertises 16, returns one credit per pop), overwrite-on-full is removed, and `a_fifo_room` fires on a put into a full FIFO (shown firing in cr5bx_ufault). The text below describes main before that.
+**Fixed 2026-10-07** in SIENNA `credits` 8824c31: fifo_1w1r_fwft_credit is a credit-link consumer (it advertises 16, returns one credit per pop), overwrite-on-full is removed, and `a_fifo_room` fires on a put into a full FIFO (shown firing in cr5bx_ufault). The text below describes main before that.
 
-**Confirmed (inspection), by design.** `src/fifo/fwft.sv` ties `wr_ready_o` high and, on a write into a full FIFO, overwrites the oldest entry and advances `rd_ptr`. There is no overflow flag.
+**Confirmed (inspection), by design.** `SystolicMesh/commonLib/Memory/src/fifo/fifo_1w1r_fwft_credit.sv` ties `wr_ready_o` high and, on a write into a full FIFO, overwrites the oldest entry and advances `rd_ptr`. There is no overflow flag.
 
 This is deliberate — the comment says so — but it means any upstream rate mismatch corrupts data with no indication. FIFO1 is 256 deep against 256 elements, so it cannot overflow at `N=16`; FIFO2 is 16 deep and is protected only by the dispatcher's `fifo2_count[target_lane] <= FIFO2_DEPTH - 4` check. Changing `NUM_LANES`, `POOL_H`/`POOL_W`, or the dispatcher's backpressure margin can silently break this.
 

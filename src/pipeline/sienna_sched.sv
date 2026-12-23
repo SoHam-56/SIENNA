@@ -36,13 +36,13 @@ module sienna_sched #(
     input logic [LFSR_WIDTH-1:0]    cfg_seed_i,
     // Taken with cfg_load_i where the build has them (int8; 1-bit dummies in floats): the layer's requantize and lane words (D-2), and
     // the residual ADD's words, whose in1_zero_point is ignored for cfg_lane_i's zero_point, the conv output's
-    input sienna_fmt_pkg::lane_entry_t cfg_lane_i,
-    input sienna_fmt_pkg::add_params_t cfg_add_i,
+    input fmt_pkg::lane_entry_t cfg_lane_i,
+    input fmt_pkg::add_params_t cfg_add_i,
     // Packing, taken with cfg_load_i: every set of the layer is packed this way (sienna-packing)
     input logic [2:0]                          cfg_pack_shift_i,
     input logic [N/2-1:0][$clog2(PACK_ENTRIES)-1:0] cfg_pack_map_i,
     input logic [PACK_ENTRIES-1:1][CONTROL_WIDTH-1:0] cfg_pack_act_i,
-    input sienna_fmt_pkg::lane_entry_t [PACK_ENTRIES-1:1] cfg_pack_lane_i,  // entries 1..: requantize and lane words, as cfg_lane_i
+    input fmt_pkg::lane_entry_t [PACK_ENTRIES-1:1] cfg_pack_lane_i,  // entries 1..: requantize and lane words, as cfg_lane_i
     output logic                    busy_o,
     output logic                    done_o,  // one cycle: the layer's last result has left
 
@@ -50,33 +50,33 @@ module sienna_sched #(
     credit_link_if.consumer          a_rows,  // L10: one row of N words per put; a set's N credits may come with the last row's put (count 1 + N - 1 = N after it), so the producer counter needs MAX >= N
     credit_link_if.consumer          w_rows,  // L10: one row of N words per put, in the weight stream's order; two cache tiles may be granted, so the producer counter needs MAX 2N
     // int8 only: with each block's bias row on the weight stream
-    input  logic [N-1:0][sienna_fmt_pkg::ACC_DATA_WIDTH-1:0] w_bias_i,
-    input  sienna_fmt_pkg::requant_scale_t [N-1:0] w_req_scale_i,  // per channel: the requantize scale
+    input  logic [N-1:0][fmt_pkg::ACC_DATA_WIDTH-1:0] w_bias_i,
+    input  fmt_pkg::requant_scale_t [N-1:0] w_req_scale_i,  // per channel: the requantize scale
 
     output logic                     set_done_o,  // a set left the pipeline with its last word (partial sums leave with no results)
 
     // Into sienna_pipe's set contract: L0, L2, the bias and the write buses; set_done_i is its pipeline_complete_o
     credit_link_if.producer          host,  // L0: a set's put with its last row, its sideband the data
     credit_link_if.producer          wc_region[2],  // L2: a cached block's fill of its region
-    output logic [N-1:0][sienna_fmt_pkg::ACC_DATA_WIDTH-1:0] bias_o,  // with the put: the block's bias, widened
+    output logic [N-1:0][fmt_pkg::ACC_DATA_WIDTH-1:0] bias_o,  // with the put: the block's bias, widened
     output logic                     wc_write_enable_o,  // a cache tile row at wc_write_addr_o, on the north bus
     output logic [$clog2(WC_TILES*N*N)-1:0] wc_write_addr_o,
     output logic                     north_write_enable_o,  // B rows, identity rows or cache fills
-    output logic [N-1:0][sienna_fmt_pkg::DATA_WIDTH-1:0] north_write_data_o,
+    output logic [N-1:0][fmt_pkg::DATA_WIDTH-1:0] north_write_data_o,
     output logic                     west_write_enable_o,  // A rows
-    output logic [N-1:0][sienna_fmt_pkg::DATA_WIDTH-1:0] west_write_data_o,
+    output logic [N-1:0][fmt_pkg::DATA_WIDTH-1:0] west_write_data_o,
     input  logic                     set_done_i
 );
-  localparam int DATA_WIDTH     = sienna_fmt_pkg::DATA_WIDTH;  // every word: operands, bias rows, results
-  localparam int ACC_DATA_WIDTH = sienna_fmt_pkg::ACC_DATA_WIDTH;  // bias and sums: int32 in int8, fp32 in every float format
+  localparam int DATA_WIDTH     = fmt_pkg::DATA_WIDTH;  // every word: operands, bias rows, results
+  localparam int ACC_DATA_WIDTH = fmt_pkg::ACC_DATA_WIDTH;  // bias and sums: int32 in int8, fp32 in every float format
   localparam int HALF = WC_TILES / 2;  // cache tiles per column block; the other half fills with the next block
   localparam int WCTW = $clog2(WC_TILES);
   localparam int WCAW = $clog2(WC_TILES * N * N);
   localparam int RW = (N > 1) ? $clog2(N) : 1;  // row within a tile
-  localparam logic [DATA_WIDTH-1:0] ONE = sienna_fmt_pkg::ONE_VALUE;  // the identity pass's 1: 1.0 in floats, 1 in int8 (the residual's codes exactly in int32)
+  localparam logic [DATA_WIDTH-1:0] ONE = fmt_pkg::ONE_VALUE;  // the identity pass's 1: 1.0 in floats, 1 in int8 (the residual's codes exactly in int32)
   // The bias rides the weight row when it is as wide as a word, else w_bias_i carries it; either way it widens exactly to the accumulator.
-  localparam bit BIAS_ROW = (sienna_fmt_pkg::BIAS_DATA_WIDTH == DATA_WIDTH);
-  localparam int BIAS_SHIFT = ACC_DATA_WIDTH - sienna_fmt_pkg::BIAS_DATA_WIDTH;  // the widening: low bits zero, 0 where BIAS_DATA_WIDTH == ACC_DATA_WIDTH
+  localparam bit BIAS_ROW = (fmt_pkg::BIAS_DATA_WIDTH == DATA_WIDTH);
+  localparam int BIAS_SHIFT = ACC_DATA_WIDTH - fmt_pkg::BIAS_DATA_WIDTH;  // the widening: low bits zero, 0 where BIAS_DATA_WIDTH == ACC_DATA_WIDTH
   localparam int RCW = $clog2(N + 1);  // row credits: a set's or a tile's N in one cycle
   localparam int TOW = $clog2(2 * N + 1);  // cache tile rows outstanding: at most two tiles
   localparam int NOW = 8;  // sets started and not yet complete, bounded by the pipeline's SETS_IN_FLIGHT
@@ -105,29 +105,29 @@ module sienna_sched #(
   logic [CONTROL_WIDTH-1:0] c_act;
   logic [1:0]               c_tier;
   logic [LFSR_WIDTH-1:0]    c_seed;
-  sienna_fmt_pkg::lane_entry_t c_lane;
-  sienna_fmt_pkg::add_params_t c_add;
+  fmt_pkg::lane_entry_t c_lane;
+  fmt_pkg::add_params_t c_add;
   logic [2:0]                                  c_pack_shift;
   logic [N/2-1:0][$clog2(PACK_ENTRIES)-1:0]    c_pack_map;
   logic [PACK_ENTRIES-1:1][CONTROL_WIDTH-1:0]  c_pack_act;
-  sienna_fmt_pkg::lane_entry_t [PACK_ENTRIES-1:1] c_pack_lane;
+  fmt_pkg::lane_entry_t [PACK_ENTRIES-1:1] c_pack_lane;
   logic p_last, r_last, p_dlast, p_dt;  // is_p == np - 1, is_r == rt - 1, is_p == dt - 1, is_p == dt, kept with is_p and is_r
   logic res_q, bias_q, cached, train_q;
   logic [CONTROL_WIDTH-1:0] act_q;
   logic [1:0] tier_q;
   logic [LFSR_WIDTH-1:0] seed_q;
-  sienna_fmt_pkg::lane_entry_t lane_q;  // the layer's requantize and lane words
+  fmt_pkg::lane_entry_t lane_q;  // the layer's requantize and lane words
   logic [2:0] pk_shift_q;  // packing configuration, as the cfg_pack_* ports
   logic [N/2-1:0][$clog2(PACK_ENTRIES)-1:0] pk_map_q;
   logic [PACK_ENTRIES-1:1][CONTROL_WIDTH-1:0] pk_act_q;
-  sienna_fmt_pkg::lane_entry_t [PACK_ENTRIES-1:1] pk_lane_q;
+  fmt_pkg::lane_entry_t [PACK_ENTRIES-1:1] pk_lane_q;
   logic active;
   logic int_res;  // an int8 residual layer: pass dt-1 holds, pass dt adds
   // The pipeline this layer runs on (sienna_pipe, beside this in sienna_top): a set's start and its sideband, the buses.
   logic                          p_start, p_acc, p_bias_v, p_cached, p_complete, p_complete_q, p_wc_we;  // p_complete_q: set_done_i registered, so the pipe's completion cone stays out of n_out
   logic [RCW-1:0] a_credit_q, w_credit_q;  // the row credits, registered (the issue cone with the output delay was 1.18 ns)
   logic [N-1:0][ACC_DATA_WIDTH-1:0]       p_bias;
-  sienna_fmt_pkg::requant_scale_t [N-1:0] p_scale;  // the requantize scales of the set being started
+  fmt_pkg::requant_scale_t [N-1:0] p_scale;  // the requantize scales of the set being started
   logic [N-1:0][DATA_WIDTH-1:0]        p_west, p_north;
   logic [WCTW-1:0]               p_tile;
   logic [WCAW-1:0]               p_wc_addr;
@@ -141,7 +141,7 @@ module sienna_sched #(
   logic wl_put;  // the loader opens its block's fill this cycle
   // The weight loader: bias rows and, for cached layers, each block's tiles into half c%2 of the cache.
   logic [N-1:0][ACC_DATA_WIDTH-1:0] bias_buf[2];
-  sienna_fmt_pkg::requant_scale_t [N-1:0] scale_buf[2];  // the requantize scales of the block each half holds
+  fmt_pkg::requant_scale_t [N-1:0] scale_buf[2];  // the requantize scales of the block each half holds
   logic [DIM_W-1:0] wl_blk;  // block the loader works on
   logic wl_bias_done;  // its bias row is in
   logic [DIM_W-1:0] wl_tile;  // tiles of it complete
@@ -192,7 +192,7 @@ module sienna_sched #(
     if (!rstn_i) live <= 1'b0;
     else live <= 1'b1;
 
-  assign int_res = sienna_fmt_pkg::HAS_RESIDUAL_ADD && res_q;
+  assign int_res = fmt_pkg::HAS_RESIDUAL_ADD && res_q;
 
   credit_counter #(.MAX(2), .CRW(1)) l0_cc (.clk_i(clk_i), .rstn_i(rstn_i), .put_i(host.put), .credit_i(host.credit),
                                             .has_credit_o(), .count_o(l0_cnt));
@@ -217,20 +217,20 @@ module sienna_sched #(
     p_side_base.res_add       = int_res && is_res_pass;  // identity requantize, the ADD's words, the layer's activation
     if (p_side_base.res_hold) p_side_base.act[0] = CONTROL_WIDTH'(3'b101);
   end
-  if (sienna_fmt_pkg::HAS_RESIDUAL_ADD) begin : G_ADD_SIDE
-    sienna_fmt_pkg::add_params_t add_q;  // residual: the ADD's words, in1_zero_point the requantize zero point
+  if (fmt_pkg::HAS_RESIDUAL_ADD) begin : G_ADD_SIDE
+    fmt_pkg::add_params_t add_q;  // residual: the ADD's words, in1_zero_point the requantize zero point
     always_comb begin
       p_side = p_side_base;
       if (p_side.res_add) begin
-        for (int c = 0; c < N; c++) p_side.scale[c] = sienna_fmt_pkg::rs_unity();  // scale 2^23 2^-23 = 1: the residual's codes unchanged
-        p_side.entry[0] = sienna_fmt_pkg::le_add_out(p_side.entry[0]);  // zero point 0, clamp -128..127
+        for (int c = 0; c < N; c++) p_side.scale[c] = fmt_pkg::rs_unity();  // scale 2^23 2^-23 = 1: the residual's codes unchanged
+        p_side.entry[0] = fmt_pkg::le_add_out(p_side.entry[0]);  // zero point 0, clamp -128..127
         p_side.add                 = add_q;
       end
     end
     always_ff @(posedge clk_i or negedge rstn_i)  // the ADD's words with the configuration; in1_zero_point is the conv output's
       if (!rstn_i) add_q <= '0;
       else if (cfg_load_i && !active) begin
-        add_q <= sienna_fmt_pkg::ap_with_in1_zp(cfg_add_i, sienna_fmt_pkg::le_zero_point(cfg_lane_i));
+        add_q <= fmt_pkg::ap_with_in1_zp(cfg_add_i, fmt_pkg::le_zero_point(cfg_lane_i));
       end
   end else begin : G_NO_ADD_SIDE
     logic unused_add_words;  // only a build with the residual ADD reads them
@@ -260,8 +260,8 @@ module sienna_sched #(
   assign set_done_o = p_complete;
 
   // ── Weight loader: bias rows and, for cached layers, each block's tiles into half c%2 of the cache ──
-  if ($bits(bias_buf[0][0]) != sienna_fmt_pkg::ACC_DATA_WIDTH) begin : G_BAD_BIAS_W  // the widened bias would truncate or pad silently
-    $fatal(1, "sienna_top: bias words are %0d bits, the mesh's bias input %0d", $bits(bias_buf[0][0]), sienna_fmt_pkg::ACC_DATA_WIDTH);
+  if ($bits(bias_buf[0][0]) != fmt_pkg::ACC_DATA_WIDTH) begin : G_BAD_BIAS_W  // the widened bias would truncate or pad silently
+    $fatal(1, "sienna_top: bias words are %0d bits, the mesh's bias input %0d", $bits(bias_buf[0][0]), fmt_pkg::ACC_DATA_WIDTH);
   end
   // The loader may start block b once the issuer has finished block b-2, whose half it overwrites, and (cached) has opened the half's fill on its region's credit.
   // Uncached, block b's bias row follows block b-1's last B row in the stream, so its credit waits until that set's are granted.
@@ -424,7 +424,7 @@ module sienna_sched #(
         p_dlast <= c_p_dlast;
         p_dt <= c_p_dt;
         res_q <= c_residual;
-        bias_q <= c_bias || sienna_fmt_pkg::HAS_REQUANT_EPILOGUE;  // a requantizing build: every block's bias beat carries its requantize words
+        bias_q <= c_bias || fmt_pkg::HAS_REQUANT_EPILOGUE;  // a requantizing build: every block's bias beat carries its requantize words
         cached <= c_cached;
         train_q <= c_train;
         act_q <= c_act;

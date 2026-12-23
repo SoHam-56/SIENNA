@@ -5,8 +5,8 @@ module TB_maxpool_int8 #(
     parameter int FAULT = 0  // 2: elements put with no credit granted (a_mp_in_credit); 5: the batch path's OUT_MAX below its 4 results
 );
   localparam int W = 8;
-  if (!(sienna_fmt_pkg::EXPONENT_WIDTH == 0)) begin : G_BAD_FORMAT  // the bench's vectors are int8 words
-    $fatal(1, "TB_maxpool_int8: build with FMT=int8 (+define+FMT_INT8), not %s", sienna_fmt_pkg::FORMAT_NAME);
+  if (!(fmt_pkg::EXPONENT_WIDTH == 0)) begin : G_BAD_FORMAT  // the bench's vectors are int8 words
+    $fatal(1, "TB_maxpool_int8: build with FMT=int8 (+define+FMT_INT8), not %s", fmt_pkg::FORMAT_NAME);
   end
   logic clk = 0, rst_n = 0;
   always #5 clk = ~clk;

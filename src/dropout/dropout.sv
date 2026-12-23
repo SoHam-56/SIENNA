@@ -1,13 +1,13 @@
 `timescale 1ns / 1ps
 
-// Dropout in the build's format, from sienna_fmt_pkg: in training a kept word is x * CONST_SCALE on fmt_mul (DROPOUT_SCALE_LATENCY cycles), or x where
+// Dropout in the build's format, from fmt_pkg: in training a kept word is x * CONST_SCALE on fmt_mul (DROPOUT_SCALE_LATENCY cycles), or x where
 // that latency is 0 (int8: the 1/keep factor is in the next layer's scale); a dropped word is the package's fmt_drop. Inference passes every word.
 module dropout #(
-    parameter int                    DATA_WIDTH        = sienna_fmt_pkg::DATA_WIDTH,
+    parameter int                    DATA_WIDTH        = fmt_pkg::DATA_WIDTH,
     parameter int                    DROPOUT_P_PERCENT = 50,
     parameter int                    LFSR_WIDTH        = 32,
     parameter int                    SEED_LEAD         = 0,  // 2: seed_early_i carries the seed two cycles before reseed_i, and the reseed takes registers
-    parameter logic [DATA_WIDTH-1:0] CONST_SCALE       = sienna_fmt_pkg::DROPOUT_KEEP_SCALE  // 2.0, 1/(1-p) at p = 50%
+    parameter logic [DATA_WIDTH-1:0] CONST_SCALE       = fmt_pkg::DROPOUT_KEEP_SCALE  // 2.0, 1/(1-p) at p = 50%
 ) (
     input wire clk,
     input wire rst_n,
@@ -20,12 +20,12 @@ module dropout #(
     input wire [LFSR_WIDTH-1:0] seed_early_i,  // SEED_LEAD 2: seed_i as it will be two cycles on (unused at SEED_LEAD 0)
     input wire [DATA_WIDTH-1:0] zero_point_i  // the dropped word where the format has a zero point (int8, D-5); floats ignore it
 );
-  localparam bit SCALES = (sienna_fmt_pkg::DROPOUT_SCALE_LATENCY > 0);  // a kept word is multiplied; else it leaves as it came, in the same cycle
+  localparam bit SCALES = (fmt_pkg::DROPOUT_SCALE_LATENCY > 0);  // a kept word is multiplied; else it leaves as it came, in the same cycle
   // A positive power of two as the scale (2.0 at p = 50%) is an exponent increment: one register, the same words as fmt_mul (subnormal inputs
   // and underflow flush to a signed zero, overflow to infinity, NaN to the canonical quiet NaN). The format package holds the layout
   // (fmt_pow2_k, fmt_scale_pow2), so this file names no precision (make check-fmt); int8 has no power-of-two scale (SCALES 0).
-  localparam int POW2_K = sienna_fmt_pkg::fmt_pow2_k(CONST_SCALE);
-  localparam bit POW2 = SCALES && (POW2_K != sienna_fmt_pkg::POW2_NONE);
+  localparam int POW2_K = fmt_pkg::fmt_pow2_k(CONST_SCALE);
+  localparam bit POW2 = SCALES && (POW2_K != fmt_pkg::POW2_NONE);
   localparam logic [63:0] MAX_LFSR_VAL_64 = 64'((64'(1) << LFSR_WIDTH) - 64'(1));
   localparam logic [63:0] THRESHOLD_CALC_64 = (MAX_LFSR_VAL_64 * 64'(DROPOUT_P_PERCENT)) / 64'(100);
   localparam logic [LFSR_WIDTH-1:0] DROPOUT_THRESHOLD = THRESHOLD_CALC_64[LFSR_WIDTH-1:0];
@@ -64,7 +64,7 @@ module dropout #(
              $bits(in.credit), $bits(out.data), $bits(out.credit));
   // The scale is fixed at elaboration; a different drop rate needs its own 1/(1-p).
   initial begin
-    if (SCALES && DROPOUT_P_PERCENT != 50 && CONST_SCALE == sienna_fmt_pkg::DROPOUT_KEEP_SCALE)
+    if (SCALES && DROPOUT_P_PERCENT != 50 && CONST_SCALE == fmt_pkg::DROPOUT_KEEP_SCALE)
       $error("dropout: CONST_SCALE is 2.0, which is only 1/(1-p) for DROPOUT_P_PERCENT = 50");
   end
 `endif
@@ -169,13 +169,13 @@ module dropout #(
       valid_out = in_valid;
     end else if (!SCALES) begin
       // Training with no scale: in the same cycle, a kept beat unchanged, a dropped beat the format's dropped word (int8: the zero point, D-5).
-      data_out  = keep_next ? data_in : sienna_fmt_pkg::fmt_drop(data_in, zero_point_i);
+      data_out  = keep_next ? data_in : fmt_pkg::fmt_drop(data_in, zero_point_i);
       valid_out = in_valid;
     end else begin
       mult_valid_in = in_valid;
       valid_out     = mult_done;
       // A dropped beat is the format's dropped word of the product: a zero with the input's sign in floats, as x * 0 gives in IEEE arithmetic.
-      data_out      = keep_q[kq_rd] ? mult_out : sienna_fmt_pkg::fmt_drop(mult_out, zero_point_i);
+      data_out      = keep_q[kq_rd] ? mult_out : fmt_pkg::fmt_drop(mult_out, zero_point_i);
     end
   end
 
@@ -192,22 +192,22 @@ module dropout #(
     end
   end
 
-  if (DATA_WIDTH != sienna_fmt_pkg::DATA_WIDTH) begin : G_BAD_DATA_WIDTH  // fmt_mul and fmt_drop work at the build's width
-    $fatal(1, "dropout: DATA_WIDTH %0d, but the build's words are %0d bits", DATA_WIDTH, sienna_fmt_pkg::DATA_WIDTH);
+  if (DATA_WIDTH != fmt_pkg::DATA_WIDTH) begin : G_BAD_DATA_WIDTH  // fmt_mul and fmt_drop work at the build's width
+    $fatal(1, "dropout: DATA_WIDTH %0d, but the build's words are %0d bits", DATA_WIDTH, fmt_pkg::DATA_WIDTH);
   end else if (!SCALES) begin : G_KEEP
     assign mult_out  = '0;
     assign mult_done = 1'b0;
-  end else if (POW2 && sienna_fmt_pkg::DROPOUT_SCALE_LATENCY != 1) begin : G_BAD_POW2_LATENCY
-    $fatal(1, "dropout: a power-of-two scale takes one cycle, but DROPOUT_SCALE_LATENCY is %0d", sienna_fmt_pkg::DROPOUT_SCALE_LATENCY);
+  end else if (POW2 && fmt_pkg::DROPOUT_SCALE_LATENCY != 1) begin : G_BAD_POW2_LATENCY
+    $fatal(1, "dropout: a power-of-two scale takes one cycle, but DROPOUT_SCALE_LATENCY is %0d", fmt_pkg::DROPOUT_SCALE_LATENCY);
   end else if (POW2) begin : G_POW2  // x * 2^k by the exponent: the fp32Multiplier's product of x and the constant was the fp32 top's path
     always_ff @(posedge clk or negedge rst_n)
       if (!rst_n) mult_done <= 1'b0;
       else mult_done <= mult_valid_in;
     always_ff @(posedge clk)
-      if (mult_valid_in) mult_out <= sienna_fmt_pkg::fmt_scale_pow2(data_in, POW2_K);
-  end else if (sienna_fmt_pkg::mul_latency(DATA_WIDTH, DATA_WIDTH) != sienna_fmt_pkg::DROPOUT_SCALE_LATENCY) begin : G_BAD_LATENCY
-    $fatal(1, "dropout: fmt_mul takes %0d cycles at %0d bits, but DROPOUT_SCALE_LATENCY is %0d", sienna_fmt_pkg::mul_latency(DATA_WIDTH, DATA_WIDTH),
-           DATA_WIDTH, sienna_fmt_pkg::DROPOUT_SCALE_LATENCY);
+      if (mult_valid_in) mult_out <= fmt_pkg::fmt_scale_pow2(data_in, POW2_K);
+  end else if (fmt_pkg::mul_latency(DATA_WIDTH, DATA_WIDTH) != fmt_pkg::DROPOUT_SCALE_LATENCY) begin : G_BAD_LATENCY
+    $fatal(1, "dropout: fmt_mul takes %0d cycles at %0d bits, but DROPOUT_SCALE_LATENCY is %0d", fmt_pkg::mul_latency(DATA_WIDTH, DATA_WIDTH),
+           DATA_WIDTH, fmt_pkg::DROPOUT_SCALE_LATENCY);
   end else begin : G_SCALE  // x * CONST_SCALE in the format: fp32Multiplier, bf16Multiplier
     fmt_mul #(.DATA_WIDTH(DATA_WIDTH), .EXT_DATA_WIDTH(DATA_WIDTH)) MUL (.clk_i(clk), .rstn_i(rst_n), .valid_i(mult_valid_in), .a_i(data_in),
         .b_i(CONST_SCALE), .product_o(mult_out), .done_o(mult_done));

@@ -1,9 +1,9 @@
 ---
 name: sienna-uniform-format
-description: Use when changing SIENNA's number format - building it in bf16 (or later int8) end to end, adding the format parameter or format package, writing narrow float units (fpMultiplier, fpAdder) in ArithmeticLibrary, making GPNAE, Maxpool_2D or dropout format-generic, or writing a bit-exact golden model for a narrow format. Also use when someone asks why a bf16 run disagrees with fp32, or how precision is chosen per build.
+description: Use when changing SIENNA's number format - building it in bf16 (or later int8) end to end, adding the format parameter or format package, writing narrow float units (fpMultiplier, fpAdder) in commonLib, making GPNAE, Maxpool_2D or dropout format-generic, or writing a bit-exact golden model for a narrow format. Also use when someone asks why a bf16 run disagrees with fp32, or how precision is chosen per build.
 ---
 
-> **Names since the restructure (Batch A Stage 4, 2026-10-24).** `sienna_top` is the one top: today's pipeline body is `src/pipeline/sienna_pipe.sv`, `sienna_layer` is `sienna_sched` under `sienna_top` with `SET_PORT = 0`, `sienna_multi` is `sienna_top` with `SET_PORT = 1, COPIES > 1`. The format is the build's define (`make FMT=` gives `+define+FMT_<FMT>`): `EXP_W`, `MAN_W`, `IS_INT`, `ACC_W` and `OUT_W` are gone from SIENNA's RTL and test_config_pkg, in favour of `sienna_fmt_pkg`'s constants (`DATA_WIDTH`, `ACC_DATA_WIDTH`, `RESULT_DATA_WIDTH`, `HAS_REQUANT_EPILOGUE`, `HAS_RESIDUAL_ADD`, the latencies) and bundles (`lane_entry_t`, `requant_scale_t`, `add_params_t`). File:line references below predate it.
+> **Names since the restructure (Batch A Stage 4, 2026-10-24).** `sienna_top` is the one top: today's pipeline body is `src/pipeline/sienna_pipe.sv`, `sienna_layer` is `sienna_sched` under `sienna_top` with `SET_PORT = 0`, `sienna_multi` is `sienna_top` with `SET_PORT = 1, COPIES > 1`. The format is the build's define (`make FMT=` gives `+define+FMT_<FMT>`): `EXP_W`, `MAN_W`, `IS_INT`, `ACC_W` and `OUT_W` are gone from SIENNA's RTL and test_config_pkg, in favour of `fmt_pkg`'s constants (`DATA_WIDTH`, `ACC_DATA_WIDTH`, `RESULT_DATA_WIDTH`, `HAS_REQUANT_EPILOGUE`, `HAS_RESIDUAL_ADD`, the latencies) and bundles (`lane_entry_t`, `requant_scale_t`, `add_params_t`). File:line references below predate it.
 
 # SIENNA: one number format per build
 
@@ -11,7 +11,7 @@ description: Use when changing SIENNA's number format - building it in bf16 (or 
 at N = 8-32 (N = 64 in the final sweep), see the sienna-int8 skill.** bf16 is on the `bf16`
 branch of all four repos; it replaced the earlier mixed bf16. Plan and task record:
 `implementation-plan.md`. Gate reports (verbatim, in the `sienna-report` skill's `history/`):
-- G1 ArithmeticLibrary: `2026-09-28_aril_gate.txt`
+- G1 commonLib: `2026-09-28_aril_gate.txt`
 - G2 GPNAE: `2026-09-28_gpnae_gate.txt` (correctness passes; bf16 activation accuracy is an open decision, below)
 - G3 SystolicMesh and G4 SIENNA: section 2 and 4 of the SIENNA report (`sienna-report` skill); farm runs `g3*`, `g4p_*`
 - fp32 before the work: `2026-09-28_baseline_fp32.txt`; bf16 coefficient fit: `2026-09-28_poly_coeffs_fit.txt`
@@ -46,10 +46,10 @@ Two sub-projects, in order:
 |---|---|---|
 | Format selection | `EXP_W`, `MAN_W` parameters; width `1 + EXP_W + MAN_W`; fp32 = 8/23, bf16 = 8/7 | one knob, same as GPNAE's format framework |
 | Rounding in new units | **truncate**, exactly like fp32Multiplier/fp32Adder | Soham's choice: match the existing units |
-| Unit latencies | from a shared package `sienna_fmt_pkg`, per format | PE, reducer, barrel MAC stop hard-coding 8 and 5 |
+| Unit latencies | from a shared package `fmt_pkg`, per format | PE, reducer, barrel MAC stop hard-coding 8 and 5 |
 | PE partial-sum slots | U = min(K, adder latency + 1) (from the package); 6 in both formats | the slot interleave exists to cover the adder loop |
 | fp32 builds | keep fp32Multiplier/fp32Adder unchanged | published units; fp32 must stay bit- and cycle-identical |
-| fpMulWiden (exists, bf16 branch) | stays in ArithmeticLibrary, tested; SIENNA stopped using it, then took it back as the bf16 PE multiplier (fp32 sums, 2026-10-09) | uniform replaced mixed; fp32 sums need an exact product |
+| fpMulWiden (exists, bf16 branch) | stays in commonLib, tested; SIENNA stopped using it, then took it back as the bf16 PE multiplier (fp32 sums, 2026-10-09) | uniform replaced mixed; fp32 sums need an exact product |
 | GPNAE lane | only `gpnae_poly` (what SIENNA instantiates) | the published `gpnae.sv` lane is out of scope |
 | GPNAE coefficients | refit for bf16 into a new `poly_coeffs_bf16.mem`, fp32 table layout, degrees 3 (SELU), 5 (sigmoid), 4 (tanh) with zero leading coefficients | fp32 files never change (published work); the fp32 degrees (8/6/8) gave bf16 worst errors of 5.3% / 21.7% / 331% |
 | Golden model for narrow formats | **bit-exact** emulation, not a tolerance | a worst-case bound on a truncated 144-term bf16 sum exceeds the answer, so tolerances catch nothing |
@@ -70,7 +70,7 @@ raises overflow only when the normalized exponent is non-negative (fp32Adder's D
 
 ## Module changes (uniform bf16)
 
-- **ArithmeticLibrary**: new `fpMultiplier.sv`, `fpAdder.sv` (since removed),
+- **commonLib**: new `fpMultiplier.sv`, `fpAdder.sv` (since removed),
   parameterized by `EXP_W`/`MAN_W`, fully pipelined (one op per cycle).
 - **Mesh**: PE uses fpMultiplier + fpAdder (fp32 builds keep fp32Multiplier/fp32Adder in a
   `G_FP32` generate branch; any other unsupported format fails elaboration with `$fatal`), bf16

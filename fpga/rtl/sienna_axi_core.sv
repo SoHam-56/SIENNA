@@ -45,7 +45,7 @@ module sienna_axi_core #(
     parameter int TILE_SIZE  = 4,
     parameter int NUM_LANES  = 8,
     parameter int WC_TILES   = 128,
-    parameter int AXIS_W     = N * sienna_fmt_pkg::DATA_WIDTH,
+    parameter int AXIS_W     = N * fmt_pkg::DATA_WIDTH,
     parameter int OUT_DEPTH  = 64,
     parameter int AXIL_AW    = 12
 ) (
@@ -87,7 +87,7 @@ module sienna_axi_core #(
     output logic [AXIS_W/8-1:0] m_axis_out_tkeep,
     output logic                irq
 );
-  import sienna_fmt_pkg::*;
+  import fmt_pkg::*;
   localparam int DW            = DATA_WIDTH;
   localparam int CONTROL_WIDTH = 3;
   localparam int LFSR_WIDTH    = 32;
@@ -476,7 +476,7 @@ module sienna_axi_core #(
       AXIL_AW'('h10): rd = out_sent;
       AXIL_AW'('h14): rd = {23'd0, coef_addr};
       AXIL_AW'('h1C): rd = sets;
-      AXIL_AW'('h20): rd = {sienna_fmt_pkg::FORMAT_CODE, 8'(N), 8'(NUM_LANES), 8'(TILE_SIZE)};
+      AXIL_AW'('h20): rd = {fmt_pkg::FORMAT_CODE, 8'(N), 8'(NUM_LANES), 8'(TILE_SIZE)};
       AXIL_AW'('h24): rd = {16'(AXIS_W), 16'(CFG_WORDS)};
       AXIL_AW'('h28): rd = {16'(BIAS_BEATS), 16'(WC_TILES)};
 `ifdef SIENNA_LANE_BLOCKS

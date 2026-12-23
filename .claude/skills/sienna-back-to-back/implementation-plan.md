@@ -37,7 +37,7 @@ this phase actually measures.
 - `regression.py` rewrites `localparam MATRIX_SIZE`, `localparam TILE_SIZE` and
   `localparam int NUM_TEST_SETS` in the TB by regex. Never reuse those names.
 - `--Wno-MODDUP` hides duplicate `fp32Adder`/`fp32Multiplier` across the two
-  `ArithmeticLibrary` copies. This phase touches neither; if that changes, edit both.
+  `commonLib` copies. This phase touches neither; if that changes, edit both.
 - Pass criterion is tolerance, not bit-exactness. A low exact-match rate is normal.
 - Commit one change per commit. Submodule commits land and push before the superproject
   pointer moves.

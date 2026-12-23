@@ -2,13 +2,13 @@
 
 // add_lanes on add_lanes.mem: per set its ADD words, per beat each lane's q1 and q2; the tag rides QUANT_ADD_LATENCY cycles; busy_o is high exactly while a beat is inside; outputs to add_lanes_out.mem for the true-function gate.
 module TB_add_lanes;
-  localparam int NUM_LANES = 32, SETS = 6, PER = 8, TAG_W = 16, LAT = sienna_fmt_pkg::QUANT_ADD_LATENCY;
+  localparam int NUM_LANES = 32, SETS = 6, PER = 8, TAG_W = 16, LAT = fmt_pkg::QUANT_ADD_LATENCY;
   logic clk_i = 0, rstn_i = 0, valid_i = 0, valid_o, busy_o;
   logic [NUM_LANES-1:0][7:0] q1_i = '0, q2_i = '0, result_o;
   logic [TAG_W-1:0] tag_i = '0, tag_o;
-  sienna_fmt_pkg::add_params_t words_i = '0;
-  if (!(sienna_fmt_pkg::HAS_RESIDUAL_ADD)) begin : G_BAD_FORMAT  // the bench's vectors are int8 words
-    $fatal(1, "TB_add_lanes: build with FMT=int8 (+define+FMT_INT8), not %s", sienna_fmt_pkg::FORMAT_NAME);
+  fmt_pkg::add_params_t words_i = '0;
+  if (!(fmt_pkg::HAS_RESIDUAL_ADD)) begin : G_BAD_FORMAT  // the bench's vectors are int8 words
+    $fatal(1, "TB_add_lanes: build with FMT=int8 (+define+FMT_INT8), not %s", fmt_pkg::FORMAT_NAME);
   end
   always #5 clk_i = ~clk_i;
 

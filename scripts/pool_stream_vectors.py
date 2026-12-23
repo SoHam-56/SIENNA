@@ -25,7 +25,7 @@ def fmt_info(fmt):
 
 
 def greater(a, b, fmt):
-    """sienna_fmt_pkg::fmt_greater_than on raw bits."""
+    """fmt_pkg::fmt_greater_than on raw bits."""
     w, _ = fmt_info(fmt)
     if fmt == "int8":
         sa = a - 256 if a & 0x80 else a

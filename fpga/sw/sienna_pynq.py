@@ -36,7 +36,7 @@ FMT_CODES = {0: "fp32", 1: "bf16", 2: "int8"}
 DW = {"int8": 8, "bf16": 16, "fp32": 32}
 WORD_DTYPE = {"int8": np.uint8, "bf16": np.uint16, "fp32": np.uint32}
 
-# Field widths of the configuration vector (sienna_fmt_pkg's packed structs; 1-bit dummies in floats)
+# Field widths of the configuration vector (fmt_pkg's packed structs; 1-bit dummies in floats)
 CONTROL_W, LFSR_W, DIM_W, PACK_ENTRIES = 3, 32, 16, 8
 ENTRY_FIELDS = (("zp", 8), ("amin", 8), ("amax", 8), ("mx", 16), ("shx", 5), ("mout", 24), ("shout", 6), ("zout", 8))  # lane_entry_t, MSB first
 ADD_FIELDS = (("zp1", 8), ("zp2", 8), ("m1", 32), ("m2", 32), ("shift", 6), ("zpo", 8), ("amin", 8), ("amax", 8))  # add_params_t, MSB first

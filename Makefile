@@ -115,17 +115,16 @@ SM_LIB_FILES = \
 # The gpnae lane (GPNAE's own files; the units it picks are commonLib's, above).
 GPNAE_FILES = \
 	lane/gpnae_pkg.sv \
-	link/lane_link.sv \
+	memory/delay_1w1r.sv \
 	mac/fixedPointMultiplyAdd.sv \
 	lane/gpnae_horner.sv \
-	mac/barrel_mac.sv \
+	mac/horner_pipe.sv \
 	lane/gpnae_exp_split.sv \
 	memory/gpnae_coef_def_pkg.sv \
-	memory/gpnae_coef_mem.sv \
+	memory/gpnae_coef_banks.sv \
 	memory/gpnae_desc_tab.sv \
 	lane/gpnae_act_in.sv \
-	lane/gpnae_post.sv \
-	lane/gpnae_tail.sv \
+	lane/gpnae_post_pipe.sv \
 	lane/gpnae.sv
 
 MAXPOOL_FILES = \

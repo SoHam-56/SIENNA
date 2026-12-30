@@ -7,8 +7,9 @@ owner is the lane holding its last in-image element; a lane emits its windows in
 (a lane of whole rows) in raster order; row lanes (a lane a part of a row) the windows whose first column is in the lane, then those whose
 first column is in an earlier lane, each by column, then window row.
 
-usage: pool_stream_vectors.py OUTDIR FMT N LANES IN_COLS PH PW SR SC PAD SEED
-writes OUTDIR/img.mem (N^2 words, row-major), OUTDIR/exp.mem (each lane's windows, lane after lane), OUTDIR/cnt.mem (windows per lane).
+usage: pool_stream_vectors.py OUTDIR FMT N LANES IN_COLS PH PW SR SC PAD SEED [SETS]
+writes OUTDIR/img.mem (N^2 words a set, row-major), OUTDIR/exp.mem (each lane's windows, lane after lane, set after set), OUTDIR/cnt.mem
+(windows per lane). Every set has its own image, so a window folded or emitted with another set's word differs.
 """
 import os
 import random
@@ -57,11 +58,9 @@ def rand_word(rng, fmt):
     return b >> 16 if fmt == "bf16" else b
 
 
-def main(argv):
-    out, fmt = argv[0], argv[1]
-    N, L, IN_C, PH, PW, SR, SC, PAD, seed = (int(a) for a in argv[2:11])
-    w, lowest = fmt_info(fmt)
-    rng = random.Random(seed)
+def one_set(rng, fmt, N, L, IN_C, PH, PW, SR, SC, PAD):
+    """A random image and each lane's windows in rank order."""
+    _, lowest = fmt_info(fmt)
     IN_R = N * N // IN_C
     PER = N * N // L
     OR = (IN_R + 2 * PAD - PH) // SR + 1
@@ -89,15 +88,24 @@ def main(argv):
             head = PER <= IN_C and ((last // IN_C) * IN_C + first % IN_C) // PER < ln
             lanes[ln].append(((orr, oc) if PER > IN_C else (head, oc, orr), run))
     lanes = [[v for _, v in sorted(ln, key=lambda t: t[0])] for ln in lanes]
+    return img, lanes
+
+
+def main(argv):
+    out, fmt = argv[0], argv[1]
+    geom = [int(a) for a in argv[2:10]]
+    rng = random.Random(int(argv[10]))
+    sets = [one_set(rng, fmt, *geom) for _ in range(int(argv[11]) if len(argv) > 11 else 1)]
     os.makedirs(out, exist_ok=True)
-    hw = w // 4
+    hw = fmt_info(fmt)[0] // 4
     with open(os.path.join(out, "img.mem"), "w") as f:
-        f.write("\n".join(f"{v:0{hw}x}" for v in img) + "\n")
+        f.write("\n".join(f"{v:0{hw}x}" for img, _ in sets for v in img) + "\n")
     with open(os.path.join(out, "exp.mem"), "w") as f:
-        f.write("\n".join(f"{v:0{hw}x}" for ln in lanes for v in ln) + "\n")
+        f.write("\n".join(f"{v:0{hw}x}" for _, lanes in sets for ln in lanes for v in ln) + "\n")
+    lanes = sets[0][1]
     with open(os.path.join(out, "cnt.mem"), "w") as f:
         f.write("\n".join(f"{len(ln):08x}" for ln in lanes) + "\n")
-    print(f"windows {OR * OC}, lanes owning some {sum(1 for ln in lanes if ln)}, most a lane {max(len(ln) for ln in lanes)}")
+    print(f"windows {sum(map(len, lanes))}, lanes owning some {sum(1 for ln in lanes if ln)}, most a lane {max(len(ln) for ln in lanes)}")
 
 
 if __name__ == "__main__":

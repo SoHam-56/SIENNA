@@ -38,10 +38,11 @@ import mesh_model  # noqa: E402
 import gpnae_model  # noqa: E402
 from mesh_model import fpu  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts"))  # model_runner and check_hier
+import strict  # noqa: E402
 import model_runner as mr  # noqa: E402  the numerics and the device build package, one owner each
 from model_runner import (  # noqa: E402
-    FORMATS, ROOT, SETS_IN_FLIGHT, TB_DIR, _config_items, activate_int8, activation_to_code,
-    apply_activation, bits_float, drop_zp, exact_layer, fmt_bits, fold_bias, get_polynomial_terms, imatmul, op_hex, op_round,
+    FORMATS, ROOT, TB_DIR, _config_items, act_banks, activate_int8, activation_to_code,
+    apply_activation, bits_float, design_credits, drop_zp, exact_layer, fmt_bits, fold_bias, get_polynomial_terms, imatmul, lane_lat, lane_latency, op_hex, op_round,
     quant_act, quant_weights, requant_params, requantize, wrap32, write_sv_package)
 import ipu  # noqa: E402  the library's integer model, on the path model_runner set
 import fmt_pkg  # noqa: E402  the one parser of fmt_pkg's define map, on the same path
@@ -489,6 +490,22 @@ def _zp_draws(rng, groups: int, acts: list) -> list:
     return out
 
 
+def _credits(cfg: dict, fmt: str) -> int:
+    """The SETS_IN_FLIGHT a test builds with: the design's default for its geometry and format, unless the test names its own."""
+    return cfg.get("credits") or design_credits(cfg.get("n", 16), cfg.get("lanes", 32), fmt, cfg.get("host_words"))
+
+
+def _num_sets(cfg: dict, credits: int, passes: int, mixed: list) -> int:
+    """A test's streamed sets: num_sets where it is given; whole turns of mixed_acts, one or, with sets_past, enough to pass the credits or to reuse
+    the 2^ID_W set ids; else two sets past the credits, in whole accumulate groups."""
+    if "num_sets" in cfg:
+        return cfg["num_sets"]
+    if "sets_past" in cfg:
+        past = {"credits": credits, "ids": 1 << credits.bit_length()}[cfg["sets_past"]]  # ID_W = $clog2(SETS_IN_FLIGHT + 1)
+        return (past // len(mixed) + 1) * len(mixed)
+    return len(mixed) or -(-(credits + 2) // passes) * passes
+
+
 def _residual_layout(cfg: dict, passes: int, mixed: list, credits: int, act: str) -> list:
     """A residual test's groups as (first set, depth passes, residual, activation): a residual group takes one more set, its add set."""
     every, want, out, k = 1 if cfg.get("residual") else cfg["residual_every"], cfg.get("num_sets"), [], 0
@@ -616,10 +633,10 @@ def _generate_vectors_int8(cfg: dict) -> None:
     passes = cfg.get("accum_passes", 1)
     mixed = cfg.get("mixed_acts", [])
     assert not mixed or mixed[0] == act_type, (test_name, "mixed_acts[0] must be the test's act")
-    credits = cfg.get("credits", SETS_IN_FLIGHT)
+    credits = _credits(cfg, "int8")
     residual = bool(cfg.get("residual") or cfg.get("residual_every"))
     groups = _residual_layout(cfg, passes, mixed, credits, act_type) if residual else None
-    num_sets = groups[-1][0] + passes + groups[-1][2] if residual else cfg.get("num_sets", len(mixed) or -(-(credits + 2) // passes) * passes)
+    num_sets = groups[-1][0] + passes + groups[-1][2] if residual else _num_sets(cfg, credits, passes, mixed)
     if not residual and num_sets % passes:  # TB_sienna (pipeline)'s drains wait for every sum to close, so a stream must end on a whole group
         raise ValueError(f"{cfg.get('name', 'manual_gen')}: {num_sets} sets is not a whole number of {passes}-pass accumulate groups")
     use_bias = bool(cfg.get("bias", False))
@@ -636,16 +653,28 @@ def _generate_vectors_int8(cfg: dict) -> None:
         starts = list(range(0, num_sets, passes))
     acts_g = [mixed[(min(g0 + passes, num_sets) - 1) % len(mixed)] if mixed else act_type for g0 in starts]  # the activated pass's activation
     zqs = _zp_draws(np.random.RandomState(seed + 8000), len(starts), acts_g) if cfg.get("zp_random") else [None] * len(starts)
+    one = None  # one_scale: every set of the stream quantized with one input scale, one weight scale per column and one requantize entry, as a layer's
+    if cfg.get("one_scale"):
+        if residual or passes != 1 or mixed or use_bias or req_rng is not None or cfg.get("zp_random"):
+            raise ValueError(f"{test_name}: one_scale takes a plain stream: one pass a set, one activation, no bias, no random parameters")
+        Aq, sa1, za1 = quant_act(np.hstack([a for a, _ in reals]))
+        Bq, sw1 = quant_weights(np.vstack([b for _, b in reals]))
+        qs = [(Aq[:, k * N:(k + 1) * N], Bq[k * N:(k + 1) * N, :]) for k in range(num_sets)]
+        zero = [fold_bias(None, sa1, sw1, za1, b) for _, b in qs]
+        one = (qs, sa1, za1, sw1, requant_params(np.vstack([wrap32(imatmul(a, b) + z[None, :]) for (a, b), z in zip(qs, zero)]), sa1, sw1, act_type, None, None))
     for g, g0 in enumerate(starts):
         ks = list(range(g0, min(g0 + passes, num_sets)))
         act_g = acts_g[g]
-        A_q, s_a, z_a = quant_act(np.hstack([reals[k][0] for k in ks]))
-        B_q, s_w = quant_weights(np.vstack([reals[k][1] for k in ks]))
+        if one:
+            (A_q, B_q), s_a, z_a, s_w = one[0][g0], one[1], one[2], one[3]
+        else:
+            A_q, s_a, z_a = quant_act(np.hstack([reals[k][0] for k in ks]))
+            B_q, s_w = quant_weights(np.vstack([reals[k][1] for k in ks]))
         bias_real = np.random.RandomState(seed + 5000 + g0).uniform(-1.0, 1.0, N) * scale if use_bias else None
         hw_bias = fold_bias(bias_real, s_a, s_w, z_a, B_q)
         parts = [(A_q[:, i * N:(i + 1) * N], B_q[i * N:(i + 1) * N, :]) for i in range(len(ks))]
         acc = wrap32(sum(imatmul(a, b) for a, b in parts) + hw_bias[None, :])
-        rq = requant_params(acc, s_a, s_w, act_g, req_rng, zqs[g])
+        rq = one[4] if one else requant_params(acc, s_a, s_w, act_g, req_rng, zqs[g])
         complete = len(ks) == passes  # always, since num_sets is a whole number of groups
         for i, k in enumerate(ks):
             last = complete and i == len(ks) - 1
@@ -870,7 +899,7 @@ def _generate_vectors_packed(cfg: dict) -> None:
     assert len(acts) == PACK_ENTRIES and acts[0] == act_type, (cfg["name"], "pack_acts[0] must be the test's act")
     assert (cfg.get("pool_h"), cfg.get("pool_w"), cfg.get("padding")) == (1, 1, 0), (cfg["name"], "packed sets need a 1x1 pool")
     seed = cfg.get("seed", 42) + int(os.environ.get("SIENNA_SEED", "0"))
-    credits = cfg.get("credits", SETS_IN_FLIGHT)
+    credits = _credits(cfg, fmt)
     num_sets = cfg.get("num_sets", credits + 2)
     drop_seed = 0x2ACE0000 + seed
     use_bias = bool(cfg.get("bias", False))
@@ -987,8 +1016,8 @@ def generate_vectors(cfg: dict) -> None:
     mixed = cfg.get("mixed_acts", [])  # set k uses mixed[k % len], set 0 must match act
     assert not mixed or mixed[0] == act_type, (test_name, "mixed_acts[0] must be the test's act")
     # Enough sets to use every credit, so the credit-overrun pass is reachable; whole accumulate groups only.
-    credits = cfg.get("credits", SETS_IN_FLIGHT)  # a test may build the pipeline with fewer credits than the default
-    num_sets = cfg.get("num_sets", len(mixed) or -(-(credits + 2) // passes) * passes)
+    credits = _credits(cfg, cfg.get("fmt_name", "fp32"))  # a test may build the pipeline with fewer credits than the default
+    num_sets = _num_sets(cfg, credits, passes, mixed)
     if num_sets % passes:  # TB_sienna (pipeline)'s drains wait for every sum to close, so a stream must end on a whole group
         raise ValueError(f"{cfg.get('name', 'manual_gen')}: {num_sets} sets is not a whole number of {passes}-pass accumulate groups")
     masks = []
@@ -1374,6 +1403,8 @@ def truth_test(N: int, fmt: str, lanes: int) -> dict:
         ratio = scales.get(str(k), {}).get("ratio") or [None] * N
         code = mr.code_scales(sw["mult"], sw["shift"])
         return np.array([code[c] if ratio[c] is None else ratio[c] for c in range(N)], dtype=np.float64)[cols]
+    sx = strict.Strict(fmt)  # exact mathematics at strict limits, beside every gate
+    geom = (ph, pw, pkg.get("STRIDE_ROWS", ph), pkg.get("STRIDE_COLS", pw), pad)
     alone = {"P0": 0, "B2B": 1}  # the single-set and back-to-back passes put set 0 and set 1 alone, from their own files
     fl = {k: _res_flags_of(k) for k in range(K)} if res_t else {}
     for tag, g in sorted(dump.items()):
@@ -1412,15 +1443,19 @@ def truth_test(N: int, fmt: str, lanes: int) -> dict:
             if fl[first]["bias"] if res_t else knobs["has_bias"] and first % P == 0:
                 bw = _tb_words(f"bias_{first}.mem")[:N]
                 bias = bw if fmt != "bf16" else truth.encode("fp32", truth.values("bf16", bw))  # the TB widens the row exactly
+            at = f"pass {tag} set {k}"
             add("matmul", truth.gate_matmul(fmt, passes, pre.reshape(N, N), bias))
+            s_t, s_lim = sx.mesh(at, passes, bias, pre)
             if fmt == "bf16":
                 add("narrow", truth.gate_narrow("bf16", pre, post))
+                sx.narrow(at, pre, post)
             cols = np.arange(N * N) % N
             ent = ce[cols]
             if hold:  # a hold set's requantized beats go to hold_mem: requantize gated on them; no activation, pooling or dropout
                 Rh = np.array(_full(g["R"].get(k, {}), N * N, f"pass {tag} set {k}'s hold beats"), dtype=np.int64)
                 zp, lo, hi = (np.array([sw["ents"][int(e)][x] for e in ent]) for x in ("zp", "amin", "amax"))
                 add("requant", truth.gate_requantize(pre, real_scales(k, sw, cols), zp, lo, hi, Rh))
+                sx.scale(at, pre, sw["mult"][cols], sw["shift"][cols], zp, lo, hi, Rh)
                 multipliers(k, sw)
                 held[k] = Rh
                 continue
@@ -1433,11 +1468,13 @@ def truth_test(N: int, fmt: str, lanes: int) -> dict:
                 aw = fl[k]["words"]
                 r1, r2 = scales.get(str(k), {}).get("add") or [float(np.ldexp(aw[m], -aw["shift"])) for m in ("m1", "m2")]
                 add("add", truth.gate_quantized_add(q1, q2, r1, aw["zp1"], r2, aw["zp2"], 1.0, aw["zpo"], aw["amin"], aw["amax"], y))
+                sx.add(at, q1, q2, aw, y)
             X = np.array(_full(g["X"].get(k, {}), N * N, f"pass {tag} set {k}'s activation inputs"), dtype=np.int64)
             Aw = np.array(_full(g["A"].get(k, {}), N * N, f"pass {tag} set {k}'s activation bank"), dtype=np.int64)
             if fmt == "int8":
                 zp, lo, hi = (np.array([sw["ents"][int(e)][x] for e in ent]) for x in ("zp", "amin", "amax"))
                 add("requant", truth.gate_requantize(pre, real_scales(k, sw, cols), zp, lo, hi, q2 if addk else X))
+                sx.scale(at, pre, sw["mult"][cols], sw["shift"][cols], zp, lo, hi, q2 if addk else X)
                 if addk:  # the lanes after an ADD: input zero point zp_o, the ADD's clamp, the drop value zp_o (P-3, D-5)
                     aw = fl[k]["words"]
                     sw["ents"] = {e: dict(w, zp=aw["zpo"], amin=aw["amin"], amax=aw["amax"]) for e, w in sw["ents"].items()}
@@ -1449,6 +1486,7 @@ def truth_test(N: int, fmt: str, lanes: int) -> dict:
             for e in sorted(set(ent.tolist())):
                 func = sw["ents"][e]["act"]
                 m = ent == e
+                sx.act(f"{at} entry {e}", func, X[m], Aw[m], _act_bound(func), q8.get(e))
                 if fmt == "int8":
                     if e not in q8:
                         raise RuntimeError(f"truth_scales.json has no scales for set {k} entry {e}")
@@ -1468,13 +1506,19 @@ def truth_test(N: int, fmt: str, lanes: int) -> dict:
             Pw = _full({win.get(lj, -1 - i): v for i, (lj, v) in enumerate(pk_.items())}, W, f"pass {tag} set {k}'s dropout inputs")
             Pv, keep = np.array([a for a, _ in Pw], dtype=np.int64), np.array([b for _, b in Pw], dtype=bool)
             add("maxpool", truth.gate_maxpool(fmt, Aw.reshape(N, N), Pv, ph, pw, pad))
+            sx.pool(at, Aw, Pv, geom)
+            if not addk:  # an add set's word also depends on its hold set: its stages are checked one by one
+                ew = [sw["ents"][int(e)] for e in ent]
+                sx.end(at, s_t, s_lim, [w["act"] for w in ew], _act_bound("tanh"), Pv, geom, *(() if fmt != "int8" else (
+                    [q8[int(e)] for e in ent], sw["mult"][cols] / 2.0 ** sw["shift"][cols], [(w["amin"], w["amax"]) for w in ew])))
             D = np.array(_full(g["D"].get(k, {}), W, f"pass {tag} set {k}'s outputs"), dtype=np.int64)
             zpw = np.array([_drop_value(sw["ents"][int(ce[w % N])]) for w in range(W)]) if fmt == "int8" else 0
             add("dropout", truth.gate_dropout(fmt, Pv, keep, D, p, bool(knobs["training_mode"]), zpw))
+            sx.drop(at, Pv, keep, D, bool(knobs["training_mode"]), zpw)
             model = dropout_keep(W, p, set_dropout_seed(knobs["dropout_seed"], k), lanes, ol, oj)
             if knobs["training_mode"] and (model != keep).any():
                 res.setdefault("_mask", []).append(int((model != keep).sum()))
-    return {k: (truth.merge(v) if not k.startswith("_") else v) for k, v in res.items()} | {"_npass": len(dump)}
+    return {k: (truth.merge(v) if not k.startswith("_") else v) for k, v in res.items()} | {"_npass": len(dump), "_strict": sx.report()}
 
 
 def truth_report(res: dict) -> tuple:
@@ -1549,6 +1593,8 @@ PIPELINE_TESTS = [
     {"name": "matmul_random_linear", "mode": "matmul", "matrix_type": "random", "act": "linear"},
     {"name": "matmul_relu_nopool", "mode": "matmul", "matrix_type": "random", "act": "relu",
      "pool_h": 1, "pool_w": 1, "padding": 0},
+    # A lane function with the identity pool, as every network layer runs one: the dispatcher behind the lanes.
+    {"name": "matmul_selu_nopool", "mode": "matmul", "matrix_type": "random", "act": "selu", "pool_h": 1, "pool_w": 1, "padding": 0},
     {"name": "matmul_mixed_act", "mode": "matmul", "matrix_type": "random", "act": "tanh",
      "mixed_acts": ["tanh", "relu", "selu", "linear", "sigmoid", "relu"]},
     {"name": "matmul_accum2_mixed_nopool", "mode": "matmul", "matrix_type": "random", "act": "relu",
@@ -1577,21 +1623,21 @@ PIPELINE_TESTS = [
      "bias": True, "a_range": (0.0, 1.0), "req_random": True, "accum_passes": 3, "formats": ("int8",)},
     {"name": "int8_input_zp_selu_train", "mode": "matmul", "matrix_type": "random", "act": "selu",
      "a_range": (-0.1, 1.0), "training": True, "formats": ("int8",)},
-    # int8 only: mixed activations in training, every set with its own zero point, clamps and multipliers; 24 sets reuse the 16 set ids.
+    # int8 only: mixed activations in training, every set with its own zero point, clamps and multipliers; enough sets to reuse the set ids.
     {"name": "int8_mixed_act_train", "mode": "matmul", "matrix_type": "random", "act": "sigmoid",
      "mixed_acts": ["sigmoid", "relu", "selu", "tanh", "linear", "selu"], "training": True, "req_random": True,
-     "zp_random": True, "num_sets": 24, "formats": ("int8",)},
+     "zp_random": True, "sets_past": "ids", "formats": ("int8",)},
     # int8 only: all-negative A drives whole columns to tanh's -128, so edge windows hold only -128 beside the -128 pad.
     {"name": "int8_pad_negative_tanh", "mode": "matmul", "matrix_type": "random", "act": "tanh", "a_range": (-1.0, -0.5),
      "scale": 2.5, "formats": ("int8",)},
     # int8 only: each ReLU or linear set drains its requantize beats into a GPNAE set's fill; every set has its own zp, clamps, multipliers.
     {"name": "int8_mixed_bypass_lane_nopool", "mode": "matmul", "matrix_type": "random", "act": "relu",
      "pool_h": 1, "pool_w": 1, "padding": 0, "mixed_acts": ["relu", "tanh", "linear", "selu"], "req_random": True,
-     "zp_random": True, "num_sets": 16, "formats": ("int8",)},
+     "zp_random": True, "sets_past": "credits", "formats": ("int8",)},
     # int8 only: the same with a partial set right behind each draining ReLU or linear set, which must wait out the drain.
     {"name": "int8_accum2_mixed_bypass_nopool", "mode": "matmul", "matrix_type": "random", "act": "relu", "accum_passes": 2,
      "pool_h": 1, "pool_w": 1, "padding": 0, "mixed_acts": ["relu", "relu", "tanh", "tanh", "linear", "linear", "selu", "selu"],
-     "req_random": True, "zp_random": True, "num_sets": 16, "formats": ("int8",)},
+     "req_random": True, "zp_random": True, "sets_past": "credits", "formats": ("int8",)},
     # sienna-packing: shifts 1, 0, b = 2, b = N / 4 per set, an 8-entry table of activations rotating over the blocks
     {"name": "packed_mixed_act_nopool", "mode": "matmul", "matrix_type": "random", "act": "tanh", "pool_h": 1, "pool_w": 1,
      "padding": 0, "packed": True, "pack_acts": ["tanh", "relu", "selu", "linear", "sigmoid", "tanh", "relu", "selu"]},
@@ -1613,7 +1659,7 @@ PIPELINE_TESTS = [
     {"name": "int8_residual_tanh", "mode": "matmul", "matrix_type": "random", "act": "tanh", "residual": True, "accum_passes": 2,
      "req_random": True, "zp_random": True, "formats": ("int8",)},
     {"name": "int8_residual_sigmoid_selu_nopool", "mode": "matmul", "matrix_type": "random", "act": "sigmoid", "residual": True,
-     "mixed_acts": ["sigmoid", "selu"], "pool_h": 1, "pool_w": 1, "padding": 0, "req_random": True, "zp_random": True, "num_sets": 16,
+     "mixed_acts": ["sigmoid", "selu"], "pool_h": 1, "pool_w": 1, "padding": 0, "req_random": True, "zp_random": True,
      "tight_acts": ("sigmoid",), "formats": ("int8",)},  # SELU's output calibrates on the clamped sums, so only sigmoid shows its clamp
     {"name": "int8_residual_train", "mode": "matmul", "matrix_type": "random", "act": "relu", "residual": True, "training": True,
      "req_random": True, "zp_random": True, "formats": ("int8",)},
@@ -1670,7 +1716,7 @@ def knob_references(files: list) -> list:
 def predicted_key(t: dict, N: int, T: int, lanes: int, fmt: str) -> str:
     """A test's build key from its configuration alone, to order the tests; the build decision reads the package the test wrote."""
     cfg = {"n": N, "tile_size": T, "lanes": lanes, "host_words": N, "fmt_name": fmt, **t}
-    items = _config_items(cfg, fmt, "relu", 1, cfg.get("credits", SETS_IN_FLIGHT), 1, [], False, 0)
+    items = _config_items(cfg, fmt, "relu", 1, _credits(cfg, fmt), 1, [], False, 0)
     return build_key("".join(f"localparam int {k} = {v};\n" for k, v, _ in items))
 
 
@@ -1990,6 +2036,12 @@ def run_regression(N: int, T: int, target_test: str = None, lanes: int = 32, hos
             print("      true-function gates (truth.py), every stage on its actual inputs:")
             for ln in tl:
                 print(f"      {ln.strip()}")
+            if "truth" in r:
+                sl, sbad = r["truth"]["_strict"]
+                print("      strict gates (strict.py), exact mathematics:")
+                for ln in sl:
+                    print(f"        {ln}")
+                tbad += [f"[FAIL] strict: {ln}" for ln in sbad]
             for ln in tbad:
                 print(f"      {err(ln)}")
             r["truth_ok"] = not tbad
@@ -2236,7 +2288,7 @@ def run_int8(a, sim, shapes) -> None:
     cases = [(name, m, k, n, "linear", {}) for name, m, k, n in shapes]
     cases += [(f"layer_{act}_bias", 64, 48, 40, act, {}) for act in ("tanh", "sigmoid", "selu")]
     # the lanes' tier field and load path (lane_cases): tier 1, the loaded swapped image after reset and between two runs, writes while busy
-    cases += [(t, 32, 48, 24, "tanh", dict(e, tol=tol)) for t, e, tol in lane_cases("int8", True)]
+    cases += [(t, 32, 48, 24, INT8_LANE_ACT.get(t, "tanh"), dict(e, tol=tol)) for t, e, tol in lane_cases("int8", True)]
     rows, bad, over, all_mism = [], 0, 0, 0
     for name, m, k, n, act, extra in cases:
         rng = np.random.RandomState(m * 7 + k * 13 + n)
@@ -2429,6 +2481,7 @@ def gemm_main(argv=None):
 
 
 LANE_CASES = {"lanes_tier1": 1, "lanes_loaded": 0, "lanes_between": 0, "lanes_refused": 0}  # the gemm points' tier and load runs and their tiers
+INT8_LANE_ACT = {"lanes_tier1": "selu"}  # int8: only SELU has a tier 1 design of its own (tanh and sigmoid run tier 0's); the other cases run tanh
 SET_LANE_CASES = ("lanes_tier1", "lanes_loaded", "lanes_refused")  # those the set contract runs (no between load there)
 
 
@@ -2870,6 +2923,8 @@ def run(name: str, num_sets: int, build_dir: str) -> str:
     cmd = ["make", "sim" if PERF_BUILT.get(build_dir) == key else mr.SIM_TARGET, "TRACE=0", "EXTRA_FLAGS=-DPERF", f"{'VCS' if mr.SIM == 'vcs' else 'VERILATOR'}_DIR={build_dir}",
            f"FMT={GEOM.get('fmt_name', 'fp32')}", f"N={GEOM['n']}", f"TILE={GEOM['tile_size']}", f"LANES={GEOM['lanes']}",
            f"COLLAPSE_K={mr.COLLAPSE_K}", "GEN_PKG=0"]  # the package generate_vectors just wrote
+    if mr.SIM == "vcs":  # make sim follows the Makefile's SIM, whose default is verilator
+        cmd.append("SIM=vcs")
     if mr.COLLAPSE_K == 0 and GEOM["n"] >= 64:  # past 2 GB of code: the large code model, as SiennaSpec.env gives the collapse-k 0 points
         cmd.append("LARGE_CODE=1")
     r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
@@ -3070,12 +3125,6 @@ MUL_LAT = ADD_LAT = None  # valid in to done out; perf_init() sets fp32's, perf_
 FMT = "fp32"  # the build's format; perf_main() sets it
 
 
-def lane_lat(f: str) -> dict:
-    """The gpnae lane's latencies in a format, from the package: the Horner step (LOOP), the input stage (ACT_IN), the post multiply and add."""
-    return {"LOOP": fmt_pkg.get(f, "HORNER_STEP_LATENCY"), "ACT_IN": fmt_pkg.get(f, "ACT_IN_LATENCY"), "ML": fmt_pkg.get(f, "LANE_MUL_LATENCY"),
-            "AL": fmt_pkg.get(f, "LANE_ADD_LATENCY"), "RQ": fmt_pkg.get(f, "REQUANT_LATENCY")}
-
-
 def pkg() -> dict:
     """The generated test_config_pkg's integer parameters: the geometry this run was built with."""
     raw = open(os.path.join(ROOT, "testbenches", "test_config_pkg.sv")).read()
@@ -3086,27 +3135,6 @@ def clog2(x: int) -> int:
     return max(0, (x - 1).bit_length())
 
 
-def lane_join(per_lane: int, loop: int, k: int = 32, fifo: int = 32) -> int:
-    """gpnae_pkg::lane_join (sienna_pipe's JOIN, sienna_top's LANE_JOIN): lane sets one barrel group runs, ceil((loop + 1) / n) capped at
-    k / n and fifo / n; 1 where a set fills a group."""
-    if per_lane <= 0 or per_lane >= k:
-        return 1
-    return max(1, min((loop + per_lane) // per_lane, k // per_lane, fifo // per_lane))
-
-
-def act_banks(n: int, lanes: int, host_words: int, rq_lat: int, loop: int = None) -> tuple:
-    """sienna_top's ACT_BANKS default and the cycles a bank is held: the larger of max(2, ceil(H / I)), H = 2 N^2/lanes + rq_lat + 5 (fill,
-    int8's requantize drain, pooling's copy, handshakes), I = max(N^2/host_words, N^2/lanes) + 3 (the fastest set interval), and
-    lane_join + 2 (the sets waiting to fill a barrel group, one being fed, one with pooling), 3 lane_join + 2 where sets join (groups of
-    lane_join sets, two in the overlapped lane, the third's queueing: no refill wait, C13); loop is the lane's Horner step latency (None:
-    the hold term alone)."""
-    per_lane = n * n // lanes
-    hold = 2 * per_lane + rq_lat + 5
-    interval = max(n * n // host_words, per_lane) + 3
-    j = 0 if loop is None else lane_join(per_lane, loop)
-    return max(2, -(-hold // interval), 0 if loop is None else (3 * j + 2 if j > 1 else j + 2)), hold
-
-
 def model(cfg: dict, collapse: bool = True, P: dict = None, words: int = None) -> dict:
     """Cycles each stage should take per set, from the RTL's structure; P and words (matrix_west_0's) default to the generated test's."""
     P = P or pkg()
@@ -3115,7 +3143,7 @@ def model(cfg: dict, collapse: bool = True, P: dict = None, words: int = None) -
     K = N if collapse else T  # depth each array multiplies
     U = min(K, ADD_LAT + 1)  # partial sums per PE pixel: the adder loop plus one (8 in fp32 and bf16, 2 in int8)
     RP = 1 if collapse else N // T  # depth slices summed per output tile
-    LAT = max(1, -(-clog2(T * T) // 6)) + ADD_LAT * clog2(RP * U + 1)  # reducer read to write: the arrays' read (one cycle per 64:1 select stage), the tree over the partials and the bias
+    LAT = max(1, -(-clog2(T * T) // 5)) + ADD_LAT * clog2(RP * U + 1)  # reducer read to write: the arrays' read (one cycle per 32:1 select stage), the tree over the partials and the bias
     words = len(open(os.path.join(mr.TB_DIR, "matrix_west_0.mem")).read().split()) if words is None else words
     rows = -(-words // P["HOST_WORDS"])
     m = dict(
@@ -3127,301 +3155,60 @@ def model(cfg: dict, collapse: bool = True, P: dict = None, words: int = None) -
         # final_o, the array's registered bank flag, the start decision, the reducers' registered start since round H), then T^2 reads and the tree.
         mesh_lat=(T + 2) + 2 + 2 * (T - 1) + (K - 1) + MUL_LAT + ADD_LAT + 4 + T * T + LAT,
         per_lane=per_lane, LAT=LAT)
-    m["act_banks"], m["bank_hold"] = act_banks(N, lanes, P["HOST_WORDS"], REQ_LAT if FMT == "int8" else 0, lane_lat(FMT)["LOOP"])
-    m["join"] = lane_join(N * N // lanes, lane_lat(FMT)["LOOP"])
+    m["act_banks"], m["bank_hold"] = act_banks(N, lanes, P["HOST_WORDS"], REQ_LAT if FMT == "int8" else 0, lane_lat(FMT)["LOOP"], FMT)
     m["mesh_lat"] += (cfg.get("accum_passes", 1) - 1) * m["host"]  # each further depth pass launches one host interval later (TB_sienna (pipeline) is host-bound)
     act = cfg.get("act")
     m["pool_dispatch"] = pool_dispatch(P)
     if cfg.get("packed"):  # each lane runs its own column's pack entry
-        m["act"] = packed_stage(P, collapse)
+        m["act"] = packed_stage(P)
     elif (cfg.get("residual") or cfg.get("residual_every")) and not cfg.get("mixed_acts"):  # the add set's stage
         # A lane set's beats reach the lanes qadd_lat() later through add_lanes; a ReLU or linear set leaves at byp_all_in, before add_lanes drains.
-        m["act"] = per_lane + 1 if act in ("relu", "linear") else lane_stage(act, P, collapse) + QADD_LAT
+        m["act"] = per_lane + 1 if act in ("relu", "linear") else lane_stage(P) + QADD_LAT
         m["hold"] = per_lane + 1  # a hold set passes the stage into hold_mem
     elif act in ("relu", "linear") and not cfg.get("mixed_acts") and cfg.get("accum_passes", 1) == 1:
         m["act"] = per_lane + 1  # from the first beat (TB g_eff): per_lane wide reads, g_done at byp_all_in, idle; FEED/LATCH precede or overlap the reads (per_lane >= 2)
     elif act in LANE_ACTS and not cfg.get("mixed_acts") and cfg.get("accum_passes", 1) == 1:
         m["act"] = per_lane + 1  # #3a-1: a lane set leaves the stage once fed, as a ReLU set does
-        m["lanes"], m["lane_group"] = lane_set_stage(act, P, collapse)
+        m["lanes"] = float(per_lane)  # the lanes' own share: an element a cycle
     return m
 
 
-def lane_params() -> tuple:
-    """gpnae's K and TAIL_CONTEXTS defaults, parsed from the RTL; fails if sienna_pipe overrides them."""
-    src = open(os.path.join(ROOT, "GPNAE", "src", "lane", "gpnae.sv")).read()
-    inst = re.search(r"\bgpnae #\((.*?)\) gpnae", open(os.path.join(ROOT, "src", "pipeline", "sienna_pipe.sv")).read(), re.S)
-    k, t = (re.search(rf"parameter int\s+{n}\s*=\s*(\d+)", src) for n in ("K", "TAIL_CONTEXTS"))
-    if not (k and t and inst) or re.search(r"\.(K|TAIL_CONTEXTS)\s*\(", inst.group(1)):
-        raise RuntimeError("regression.py --action perf: gpnae's K / TAIL_CONTEXTS not found, or sienna_pipe overrides them")
-    return int(k.group(1)), int(t.group(1))
-
-
-def lane_overlap() -> bool:
-    """The lane overlaps its groups (#3a-2: the two-bank barrel_mac, whose drain_o the lane's read-out follows)."""
-    return bool(re.search(r"\bdrain_o\b", open(os.path.join(ROOT, "GPNAE", "src", "mac", "barrel_mac.sv")).read()))
-
-
-GROUP_K = TAIL_CTX = None  # gpnae's K and TAIL_CONTEXTS; perf_init() parses them
-LANE_OVERLAP = False  # perf_init() sets it from the RTL
-
-
 def perf_init() -> None:
-    """Parses the RTL's unit latencies and lane parameters for the perf model; at perf's entry, not at import, so an unparsable RTL fails only perf."""
-    global UNIT_LAT, FX_LAT, REQ_LAT, QADD_LAT, MUL_LAT, ADD_LAT, GROUP_K, TAIL_CTX, LANE_OVERLAP
+    """Parses the RTL's unit latencies for the perf model; at perf's entry, not at import, so an unparsable RTL fails only perf."""
+    global UNIT_LAT, FX_LAT, REQ_LAT, QADD_LAT, MUL_LAT, ADD_LAT
     UNIT_LAT, FX_LAT, REQ_LAT, QADD_LAT = rtl_lat()
     MUL_LAT, ADD_LAT = UNIT_LAT["fp32"]
-    GROUP_K, TAIL_CTX = lane_params()
-    LANE_OVERLAP = lane_overlap()
 
 
-def lane_inputs(k: int, P: dict, collapse: bool) -> list:
-    """Set k's activation inputs from the bit-exact mesh model, row-major as the wide read hands them to the lanes."""
-    rd = lambda f: np.array([int(w, 16) for w in open(os.path.join(mr.TB_DIR, f)).read().split()], np.int64)
-    n, f = P["N"], fpu.FORMATS[FMT]
-    A, B = (rd(f"matrix_{s}_{k}.mem").reshape(n, n) for s in ("west", "north"))
-    C = mesh_model.matmul(f, [(A, B)], n, P["TILE_SIZE"], int(collapse), rd(f"bias_{k}.mem") if P["HAS_BIAS"] else None)
-    return mr.bits_float(np.asarray(C, np.int64), FMT).astype(np.float64).flatten().tolist()  # bf16: each fp32 sum rounded once, as the lanes see it
+def lane_cycles(n: int, s: int) -> int:
+    """Cycle of a lane's last result put, its set of n elements captured from s on: an element a cycle whatever the function, format or value, and
+    LANE_LAT cycles from an element's pop (two before its capture) to its put."""
+    return s + n - 1 + lane_latency(FMT) - 2
 
 
-def lane_kinds(xs: list, act: str) -> tuple:
-    """Each element's kind and Horner rounds at tier 0 (gpnae_model): float inputs as the format's words; int8 has no per-element data here,
-    so every element is taken as a polynomial one (the activation's tier-0 degree), the worst case."""
-    code = mr.activation_to_code(act)
-    if FMT == "int8":
-        m = gpnae_model.default_mem("int8")
-        d = {1: [gpnae_model.D_SELU], 2: [gpnae_model.D_SIGP, gpnae_model.D_SIGN], 3: [gpnae_model.D_TANH]}[code]
-        r = max(m.desc[0][i].deg for i in d) + 1
-        return [gpnae_model.K_MUL if code == 1 else gpnae_model.K_PASS] * len(xs), [r] * len(xs)
-    f = fpu.FORMATS[FMT]
-    w = np.asarray(np.float32(xs)).view(np.uint32).astype(np.int64) >> (23 - f.m)
-    k, r = gpnae_model.Lane(f).rounds(w, code, 0)
-    return [int(v) for v in k], [int(v) for v in r]
-
-
-def tail_ops(tier: int = 0) -> int:
-    """gpnae_tail's cycles for one element alone, start to T_DONE: each fp32 step is request, its register, issue, unit, update (latency + 3;
-    the request registered since 2026-11-26, Soham's +1 a tail operation); a multiply's result is read two registers later (mul_res_qq, beside
-    k's split), so + 5; T_SC's scale is a cycle. 206 at bf16 tier 0: the probe's tail_start -> tail_done 208 less start and done (2026-12-05)."""
-    ts = gpnae_model.default_mem("bf16").tail[tier]
-    cm, ca = fmt_pkg.get("fp32", "LANE_MUL_LATENCY") + 5, fmt_pkg.get("fp32", "LANE_ADD_LATENCY") + 3  # the tail's units are the lane kind (the mesh's fp32 multiply is MUL_LATENCY)
-    return cm + (ts.deg + 1) * (cm + ca) + 2 * ca + 1 + ts.newton * (cm + ca + cm) + cm  # k; Horner; D and y0 (and T_SC); Newton; E y
-
-
-def lane_cycles(xs: list, act: str, s: int, group: int = None) -> int:
-    """Cycle of a lane's last result put, its first capture at s: lane_cycles_overlap on the overlapped lane (#3a-2), else one group at a
-    time (lane_cycles_serial)."""
-    return (lane_cycles_overlap if LANE_OVERLAP else lane_cycles_serial)(xs, act, s, group)
-
-
-def group_ready(kd: list, act: str, b: int, L: dict) -> tuple:
-    """A group's post results: each element's ready cycle and its emit start, its back taking it at b (the one-group lane's mac_done).
-    bf16's tail elements are -1 here (lane_cycles_* place them)."""
-    K = gpnae_model
-    n = len(kd)
-    exp = any(k == K.K_EXP for k in kd)
-    e0 = b + n + 1 + ((L["AL"] + 2) + n if exp else 0)  # the emit, after the post issues (and fp32's second pass)
-    ready = []
-    for i, k in enumerate(kd):
-        iss = b + 1 + i
-        if FMT == "int8":
-            ready.append(iss + 1 + L["ML"] + L["RQ"] + 1 if act == "selu" else iss + 2)
-        elif k in (K.K_PASS, K.K_SAT):
-            ready.append(iss + 2)
-        elif k == K.K_REFL:
-            ready.append(iss + L["AL"] + 2)
-        elif k == K.K_EXP:
-            ready.append(b + n + L["AL"] + 3 + i + L["ML"] + 2)
-        elif k == K.K_TAIL:
-            ready.append(-1)
-        else:
-            ready.append(iss + L["ML"] + 2)
-    return ready, e0
-
-
-def lane_cycles_overlap(xs: list, act: str, s: int, group: int = None) -> int:
-    """The overlapped lane (gpnae #3a-2): a group's capture loads the MAC's free bank while the group before runs; the MAC runs a group once
-    the one before drains (barrel_mac: go = max(start, drain)), and drains it only with its read-out free; the back (post, emit) takes the
-    oldest group from its done; two groups hold the lane's buffer halves, so a capture starts only once the group two back has emitted.
-    Per group, with n words, R rounds and the input stage ACT_IN: start t0 = s + n + 2 + ACT_IN, drain at go + R max(n, LOOP + 1) + LOOP + 2,
-    done n + 1 after the drain, the next capture (s) a cycle after the front is let go."""
-    L = lane_lat(FMT)
-    kinds, rounds = lane_kinds(xs, act)
-    K = gpnae_model
-    G = group or GROUP_K
-    free, last = [-1] * TAIL_CTX, -1  # the tail is shared by the groups in flight
-    dr_prev, n_prev = None, 0  # the group before's drain and size
-    e_hist = []  # each group's last emit cycle
-    e = s
-    for gi, g in enumerate(range(0, len(xs), G)):
-        kd, rd = kinds[g:g + G], rounds[g:g + G]
-        n, R = len(kd), max(rd)
-        t0 = s + n + 2 + L["ACT_IN"]
-        go = t0 if dr_prev is None else max(t0, dr_prev)
-        dr = go + R * max(n, L["LOOP"] + 1) + L["LOOP"] + 2
-        if dr_prev is not None:
-            dr = max(dr, dr_prev + n_prev)  # the read-out of the group before is free (its last result this cycle)
-        d = dr + n + 1  # mac_done
-        b = d if not e_hist else max(d, e_hist[-1] + 1)  # the back is free the cycle after the last group's last emit
-        ready, e0 = group_ready(kd, act, b, L)
-        if FMT == "bf16":
-            for i, k in enumerate(kd):
-                if k == K.K_TAIL:
-                    c = free.index(min(free))
-                    t_s = max(s + 3 + i + L["ACT_IN"] + 1, last + 1, free[c])
-                    free[c], last, ready[i] = t_s + tail_ops() + 2, t_s, t_s + tail_ops() + 3
-        e = e0 - 1
-        for r in ready:
-            e = max(e + 1, r)
-        e_hist.append(e)
-        # The front's next start: past this start (and, held, its go), the MAC bank of the group before read out, the half of the group
-        # before emitted.
-        held = dr_prev is not None and t0 <= dr_prev
-        c = max(t0 + 1, (go + 1) if held else t0 + 1)
-        if dr_prev is not None:
-            c = max(c, dr_prev + n_prev + 1)
-        if len(e_hist) >= 2:
-            c = max(c, e_hist[-2] + 1)
-        s = c + 1
-        dr_prev, n_prev = dr, n
-    return e + 1
-
-
-def lane_cycles_serial(xs: list, act: str, s: int, group: int = None) -> int:
-    """Cycle of a lane's last result put, its first G_CAP at s: groups of group words (default GROUP_K) run capture (each into the input
-    stage), the MAC, the post issues and emit in turn; per group the MAC runs its highest element's rounds."""
-    L = lane_lat(FMT)
-    kinds, rounds = lane_kinds(xs, act)
-    K = gpnae_model
-    G = group or GROUP_K
-    for g in range(0, len(xs), G):
-        kd, rd = kinds[g:g + G], rounds[g:g + G]
-        n, R = len(kd), max(rounds[g:g + G])
-        t0 = s + n + 2 + L["ACT_IN"]  # the last capture's input-stage result loads with the start
-        d = t0 + R * max(n, L["LOOP"] + 1) + L["LOOP"] + 3 + n  # RUN rounds, DRAIN LOOP + 2, EMIT n: barrel_mac's done
-        exp = any(k == K.K_EXP for k in kd)
-        e0 = d + n + 1 + ((L["AL"] + 2) + n if exp else 0)  # G_EMIT, after the post issues (and fp32's second pass)
-        ready = []
-        for i, k in enumerate(kd):
-            iss = d + 1 + i
-            if FMT == "int8":
-                ready.append(iss + 1 + L["ML"] + L["RQ"] + 1 if act == "selu" else iss + 2)
-            elif k in (K.K_PASS, K.K_SAT):
-                ready.append(iss + 2)
-            elif k == K.K_REFL:
-                ready.append(iss + L["AL"] + 2)
-            elif k == K.K_EXP:
-                ready.append(d + n + L["AL"] + 3 + i + L["ML"] + 2)
-            elif k == K.K_TAIL:
-                ready.append(-1)  # set below
-            else:
-                ready.append(iss + L["ML"] + 2)
-        if FMT == "bf16":  # tail elements start as classified, one per cycle, on TAIL_CTX contexts; unit contention is not modelled
-            free, last = [-1] * TAIL_CTX, -1
-            for i, k in enumerate(kd):
-                if k == K.K_TAIL:
-                    c = free.index(min(free))
-                    t_s = max(s + 3 + i + L["ACT_IN"] + 1, last + 1, free[c])
-                    free[c], last, ready[i] = t_s + tail_ops() + 2, t_s, t_s + tail_ops() + 3
-        e = e0 - 1
-        for r in ready:
-            e = max(e + 1, r)
-        s = e + 2  # G_NEXT, then the next group's G_CAP
-    return e + 1
-
-
-def lane_stage(act: str, P: dict, collapse: bool = True) -> int:
-    """Activation stage cycles of a lane set (median over the streamed sets): FEED to the cycle after every lane is collected."""
-    per_lane, lanes = P["SRAM_DEPTH"] // P["NUM_LANES"], P["NUM_LANES"]
+def lane_stage(P: dict) -> int:
+    """Activation stage cycles of a lane set: FEED to the cycle after every lane is collected; the same for every function and value."""
+    per_lane = P["SRAM_DEPTH"] // P["NUM_LANES"]
     start = per_lane + 3 + (REQ_LAT if FMT == "int8" else 0)  # last_i: FEED, LATCH, the wide reads, the fill count, the requantize
-    if FMT == "int8":  # no per-element data here: every set costs the same (lane_kinds)
-        return lane_cycles([0.0] * per_lane, act, start + 1) + 2
-    out = []
-    for k in range(P["NUM_SETS"]):
-        xs = lane_inputs(k, P, collapse)
-        out.append(max(lane_cycles(xs[L * per_lane:(L + 1) * per_lane], act, start + 1) for L in range(lanes)) + 2)
-    return med(out)  # done_o, lane_collected, g_done, back in G_IDLE
+    return lane_cycles(per_lane, start + 1) + 2  # done_o, lane_collected, g_done, back in G_IDLE
 
 
 def pool_dispatch(P: dict) -> int:
-    """Pooling's dispatch cycles per set: every lane takes a window element per cycle."""
+    """Pooling's cycles per set, a word a lane a cycle: the most windows a lane emits, with the identity pool its elements. pool_stream folds the
+    windows ahead of this, a set or two back, so a pool whose windows need many rows can take longer (the bench: 18 cycles for 3x3 at N8)."""
     windows = ((P["IN_ROWS"] + 2 * P["PADDING"] - P["POOL_H"]) // P["STRIDE_ROWS"] + 1) * \
               ((P["IN_COLS"] + 2 * P["PADDING"] - P["POOL_W"]) // P["STRIDE_COLS"] + 1)
-    return -(-windows // P["NUM_LANES"]) * P["POOL_H"] * P["POOL_W"]
+    return -(-windows // P["NUM_LANES"])
 
 
-def lane_group_sets(P: dict) -> int:
-    """Lane sets one barrel group takes with the lanes backlogged (#3a-1, lane_link's set mode): JOIN (gpnae SET_MAX, C13), within the
-    ACT_BANKS - 2 that may queue (one bank pooling, one feeding) and the K / n that fit; 1 unless
-    every streamed set may join the one before (the same pack entries, so the same functions, int8 params and packing). bf16 N8: 6 sets
-    of 2 words a group, the probe's 12 words (2026-12-05)."""
-    n, knobs = P["SRAM_DEPTH"] // P["NUM_LANES"], _tb_knobs()
-    if n >= GROUP_K:
-        return 1
-    key = lambda w: (repr(w["ents"]), w["col_ent"].tolist(), w["sh"])
-    k0 = key(_set_words(0, knobs, P["N"], FMT))
-    if not all(key(_set_words(k, knobs, P["N"], FMT)) == k0 for k in range(1, P["NUM_SETS"])):
-        return 1
-    banks = act_banks(P["N"], P["NUM_LANES"], P["HOST_WORDS"], REQ_LAT if FMT == "int8" else 0, lane_lat(FMT)["LOOP"])[0]
-    return max(1, min(GROUP_K // n, banks - 2, lane_join(n, lane_lat(FMT)["LOOP"])))  # gpnae SET_MAX = JOIN (C13)
-
-
-def lane_set_stage(act: str, P: dict, collapse: bool = True) -> tuple:
-    """(cycles per set, sets per group): the lanes' own steady cost of a lane set when sets queue for them (#3a-1): each group of
-    lane_group_sets() sets costs its slowest lane (the lanes run a group in step: a set's bank frees only when every lane has its
-    results), then the lane's G_NEXT (2). The time the lanes then wait for the next group's sets (pooling freeing banks, the entry's
-    credits, the host and the mesh refilling) is not modelled: the report shows it as measured lanes less this. Probed 2026-12-05 at N8:
-    bf16 sigmoid groups of 6 sets, slowest lane 233 cycles (model 231), then 32 waiting for banks; fp32 9 sets, 199 (model 199), then
-    111 waiting for credits (the host held at 0 credits through the group)."""
-    n, lanes, S = P["SRAM_DEPTH"] // P["NUM_LANES"], P["NUM_LANES"], P["NUM_SETS"]
-    g = lane_group_sets(P)
-    words = g * n if n < GROUP_K else GROUP_K
-    gap = 2
-    if LANE_OVERLAP:  # groups overlap in the lane (#3a-2): a group's steady cost is the interval between groups, not its own span
-        G = 8  # groups in the run; the marginal cost of the last G - 1
-        if FMT == "int8":
-            xs = [0.0] * (G * g * n)
-            return round((lane_cycles(xs, act, 0, words) - lane_cycles(xs[:g * n], act, 0, words)) / ((G - 1) * g), 1), g
-        ins = [lane_inputs(k, P, collapse) for k in range(S)]
-        whole = (S // g) * g
-        if whole < 2 * g:
-            raise RuntimeError("lane_set_stage: fewer than two whole groups of sets")
-        col = lambda L, a, b: [x for k in range(a, b) for x in ins[k][L * n:(L + 1) * n]]
-        span = max(lane_cycles(col(L, 0, whole), act, 0, words) - lane_cycles(col(L, 0, g), act, 0, words) for L in range(lanes))
-        return round(span / (whole - g), 1), g
-    if FMT == "int8":  # data-free (lane_kinds): every group the same
-        return round((lane_cycles([0.0] * (g * n), act, 0, words) + gap) / g, 1), g
-    ins = [lane_inputs(k, P, collapse) for k in range(S)]
-    per = []
-    for c in range(0, S - g + 1, g):  # whole groups
-        per.append(max(lane_cycles([x for k in range(c, c + g) for x in ins[k][L * n:(L + 1) * n]], act, 0, words) for L in range(lanes)) + gap)
-    return round(statistics.mean(per) / g, 1), g
-
-
-LANE_TARGETS = (("fp32", "sigmoid", 8, 149), ("bf16", "sigmoid", 8, 229), ("int8", "selu", 32, 344), ("int8", "tanh", 32, 344))  # cycles per set at T = 2, measured with F1 to F3 (activation_perf_regression.log 4); the floats re-set 2026-11-23 for the 0.8 ns Horner loop (Soham: up to +2 loop cycles; fp32 lane multiply 8 -> 10, bf16 multiply 3 -> 4 and add 6 -> 7, the bf16 tail's multiply 8 -> 10): 135 -> 149, 175 -> 194; bf16 194 -> 210 on 2026-11-26 for the tail's registered requests (Soham: +1 cycle a tail operation); int8 + 5 for the pipelined input stage (ACT_IN_LATENCY 5) and the requantize (REQUANT_LATENCY 5); bf16 210 -> 229 on 2026-12-05: tail_ops now counts the multiply's two result registers and T_SC (the pre-#3a sweep measured 228 a set at N8 T2)
-
-
-def lane_target_cycles(fmt: str, act: str, n: int) -> int:
-    """The activation stage model's cycles per set of one target at tier 0: floats on one lane's elements as the N = 8 sets give them (fp32 none past -6, bf16 one on the tail), int8 data-free."""
-    per = n * n // 32
-    if fmt == "int8":
-        return lane_stage(act, {"SRAM_DEPTH": n * n, "NUM_LANES": 32})
-    xs = ([-2.0] if fmt == "bf16" else [-0.5]) + [0.5] * (per - 1)
-    return lane_cycles(xs, act, per + 3 + 1) + 2
-
-
-def packed_stage(P: dict, collapse: bool = True) -> int:
-    """Activation stage cycles of a packed set (median over the streamed sets): lane L runs column L % N's entry down its rows; ReLU and linear lanes do not bound it."""
-    N, per_lane, lanes = P["N"], P["SRAM_DEPTH"] // P["NUM_LANES"], P["NUM_LANES"]
-    start, knobs, out = per_lane + 3 + (REQ_LAT if FMT == "int8" else 0), _tb_knobs(), []
+def packed_stage(P: dict) -> int:
+    """Activation stage cycles of a packed set (median over the streamed sets): a lane set's if any lane runs a function, else the bypass path's."""
+    N, per_lane, lanes, knobs = P["N"], P["SRAM_DEPTH"] // P["NUM_LANES"], P["NUM_LANES"], _tb_knobs()
+    out = []
     for k in range(P["NUM_SETS"]):
         sw = _set_words(k, knobs, N, FMT)
         acts = [sw["ents"][int(sw["col_ent"][L % N])]["act"] for L in range(lanes)]
-        if not any(a in LANE_ACTS for a in acts):  # every lane ReLU or linear: the bypass path
-            out.append(per_lane + 1)
-            continue
-        xs = [0.0] * (N * N) if FMT == "int8" else lane_inputs(k, P, collapse)  # int8 has no tail path: data-free
-        col = lambda L: [xs[((L // N) * per_lane + i) * N + L % N] for i in range(per_lane)]  # sienna_top's elem() for a packed set
-        out.append(max(lane_cycles(col(L), a, start + 1) for L, a in enumerate(acts) if a in LANE_ACTS) + 2)
+        out.append(lane_stage(P) if any(a in LANE_ACTS for a in acts) else per_lane + 1)
     return med(out)
 
 
@@ -3488,15 +3275,13 @@ def one_config(name: str, args) -> tuple:
           f"  Steady state : {steady:.1f} cycles per set (mean of the last {len(a['steady'])} output intervals"
           + (f", each over its {cfg['accum_passes']} depth passes" if cfg.get("accum_passes", 1) > 1 else "")
           + f"); first-output latency {a['first_latency']} cycles",
-          *([f"  WARNING      : {sets} sets are {sets / mdl['lane_group']:.1f} lane groups of {mdl['lane_group']}: the steady state needs 4 or more "
-             f"(--sets {8 * mdl['lane_group']}); this one is optimistic"] if mdl.get("lane_group") and sets < 4 * mdl["lane_group"] else []),
           f"  Limit        : {lim} ({stage[lim]} cycles per set" + (f", {100 * stage[lim] / steady:.0f}% of the steady state)" if steady else ")"),
           f"  Design model : host {mdl['host']} (measured {stage['host']}), mesh interval {mdl['mesh']} (measured "
           f"{'- (starved)' if stage['mesh'] is None else stage['mesh']}), mesh latency {mdl['mesh_lat']} (measured {first['mesh']} on the first output"
           + (f", over its {P} depth passes" if P > 1 else "") + "), "
           + f"activation feed {mdl.get('act', '-')} (measured {stage['activation']})"
-          + (f", lanes compute {mdl['lanes']} ({mdl['lane_group']} sets a group; measured lanes {stage['lanes']}"
-             + (f", of which {stage['lanes'] - mdl['lanes']:.1f} waiting for the next group's sets: banks, credits, refill)"
+          + (f", lanes compute {mdl['lanes']} (measured lanes {stage['lanes']}"
+             + (f", of which {stage['lanes'] - mdl['lanes']:.1f} waiting for the next set: banks, credits, refill)"
                 if stage["lanes"] is not None and stage["lanes"] > mdl["lanes"] else ")")
              if mdl.get("lanes") is not None and stage.get("lanes") is not None else "")
           + f", pooling dispatch {mdl['pool_dispatch']} of the measured {stage['pooling']}"
@@ -3559,6 +3344,10 @@ def perf_main(argv=None) -> None:
     ap.add_argument("--build-dir", default=os.environ.get("PERF_BUILD_DIR", os.path.join(ROOT, "Verilator_perf")))
     ap.add_argument("--report", default=REPORT)
     ap.add_argument("--reparse", help="directory of saved traces (<config>_N<n>.log) to analyse instead of simulating")
+    ap.add_argument("--design-credits", action="store_true", help="build with sienna_top's own SETS_IN_FLIGHT default for the geometry and format, not the "
+                    "pipeline tests' fixed 15")
+    ap.add_argument("--one-scale", action="store_true", help="int8: every set shares one calibration, as a layer's sets do, so sets join in the lanes' groups "
+                    "(plain configs only); without it each set has its own and none join")
     ap.add_argument("--slices", action="store_true", help="the build has COLLAPSE_K=0 (depth slices); for the model only")
     ap.add_argument("--collapse-k", type=int, choices=(0, 1), default=1, help="the mesh's COLLAPSE_K perf builds and models (0: depth slices)")
     ap.add_argument("--merge", nargs="*", help="combine the .json parts of earlier runs into --report, in order")
@@ -3572,6 +3361,13 @@ def perf_main(argv=None) -> None:
     args.slices = args.slices or args.collapse_k == 0
     args.configs = perf_configs(args.configs, args.fmt_name, args.collapse_k)
     GEOM.update(n=args.n, tile_size=args.tile_size, lanes=args.lanes, fmt_name=args.fmt_name)
+    if args.one_scale:
+        if FMT != "int8":
+            ap.error("--one-scale is int8's: a float set has no scale")
+        GEOM["one_scale"] = True
+    if args.design_credits:
+        GEOM["credits"] = design_credits(args.n, args.lanes, FMT)
+        print(f"perf: SETS_IN_FLIGHT {GEOM['credits']} (the design's default)", flush=True)
     os.makedirs(os.path.dirname(os.path.abspath(args.report)), exist_ok=True)  # the .json part lands there first
     if args.merge:
         parts = [json.load(open(f)) for f in args.merge]
@@ -4648,7 +4444,7 @@ def _scratch_tb_dir():
 @selftest
 def test_residual_stimulus():
     """A residual test writes add_<k>.mem for every set: per group its partial and hold flags, then the add set; hold and partial sets expect no output."""
-    cfg = dict(next(t for t in PIPELINE_TESTS if t["name"] == "int8_residual_tanh"), n=8, lanes=32)
+    cfg = dict(next(t for t in PIPELINE_TESTS if t["name"] == "int8_residual_tanh"), n=8, lanes=32, credits=15)
     with _scratch_tb_dir() as d:
         with contextlib.redirect_stdout(io.StringIO()):
             _generate_vectors_int8(cfg)
@@ -4663,14 +4459,14 @@ def test_residual_stimulus():
         with contextlib.redirect_stdout(io.StringIO()):
             _generate_vectors_int8(dict(next(t for t in PIPELINE_TESTS if t["name"] == "int8_perchannel_random_linear_nopool"), n=8, lanes=32))
         assert "residual 0" in open(os.path.join(d, "test_knobs.mem")).read() and not os.path.exists(os.path.join(d, "add_0.mem"))
-    layouts = {}  # every residual test's group layout on the default credits (brief Step 3.1)
+    layouts = {}  # every residual test's group layout at 15 credits
     for t in [x for x in PIPELINE_TESTS if x.get("residual") or x.get("residual_every")]:
-        gs = _residual_layout(t, t.get("accum_passes", 1), t.get("mixed_acts", []), SETS_IN_FLIGHT, t["act"])
+        gs = _residual_layout(t, t.get("accum_passes", 1), t.get("mixed_acts", []), 15, t["act"])
         layouts[t["name"]] = (gs[-1][0] + gs[-1][1] + gs[-1][2], [a for _, _, r, a in gs if r], [a for _, _, r, a in gs if not r])
-    assert layouts["int8_residual_sigmoid_selu_nopool"] == (16, ["sigmoid", "selu"] * 4, []), layouts
+    assert layouts["int8_residual_sigmoid_selu_nopool"] == (18, ["sigmoid", "selu"] * 4 + ["sigmoid"], []), layouts
     assert layouts["int8_residual_accum2_mixed_nopool"] == (18, ["relu", "linear", "sigmoid", "tanh"], ["tanh", "selu", "relu"]), layouts
     assert layouts["int8_residual_one_pair"] == (2, ["relu"], []), layouts
-    assert all(n == 18 for k, (n, _, _) in layouts.items() if k not in ("int8_residual_sigmoid_selu_nopool", "int8_residual_one_pair")), layouts
+    assert all(n == 18 for k, (n, _, _) in layouts.items() if k != "int8_residual_one_pair"), layouts
 
 
 def _tb_hold_add_line(*v) -> str:
@@ -5005,7 +4801,7 @@ def test_regression_points():
     assert r.returncode == 0 and r.stdout.split()[-5:] == "py regression.py --action coef-fault --set-port 0".split()[-5:], r.stdout + r.stderr
     assert SPEC.verdict("coef-fault-sp1", "[FAIL] COEF IMAGE reset: lane 0 word 7 (load address 7) holds 1, the image has 0\nCOEF FAULT: CAUGHT (SET_PORT 1)\n", 0) == "PASS"
     assert SPEC.verdict("coef-fault-sp0", "COEF FAULT: SURVIVED (SET_PORT 0)\n", 1).startswith("FAIL")
-    assert [SPEC.parse(p)["lanes"] for p in ("fp32/N32_T8/pipeline", "fp32/N64_T8/pipeline", "fp32/N8_T2/model")] == [32, 128, 32]
+    assert [SPEC.parse(p)["lanes"] for p in ("fp32/N32_T8/pipeline", "fp32/N64_T8/pipeline", "fp32/N8_T2/model")] == [32, 128, 8]
     for bad in ("fp32/N8_T16/pipeline", "fp32/N16_T4/tflite", "fp16/N8_T2/pack", "fp32/N8_T2/selftest", "fp32/pipeline",
                 "fp32/N12_T4/pack", "fp32/N8_T2/mesh", "fp32/gpnae-verilator", "fp32/lib-fpu", "fp32/N32_T8/pipeline-ck0",
                 "fp32/N8_T2/pack-ck0", "fp32/N8_T2/tflite-ck0", "fp32/N32_T8/pipeline-ck0-b2b", "bf16/N64_T8/pipeline-ck0-b2b",
@@ -5034,17 +4830,17 @@ def test_point_commands():
     py, opts = sys.executable, type("O", (), {"model_dir": "/m"})()
     at = lambda f, n, t, l: [f"FMT={f}", f"PYTHON={py}", f"N={n}", f"TILE={t}", f"LANES={l}"]
     assert SPEC.argv("fp32/N64_T64/pipeline", opts) == ["make", "pipeline", *at("fp32", 64, 64, 128)]
-    assert SPEC.argv("bf16/N8_T4/model", opts) == ["make", "model", *at("bf16", 8, 4, 32), "MODEL_DIR=/m", "MODEL_COUNT=3"]
+    assert SPEC.argv("bf16/N8_T4/model", opts) == ["make", "model", *at("bf16", 8, 4, 8), "MODEL_DIR=/m", "MODEL_COUNT=3"]
     assert SPEC.argv("int8/N32_T8/gemm", opts) == ["make", "gemm", *at("int8", 32, 8, 32), "QUICK=1"]
-    assert SPEC.argv("int8/N8_T2/tflite", opts) == ["make", "tflite", *at("int8", 8, 2, 32)] and SPEC.argv("fp32/N16_T2/pack", opts)[1] == "pack"
+    assert SPEC.argv("int8/N8_T2/tflite", opts) == ["make", "tflite", *at("int8", 8, 2, 8)] and SPEC.argv("fp32/N16_T2/pack", opts)[1] == "pack"
     assert SPEC.argv("selftest", opts)[1:] == ["regression.py", "--action", "selftest"]
-    assert SPEC.argv("bf16/N16_T4/pipeline-ck0", opts) == ["make", "pipeline", *at("bf16", 16, 4, 32), "COLLAPSE_K=0"]
-    assert SPEC.argv("int8/N8_T2/pipeline-b2b", opts) == ["make", "pipeline", *at("int8", 8, 2, 32), "EXTRA_FLAGS=-DBACK_TO_BACK"]
-    assert SPEC.argv("fp32/N16_T8/pipeline-ck0-b2b", opts) == ["make", "pipeline", *at("fp32", 16, 8, 32), "COLLAPSE_K=0", "EXTRA_FLAGS=-DBACK_TO_BACK"]
-    assert SPEC.argv("int8/N8_T2/tflite-ck0", opts) == ["make", "tflite", *at("int8", 8, 2, 32), "COLLAPSE_K=0"]
+    assert SPEC.argv("bf16/N16_T4/pipeline-ck0", opts) == ["make", "pipeline", *at("bf16", 16, 4, 16), "COLLAPSE_K=0"]
+    assert SPEC.argv("int8/N8_T2/pipeline-b2b", opts) == ["make", "pipeline", *at("int8", 8, 2, 8), "EXTRA_FLAGS=-DBACK_TO_BACK"]
+    assert SPEC.argv("fp32/N16_T8/pipeline-ck0-b2b", opts) == ["make", "pipeline", *at("fp32", 16, 8, 16), "COLLAPSE_K=0", "EXTRA_FLAGS=-DBACK_TO_BACK"]
+    assert SPEC.argv("int8/N8_T2/tflite-ck0", opts) == ["make", "tflite", *at("int8", 8, 2, 8), "COLLAPSE_K=0"]
     assert SPEC.argv("bf16/N64_T8/model-ck0", opts) == ["make", "model", *at("bf16", 64, 8, 128), "MODEL_DIR=/m", "MODEL_COUNT=3", "COLLAPSE_K=0"]
-    assert SPEC.argv("fp32/N16_T4/gemm-ck0", opts) == ["make", "gemm", *at("fp32", 16, 4, 32), "QUICK=1", "COLLAPSE_K=0"]
-    assert SPEC.argv("int8/N8_T2/residual", opts) == ["make", "residual", *at("int8", 8, 2, 32)]
+    assert SPEC.argv("fp32/N16_T4/gemm-ck0", opts) == ["make", "gemm", *at("fp32", 16, 4, 16), "QUICK=1", "COLLAPSE_K=0"]
+    assert SPEC.argv("int8/N8_T2/residual", opts) == ["make", "residual", *at("int8", 8, 2, 8)]
     assert SPEC.env("int8/N8_T2/gemm-ck0", {}) == {"OPT_FAST": "-O0"} and SPEC.env("int8/N8_T2/tflite-ck0", {}) == {}
     old = mr.COLLAPSE_K
     try:
@@ -5187,7 +4983,7 @@ def test_residual_points():
     res = {p.rsplit("/", 1)[0] for p in pts if p.endswith("/residual")}
     assert res == nt and all(p.startswith("int8/") for p in pts if p.endswith("/residual")), (sorted(res), sorted(nt))
     py = sys.executable
-    assert SPEC.argv("int8/N16_T4/residual", None) == ["make", "residual", "FMT=int8", f"PYTHON={py}", "N=16", "TILE=4", "LANES=32"]
+    assert SPEC.argv("int8/N16_T4/residual", None) == ["make", "residual", "FMT=int8", f"PYTHON={py}", "N=16", "TILE=4", "LANES=16"]
     assert SPEC.argv("int8/N64_T8/residual", None)[-1] == "LANES=128"
     for bad in ("fp32/N8_T2/residual", "bf16/N16_T4/residual"):
         try:
@@ -6328,7 +6124,7 @@ def test_link_bytes():
 @perf_selftest
 def test_rtl_lat():
     assert pa.UNIT_LAT == {"fp32": (11, 8), "bf16": (5, 8), "int8": (4, 1)}  # fmt_pkg's MUL_LATENCY, ADD_LATENCY per define, through fmt_pkg.py (the floats' ADD 7 -> 8 at 749ace8)
-    assert (pa.FX_LAT, pa.REQ_LAT, pa.QADD_LAT, pa.GROUP_K, pa.TAIL_CTX) == (5, 11, 11, 32, 8)  # fixedPointMultiplyAdd, REQUANT_LATENCY, QUANT_ADD_LATENCY, gpnae's K, TAIL_CONTEXTS (9 / 10 before commonLib's intMulPipe STAGES 4 requantize and the adder's 11)
+    assert (pa.FX_LAT, pa.REQ_LAT, pa.QADD_LAT) == (5, 11, 11)  # fixedPointMultiplyAdd, REQUANT_LATENCY, QUANT_ADD_LATENCY, gpnae's K, TAIL_CONTEXTS (9 / 10 before commonLib's intMulPipe STAGES 4 requantize and the adder's 11)
 
 
 @perf_selftest
@@ -6348,78 +6144,30 @@ def test_perf_stage_limit():  # the limit is the largest steady-state own cost; 
     assert c["mesh"] is None and c["lanes"] == 10.5 and c["host"] == 11, c  # launches never wait on the host's start: starved
     a["launch"] = [20 + 30 * k for k in range(8)]
     assert pa.stage_costs(a)["mesh"] == 30  # the sets queue for the mesh: its interval counts
-    xs = [0.5] * 40
-    assert pa.lane_cycles(xs, "sigmoid", 7) == pa.lane_cycles(xs, "sigmoid", 7, pa.GROUP_K)  # the default group is K
 
 
 @perf_selftest
-def test_lane_overlap_model():  # #3a-2: one group costs what the serial lane did; groups in flight never cost more, and int8 SELU gains ~1.9x
-    xs = [-1.5 + 3.0 * ((i * 37) % 101) / 100.0 for i in range(1024)]
-    for act in ("selu", "tanh", "sigmoid"):
-        assert pa.lane_cycles_overlap(xs[:32], act, 7) == pa.lane_cycles_serial(xs[:32], act, 7)
-        for w in (33, 64, 100, 1024):
-            assert pa.lane_cycles_overlap(xs[:w], act, 7) <= pa.lane_cycles_serial(xs[:w], act, 7), (act, w)
-    if pa.FMT == "int8":
-        a, b = pa.lane_cycles_serial(xs, "selu", 0), pa.lane_cycles_overlap(xs, "selu", 0)
-        assert 1.8 < a / b < 2.16, (a, b)  # below the MAC-bound 2.16: a capture waits for the group two back to emit (two halves)
-
-
-@perf_selftest
-def test_act_banks():  # sienna_top's ACT_BANKS default over N 8-128 (32 lanes, a row per host write): 2 banks held int8 N 32 ReLU at 40.5 cycles per set
+def test_act_banks():  # sienna_top's ACT_BANKS default over N 8-128 (32 lanes, a row per host write); by hand from I = N + 3 at N 8-32, N^2/32 + 3 above
     assert [act_banks(n, 32, n, 0)[0] for n in (8, 16, 32, 64, 128)] == [2, 2, 2, 2, 2]  # the hold term alone: fill, copy and handshakes fit two intervals
     assert [act_banks(n, 32, n, pa.REQ_LAT)[0] for n in (8, 16, 32, 64, 128)] == [2, 2, 3, 3, 3]  # int8: the requantize drain adds a bank from N 32
     assert act_banks(32, 32, 32, pa.REQ_LAT)[1] == 80  # measured at 792fade: grant to pooling's release 80 cycles
-    loops = {f: fmt_pkg.get(f, "HORNER_STEP_LATENCY") for f in ("fp32", "bf16", "int8")}
-    assert [lane_join(n * n // 32, loops["fp32"]) for n in (8, 16, 32, 64)] == [9, 3, 1, 1]  # LOOP 17: a round of 18 slots
-    assert [lane_join(n * n // 32, loops["bf16"]) for n in (8, 16, 32, 64)] == [6, 2, 1, 1]  # LOOP 11
-    assert [lane_join(n * n // 32, loops["int8"]) for n in (8, 16, 32, 64)] == [4, 1, 1, 1]  # LOOP 6
-    banks = lambda f: [act_banks(n, 32, n, pa.REQ_LAT if f == "int8" else 0, loops[f])[0] for n in (8, 16, 32, 64, 128)]
-    assert (banks("fp32"), banks("bf16"), banks("int8")) == ([29, 11, 3, 3, 3], [20, 8, 3, 3, 3], [14, 3, 3, 3, 3])  # 3 JOIN + 2 where JOIN > 1, else JOIN + 2 (C13, 2026-12-18; 2 JOIN + 2 from 2026-12-05: [20, 8, 3...], [14, 6, 3...], [10, 3, 3...]; JOIN + 2 before)
+    assert [lane_latency(f) for f in ("int8", "bf16", "fp32")] == [48, 74, 142]  # gpnae_pkg::LANE_LAT, measured pop to put on TB_gpnae
+    banks = lambda f: [act_banks(n, 32, n, pa.REQ_LAT if f == "int8" else 0, 0, f)[0] for n in (8, 16, 32, 64, 128)]
+    assert (banks("fp32"), banks("bf16"), banks("int8")) == ([16, 11, 9, 6, 5], [10, 7, 7, 5, 5], [10, 7, 7, 5, 5])  # fp32 N 8: ceil((6 + 142 + 12) / 11) + 1; int8 N 8: ceil((6 + 11 + 11 + 48 + 13) / 11) + 1
+
+@perf_selftest
+def test_lane_stage():
+    P = lambda n, lanes: {"SRAM_DEPTH": n * n, "NUM_LANES": lanes}
+    with perf_fmt("int8"):  # PER_LANE + 3 + the requantize's 11, PER_LANE words, 48 cycles
+        assert [pa.lane_stage(P(n, 32)) for n in (8, 16)] == [66, 78]  # 16 + 1 + 1 + 46 + 2, 22 + 1 + 7 + 46 + 2
+    for f, lat in (("fp32", 142), ("bf16", 74), ("int8", 48)):  # a word a cycle and one latency
+        with perf_fmt(f):
+            assert pa.lane_cycles(8, 12) == 12 + 7 + lat - 2 and pa.lane_cycles(32, 36) == 36 + 31 + lat - 2
 
 
 @perf_selftest
-def test_lane_stage_int8():
-    with perf_fmt("int8"):  # no tail path, so the stage is data-free; F3's image, as its prototype measured at N = 8 and 16 (activation_perf_regression.log 4),
-        stage = lambda act, n: pa.lane_stage(act, {"SRAM_DEPTH": n * n, "NUM_LANES": 32})  # plus the three stages of the pipelined input stage (ACT_IN_LATENCY 5) and the requantize's fifth (REQUANT_LATENCY 5)
-        assert stage("selu", 16) == 117 and stage("tanh", 16) == 109 and stage("sigmoid", 16) == 109  # REQUANT_LATENCY 9 -> 11: +2 a requantize, SELU's two (113 / 107 / 107 before); rounds D-F (2026-11-15): the input stage +2, the Horner step +1, the requantize +1; confirmed by the perf rows below
-        assert stage("selu", 8) == 89 and stage("tanh", 8) == 75 and stage("sigmoid", 8) == 75  # REQUANT_LATENCY 9 -> 11 (85 / 73 / 73 before); round H (2026-11-16): the Horner step +1, the requantize +2
-
-
-@perf_selftest
-def test_lane_cycle_targets():
-    """The lanes' tier-0 image meets each target of LANE_TARGETS in the activation stage model."""
-    for fmt, act, n, want in LANE_TARGETS:
-        with perf_fmt(fmt):
-            got = pa.lane_target_cycles(fmt, act, n)
-        assert got <= want, f"{fmt} {act} N = {n}: the model gives {got} cycles per set, the target is {want} or fewer"
-
-
-@perf_selftest
-def test_lane_group_float():
-    with perf_fmt("fp32"):  # one group from its first G_CAP at s; the stage model built on it is 2 above rs3_b2_perf_fp32_n8 on every config, as Batch A's
-        assert pa.lane_cycles([0.0] * 8, "selu", 12) == 102 and pa.lane_cycles([0.0] * 2, "tanh", 6) == 78  # 94 / 70 before the lane multiply 8 -> 10 (2026-11-23); rounds D-G (2026-11-15): the input stage +1, fp32Adder 5 -> 7
-        assert pa.lane_cycles([-3.0] * 8, "sigmoid", 12) == 171 and pa.lane_cycles([0.0] * 32, "tanh", 36) == 232  # 157 / 261 before the lane multiply 8 -> 10 and K 16 -> 32 (2026-11-23; K alone gives 228); round H: the fp32 input stage +1 (the exp split's second register)  # sigmoid: F2's 5 rounds
-    with perf_fmt("bf16"):  # the same against rs3_b2_perf_bf16_n8; -3.0 runs on the fp32 tail
-        assert pa.lane_cycles([0.0] * 8, "selu", 12) == 79 and pa.lane_cycles([0.0] * 32, "tanh", 36) == 219  # 74 / 237 before the multiply 3 -> 4, add 6 -> 7 and K 16 -> 32 (2026-11-23; K alone gives 216); rounds D-F: the input stage +1, the Horner add +1 a round
-        assert pa.lane_cycles([-3.0] * 8, "sigmoid", 12) == 239 and pa.lane_cycles([-3.0] + [0.5] * 7, "sigmoid", 12) == 239  # 220 before tail_ops counted the multiply's result registers and T_SC (2026-12-05), 204 before the tail's registered requests (2026-11-26), 185 before the bf16 loop +2 and the tail multiply 8 -> 10 (2026-11-23); F1's 34-cycle shorter tail, on fp32Adder's 7 stages
-
-
-@perf_selftest
-def test_lane_kinds():
-    K = gpnae_model
-    with perf_fmt("fp32"):  # tier 0: below -6 the negative sigmoid is 2^-n P(f) on the MAC (no tail in fp32), above 0 P itself
-        k, r = pa.lane_kinds([-8.0, -3.0, 0.5, 5.0], "sigmoid")
-        assert k == [K.K_EXP, K.K_REFL, K.K_PASS, K.K_PASS] and r == [5, 5, 5, 5], (k, r)  # F2's pieces are degree 4, as the 2^-n P(f) set
-    with perf_fmt("bf16"):  # tier 0: below -1.5 the negative sigmoid goes to the fp32 tail
-        k, r = pa.lane_kinds([-3.0, -1.0, 0.5, 5.0], "sigmoid")
-        assert k == [K.K_TAIL, K.K_PASS, K.K_PASS, K.K_PASS] and r == [1, 4, 5, 5], (k, r)
-
-
-@perf_selftest
-def test_tail_ops_bf16():
-    with perf_fmt("bf16"):  # fp32 units, multiply 10 + 3 and add 7 + 3 per step: k, Horner (deg + 1 rounds), D and y0, Newton (mul, add, mul), E y
-        assert [pa.tail_ops(t) for t in range(3)] == [15 + 3 * 25 + 21 + 2 * 40 + 15, 15 + 3 * 25 + 21 + 40 + 15, 15 + 3 * 25 + 21 + 15] == [206, 166, 126]  # F1: tier 0 degree 2; fp32Adder 7 stages since round G; [153, 124, 95] before the tail multiply 8 -> 10 (2026-11-23), [171, 138, 105] before its registered requests (+1 a step, 2026-11-26); [187, 151, 115] before the multiply's two result registers (mul_res_qq, + 2 a multiply) and T_SC's cycle were counted (2026-12-05: the probe's tail_start -> tail_done 208 = 206 + start and done)
-
+def test_no_float_tail():
+    assert [fmt_pkg.get(f, "HAS_FLOAT_TAIL") for f in ("fp32", "bf16", "int8")] == [0, 0, 0]  # the lanes have no tail unit: the image's tail fields are unused
 
 # ── tool: the int8 layer references (was test_tflite_ref.py) ──
 
@@ -7073,8 +6821,8 @@ def compared_lines(text: str) -> list:
 
 
 def reg_lanes(n: int) -> int:
-    """Activation lanes of a point, as the sweeps build them: 32 up to N = 32, 128 at N = 64."""
-    return 128 if n >= 64 else 32
+    """Activation lanes of a point, the synthesized chips' count: N up to N = 32, 128 at N = 64 (a lane serves at most 32 elements of a set)."""
+    return n if n <= 32 else 128
 
 
 class SiennaSpec(regress.Spec):
@@ -7275,11 +7023,11 @@ def idle_fault_main(argv) -> None:
 
 
 def coef_fault_main(argv) -> None:
-    """One word of a lane's coefficient image off (TB_sienna (layer) FAULT 5: a +coef write driven with a bit flipped after packing, SET_PORT 0; TB_sienna (pipeline) FAULT 9: the reset image's word 7 flipped, SET_PORT 1): COEF FAULT: CAUGHT when the check names that word."""
+    """One word of a lane's coefficient image off (TB_sienna (layer) FAULT 5: a +coef write driven with a bit flipped after packing, SET_PORT 0; TB_sienna (pipeline) FAULT 9: the reset image's word 5 flipped, SET_PORT 1): COEF FAULT: CAUGHT when the check names that word."""
     ap = argparse.ArgumentParser(prog="regression.py --action coef-fault")
     ap.add_argument("--set-port", type=int, choices=(0, 1), required=True)
     a = ap.parse_args(argv)
-    fault, word = (5, 5) if a.set_port == 0 else (9, 7)
+    fault, word = (5 if a.set_port == 0 else 9), 5  # word 5 has a bank in every format
     os.environ["EXTRA_FLAGS"] = f"-GFAULT={fault}"
     if a.set_port == 0:  # one tanh layer with the swapped image loaded after reset, on the layer contract
         work = os.path.join(RESULTS_DIR, "coef_fault")

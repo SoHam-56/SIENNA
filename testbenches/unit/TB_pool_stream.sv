@@ -1,8 +1,9 @@
 `timescale 1ns / 100ps
 
-// pool_stream's unit bench (C14b): each lane's bank holds its block of VEC_DIR/img.mem (synchronous read, as the act banks), the outputs
-// see random back-pressure (READY_PCT), and every lane's windows must equal VEC_DIR/exp.mem in order (pool_stream_vectors.py). SETS sets
-// run back to back on the same image. Prints PASS or FAIL and the cycles per set.
+// pool_stream's unit bench (C14b; two sets overlapped since 2026-12-27). SETS sets, each with its own image, go through as sienna_pipe drives
+// them: a set starts once the last one's bank is read (rd_busy_o low), its bank is taken away then (reads after that give X), and it is
+// emitted once the set before is out. START_PCT and EMIT_PCT hold a start or an emission back at random and READY_PCT each lane's output.
+// Every lane's windows must equal VEC_DIR/exp.mem in order (pool_stream_vectors.py). Prints PASS or FAIL and the cycles between the sets.
 module TB_pool_stream #(
     parameter int N           = 8,
     parameter int NUM_LANES   = 8,
@@ -13,9 +14,11 @@ module TB_pool_stream #(
     parameter int STRIDE_COLS = 2,
     parameter int PADDING     = 0,
     parameter int READY_PCT   = 70,
-    parameter int SETS        = 2,
+    parameter int START_PCT   = 100,
+    parameter int EMIT_PCT    = 100,
+    parameter int SETS        = 6,
     parameter int SEED        = 1,
-    parameter int MAXCYC      = 20000
+    parameter int MAXCYC      = 4000  // the most cycles between two sets' ends
 );
   localparam int DW  = fmt_pkg::DATA_WIDTH;
   localparam int PER = N * N / NUM_LANES;
@@ -26,19 +29,20 @@ module TB_pool_stream #(
   logic clk = 1'b0, rstn = 1'b0;
   always #5 clk = ~clk;
 
-  logic start, idle, done;
-  logic [NUM_LANES-1:0]          rd_en, out_v, out_rdy;
+  logic start, ready, rd_busy, emit, avail, done;
+  logic [NUM_LANES-1:0]          rd_en, rd_on, out_v, out_rdy;
   logic [NUM_LANES-1:0][LAW-1:0] rd_idx;
   logic [NUM_LANES-1:0][DW-1:0]  rd_data, out_d;
   logic [NUM_LANES-1:0][31:0]    win_cnt;
 
   pool_stream #(.N(N), .NUM_LANES(NUM_LANES), .IN_ROWS(IN_ROWS), .IN_COLS(IN_COLS), .POOL_H(POOL_H), .POOL_W(POOL_W),
                 .STRIDE_ROWS(STRIDE_ROWS), .STRIDE_COLS(STRIDE_COLS), .PADDING(PADDING)) dut (
-      .clk_i(clk), .rstn_i(rstn), .start_i(start), .idle_o(idle), .done_o(done), .rd_en_o(rd_en), .rd_idx_o(rd_idx), .rd_data_i(rd_data),
-      .out_valid_o(out_v), .out_data_o(out_d), .out_ready_i(out_rdy), .win_cnt_o(win_cnt));
+      .clk_i(clk), .rstn_i(rstn), .start_i(start), .ready_o(ready), .rd_busy_o(rd_busy), .emit_i(emit), .avail_o(avail), .done_o(done),
+      .rd_en_o(rd_en), .rd_on_o(rd_on), .rd_idx_o(rd_idx), .rd_data_i(rd_data), .out_valid_o(out_v), .out_data_o(out_d), .out_ready_i(out_rdy),
+      .win_cnt_o(win_cnt));
 
-  logic [DW-1:0] img[N*N];
-  logic [DW-1:0] exp_w[W];
+  logic [DW-1:0] img[SETS*N*N];
+  logic [DW-1:0] exp_w[SETS*W];
   logic [31:0]   cnt[NUM_LANES];
   int            base[NUM_LANES];
   initial begin
@@ -51,83 +55,76 @@ module TB_pool_stream #(
     for (int k = 1; k < NUM_LANES; k++) base[k] = base[k-1] + int'(cnt[k-1]);
   end
 
-  // The banks: lane k's word rd_idx a cycle after rd_en, held otherwise.
-  always_ff @(posedge clk)
-    for (int k = 0; k < NUM_LANES; k++) if (rd_en[k]) rd_data[k] <= img[k * PER + int'(rd_idx[k])];
-
-  // Random back-pressure.
+  // The stage's reading half: a bank held (rd_hold) from its start until every lane has read it, the next set's from the cycle after.
   int unsigned rs = SEED;
-  always @(posedge clk) begin
-    for (int k = 0; k < NUM_LANES; k++) begin
-      rs = rs * 1103515245 + 12345;
-      out_rdy[k] <= ((rs >> 16) % 100) < READY_PCT;
-    end
-  end
-
+  function automatic bit chance(input int pct);
+    rs = rs * 1103515245 + 12345;
+    return int'((rs >> 16) % 100) < pct;
+  endfunction
+  int rd_set, em_set, bad, cyc, last_done;
   int got[NUM_LANES];
-  int bad = 0;
-  always_ff @(posedge clk)
-    if (rstn)
+  bit rd_hold;
+  always @(posedge clk)
+    if (!rstn) begin
+      rd_set    <= 0;
+      rd_hold   <= 1'b0;
+      em_set    <= 0;
+      cyc       <= 0;
+      last_done <= 0;
+      bad       <= 0;
+      for (int k = 0; k < NUM_LANES; k++) got[k] <= 0;
+    end else begin
+      automatic int b = bad;
+      cyc <= cyc + 1;
+      for (int k = 0; k < NUM_LANES; k++) if (rd_on[k]) rd_data[k] <= rd_hold ? img[rd_set*N*N+k*PER+int'(rd_idx[k])] : 'x;
+      if (start) rd_hold <= 1'b1;
+      else if (rd_hold && !rd_busy) begin
+        rd_hold <= 1'b0;
+        rd_set  <= rd_set + 1;
+      end
       for (int k = 0; k < NUM_LANES; k++)
         if (out_v[k] && out_rdy[k]) begin
-          if (got[k] >= int'(cnt[k])) begin
-            if (bad < 20) $display("[FAIL] lane %0d emitted more than its %0d windows", k, cnt[k]);
-            bad++;
-          end else if (out_d[k] !== exp_w[base[k] + got[k]]) begin
-            if (bad < 20) $display("[FAIL] lane %0d window %0d: %h, expected %h", k, got[k], out_d[k], exp_w[base[k] + got[k]]);
-            bad++;
+          if (got[k] >= int'(cnt[k]) || em_set >= SETS) begin
+            if (b < 20) $display("[FAIL] set %0d lane %0d emitted more than its %0d windows", em_set, k, cnt[k]);
+            b++;
+          end else if (out_d[k] !== exp_w[em_set*W+base[k]+got[k]]) begin
+            if (b < 20) $display("[FAIL] set %0d lane %0d window %0d: %h, expected %h", em_set, k, got[k], out_d[k], exp_w[em_set*W+base[k]+got[k]]);
+            b++;
           end
-          got[k]++;
+          got[k] <= got[k] + 1;
         end
-
-`ifdef PS_TRACE
-  always @(negedge clk)
-    if (rstn && dut.busy && $time < 3000)
-      $display("%0t L0 ev%b c%0d x%h | hfv%b oc%0d head%b tail%b val%h | sact%b tag%0d val%h | pqv%b room%0d", $time,
-               dut.LANE[0].e_v, dut.LANE[0].e_c, dut.LANE[0].x, dut.LANE[0].hf_v, dut.LANE[0].hf_oc[0], dut.LANE[0].hf_head,
-               dut.LANE[0].hf_tail, dut.LANE[0].hf_val[0], dut.LANE[0].s_act[0], dut.LANE[0].s_tag[0], dut.LANE[0].s_val[0],
-               dut.LANE[0].G_ROW.pq_v, dut.LANE[0].G_ROW.pq_room);
-`endif
+      if (done) begin
+        for (int k = 0; k < NUM_LANES; k++) begin
+          if (got[k] + int'(out_v[k] && out_rdy[k]) != int'(cnt[k])) begin
+            if (b < 20) $display("[FAIL] set %0d lane %0d: %0d windows out of %0d", em_set, k, got[k] + int'(out_v[k] && out_rdy[k]), cnt[k]);
+            b++;
+          end
+          got[k] <= 0;
+        end
+        $display("set %0d: done at cycle %0d, %0d after the last", em_set, cyc, cyc - last_done);
+        last_done <= cyc;
+        em_set    <= em_set + 1;
+      end
+      bad <= b;
+    end
+  always @(negedge clk) begin
+    start   <= rstn && ready && !rd_hold && rd_set < SETS && chance(START_PCT);
+    emit    <= rstn && avail && chance(EMIT_PCT);
+    for (int k = 0; k < NUM_LANES; k++) out_rdy[k] <= chance(READY_PCT);
+  end
 
   initial begin
-    time t0;
-    int cyc;
-    start = 1'b0;
-    for (int k = 0; k < NUM_LANES; k++) got[k] = 0;
     repeat (3) @(posedge clk);
-    rstn = 1'b1;
-    for (int s = 0; s < SETS; s++) begin
-      @(negedge clk);
-      for (int k = 0; k < NUM_LANES; k++) got[k] = 0;
-      while (!idle) @(negedge clk);
-      start = 1'b1;
-      t0 = $time;
-      @(negedge clk);
-      start = 1'b0;
-      cyc = 0;
-      while (!done && cyc < MAXCYC) begin
-        @(negedge clk);
-        cyc++;
-      end
-      @(negedge clk);
-      if (!done && cyc >= MAXCYC) begin
-        $display("[FAIL] set %0d: no done after %0d cycles", s, cyc);
-        bad++;
-      end
-      for (int k = 0; k < NUM_LANES; k++)
-        if (win_cnt[k] != cnt[k]) begin
-          if (bad < 20) $display("[FAIL] lane %0d: win_cnt_o %0d, expected %0d", k, win_cnt[k], cnt[k]);
-          bad++;
-        end
-      for (int k = 0; k < NUM_LANES; k++)
-        if (got[k] != int'(cnt[k])) begin
-          if (bad < 20) $display("[FAIL] set %0d lane %0d: %0d windows out of %0d", s, k, got[k], cnt[k]);
-          bad++;
-        end
-      $display("set %0d: %0d cycles (start to done)", s, cyc + 1);
-    end
-    if (bad == 0) $display("POOL_STREAM PASS: %0d windows x %0d sets", W, SETS);
-    else $display("POOL_STREAM FAIL: %0d errors", bad);
+    #1 rstn = 1'b1;
+    while (em_set < SETS && cyc - last_done < MAXCYC) @(posedge clk);
+    if (em_set < SETS) $display("[FAIL] set %0d: no done in %0d cycles", em_set, MAXCYC);
+    repeat (20) @(posedge clk);
+    for (int k = 0; k < NUM_LANES; k++) if (win_cnt[k] != cnt[k]) $display("[FAIL] lane %0d: win_cnt_o %0d, expected %0d", k, win_cnt[k], cnt[k]);
+    if (bad == 0 && em_set == SETS && win_cnt === win_exp()) $display("POOL_STREAM PASS: %0d windows x %0d sets", W, SETS);
+    else $display("POOL_STREAM FAIL: %0d errors, %0d of %0d sets out", bad, em_set, SETS);
     $finish;
   end
+  function automatic logic [NUM_LANES-1:0][31:0] win_exp();
+    for (int k = 0; k < NUM_LANES; k++) win_exp[k] = cnt[k];
+  endfunction
 endmodule

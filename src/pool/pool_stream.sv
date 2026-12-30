@@ -29,16 +29,19 @@ module pool_stream #(
     parameter int STRIDE_COLS = 2,
     parameter int PADDING     = 0,
     parameter int DATA_WIDTH  = fmt_pkg::DATA_WIDTH,
-    parameter int QD          = 8,  // each internal queue's entries
     parameter int PER         = N * N / NUM_LANES,
     parameter int LAW         = (PER > 1) ? $clog2(PER) : 1
 ) (
     input  logic                                 clk_i,
     input  logic                                 rstn_i,
-    input  logic                                 start_i,   // the set's banks are full: every lane starts (taken while idle_o)
-    output logic                                 idle_o,
-    output logic                                 done_o,    // a cycle: the set's every window is out
+    input  logic                                 start_i,   // the next set's banks are full: every lane starts reading (while ready_o)
+    output logic                                 ready_o,   // no lane reads and a set may enter: two are in here at most
+    output logic                                 rd_busy_o, // a lane still reads the last started set's bank; low, the bank is free
+    input  logic                                 emit_i,    // the oldest set not emitted yet may leave, from the second cycle on (while avail_o)
+    output logic                                 avail_o,   // a started set waits for its emit_i, and none is being emitted
+    output logic                                 done_o,    // a cycle: the emitted set's every window is out
     output logic [NUM_LANES-1:0]                 rd_en_o,   // lane k reads its bank at rd_idx_o[k]; the word is on rd_data_i a cycle on
+    output logic [NUM_LANES-1:0]                 rd_on_o,   // rd_en_o without the stall, a register: a memory may read on it (a stalled lane's word is read again)
     output logic [NUM_LANES-1:0][LAW-1:0]        rd_idx_o,
     input  logic [NUM_LANES-1:0][DATA_WIDTH-1:0] rd_data_i,
     output logic [NUM_LANES-1:0]                 out_valid_o,
@@ -60,6 +63,8 @@ module pool_stream #(
   localparam int OCW = (OC > 1) ? $clog2(OC) : 1;
   localparam int MAXM = (OR * OC < 4 * PER * NV * NA) ? OR * OC : 4 * PER * NV * NA;  // windows a lane can own, at most (bounded below)
   localparam int MW = (MAXM > 1) ? $clog2(MAXM) : 1;
+  localparam int QMIN = (NA > NV) ? 4 * NA : 4 * NV;  // each queue's entries: the reader and the completions wait for room for two elements'
+  localparam int QD = (QMIN > 8) ? QMIN : 8;          // spans (2 NA, 2 NV), so half of it holds entries without a stall; 8 hung at NA = 5
 
   if (IN_ROWS * IN_COLS != N * N || (N * N) % NUM_LANES != 0 || (ROWL ? IN_COLS % PER : PER % IN_COLS) != 0) begin : G_BAD_SHAPE
     $fatal(1, "pool_stream: the image %0d x %0d must be N^2 = %0d words in whole lanes of %0d, and a lane a part of a row or whole rows",
@@ -250,17 +255,31 @@ module pool_stream #(
     return n;
   endfunction
 
-  // ── the set's control ──
-  logic                 busy;
-  logic [NUM_LANES-1:0] lane_done;  // the lane has emitted every window it owns
-  logic                 go;         // the set starts this cycle
-  assign go     = start_i && !busy;
-  assign idle_o = !busy;
+  // ── the sets' control ──
+  // Two sets overlap: the reader takes the next set's bank as soon as every lane has read the last one's, and the folds, queues and links
+  // carry both in order (their per-set counters wrap at a set's end). The result buffer has a half per set, and one set at a time is emitted.
+  logic [NUM_LANES-1:0] lane_rd, lane_done;  // the lane still reads; the lane has emitted every window it owns
+  logic [1:0]           nset;    // sets in here
+  logic                 go;      // a set starts this cycle
+  logic                 em_on;   // a set is being emitted
+  logic                 em_half; // the emitted set's half of the result buffer
+  assign rd_busy_o = |lane_rd;
+  assign ready_o   = !rd_busy_o && !nset[1];
+  assign go        = start_i && ready_o;
+  assign avail_o   = !em_on && nset != 2'd0;
+  assign done_o    = em_on && &lane_done;
   always_ff @(posedge clk_i or negedge rstn_i)
-    if (!rstn_i) busy <= 1'b0;
-    else if (go) busy <= 1'b1;
-    else if (busy && &lane_done) busy <= 1'b0;
-  assign done_o = busy && &lane_done;
+    if (!rstn_i) begin
+      nset    <= '0;
+      em_on   <= 1'b0;
+      em_half <= 1'b0;
+    end else begin
+      nset <= nset + 2'(go) - 2'(done_o);
+      if (done_o) begin
+        em_on   <= 1'b0;
+        em_half <= !em_half;
+      end else if (emit_i && avail_o) em_on <= 1'b1;
+    end
 
   // ── the links between lanes ──
   // H (+1, row lanes): a column span's partial, in column order.
@@ -326,10 +345,12 @@ module pool_stream #(
         end
       end
     always_ff @(posedge clk_i) if (rd_on && !stall) {e_r, e_c} <= {rr, rc};
+    assign lane_rd[k]  = rd_on;
     assign rd_en_o[k]  = rd_on && !stall;
+    assign rd_on_o[k]  = rd_on;
     assign rd_idx_o[k] = LAW'((int'(rr) - R0) * IN_COLS + int'(rc) - CLO);
 
-    // ── H: the open window columns' accumulators ──
+    // ── H: the open window columns' accumulators (none is open past a row's last used column, so none past a set) ──
     logic                  s_act [NA];
     logic [OCW-1:0]        s_tag [NA];
     logic [DATA_WIDTH-1:0] s_val [NA];
@@ -363,7 +384,6 @@ module pool_stream #(
     end
     always_ff @(posedge clk_i or negedge rstn_i)
       if (!rstn_i) for (int s = 0; s < NA; s++) s_act[s] <= 1'b0;
-      else if (go) for (int s = 0; s < NA; s++) s_act[s] <= 1'b0;
       else if (e_v) begin
         automatic int lo;
         automatic int hi;
@@ -395,44 +415,48 @@ module pool_stream #(
     // ── completions: (rank, value) into the result buffer, then the emitter in rank order ──
     localparam int NCP = ROWL ? NV : 2 * NV;
     logic [NCP-1:0]                        cp_v;
-    logic [NCP-1:0][MW+DATA_WIDTH-1:0]     cp_d;
+    logic [NCP-1:0][MW+DATA_WIDTH:0]       cp_d;  // {half, rank, value}
     logic                                  cq_v, cq_pop;
-    logic [MW+DATA_WIDTH-1:0]              cq_h;
+    logic [MW+DATA_WIDTH:0]                cq_h;
     logic [$clog2(QD+1)-1:0]               cq_room;
-    ps_mq #(.W(MW + DATA_WIDTH), .NP(NCP), .D(QD)) CQ (.clk_i(clk_i), .rstn_i(rstn_i), .clear_i(go), .push_i(cp_v), .data_i(cp_d),
+    ps_mq #(.W(MW + DATA_WIDTH + 1), .NP(NCP), .D(QD)) CQ (.clk_i(clk_i), .rstn_i(rstn_i), .push_i(cp_v), .data_i(cp_d),
                                                       .pop_i(cq_pop), .valid_o(cq_v), .head_o(cq_h), .room_o(cq_room));
     function automatic logic [MW-1:0] rank_of(input int o, input int c);  // the completion order (see the header)
       if (!ROWL) return MW'((o - OA) * NCOL + (c - CA));
       return MW'(((c - CA >= NHO) ? c - CA - NHO : NCOL - NHO + c - CA) * NROW + (o - OA));
     endfunction
 
-    logic [MAXM-1:0]       rv;     // a rank's result is in the buffer
+    localparam int RBD = (1 << MW) + MAXM;  // the result buffer: a half per set
+    logic [RBD-1:0]        rv;     // the word is written and not yet read
     logic [MW:0]           eptr;   // the next rank to emit
+    logic [MW:0]           ra;     // its word
     logic                  ord_v;  // a read of rank eptr is in flight / its word in the output register
     logic [DATA_WIDTH-1:0] rb_q;
     logic                  rb_re;
     assign cq_pop = cq_v;  // one write a cycle
-    ram_mwnr #(.DEPTH(MAXM), .WIDTH(DATA_WIDTH), .NW(1), .NR(1), .SYNC_READ(1'b1)) RB (
-        .clk_i(clk_i), .we_i(cq_v), .waddr_i(cq_h[MW+DATA_WIDTH-1:DATA_WIDTH]), .wmask_i(1'b1), .wdata_i(cq_h[DATA_WIDTH-1:0]),
-        .re_i(rb_re), .raddr_i(eptr[MW-1:0]), .rdata_o(rb_q));
+    assign ra     = {em_half, eptr[MW-1:0]};
+    ram_mwnr #(.DEPTH(RBD), .WIDTH(DATA_WIDTH), .NW(1), .NR(1), .SYNC_READ(1'b1)) RB (
+        .clk_i(clk_i), .we_i(cq_v), .waddr_i(cq_h[MW+DATA_WIDTH:DATA_WIDTH]), .wmask_i(1'b1), .wdata_i(cq_h[DATA_WIDTH-1:0]),
+        .re_i(rb_re), .raddr_i(ra), .rdata_o(rb_q));
     // The emitter: read rank eptr once it is written (and not being written now), present it, step on when taken.
-    assign rb_re = busy && int'(eptr) < MO && rv[eptr[MW-1:0]] && (!ord_v || out_ready_i[k]);
+    assign rb_re = em_on && int'(eptr) < MO && rv[ra] && (!ord_v || out_ready_i[k]);
     always_ff @(posedge clk_i or negedge rstn_i)
       if (!rstn_i) begin
         rv    <= '0;
         eptr  <= '0;
         ord_v <= 1'b0;
-      end else if (go) begin
-        rv    <= '0;
-        eptr  <= '0;
-        ord_v <= 1'b0;
       end else begin
-        if (cq_v) rv[cq_h[MW+DATA_WIDTH-1:DATA_WIDTH]] <= 1'b1;
-        if (rb_re) begin
-          eptr  <= eptr + 1'b1;
-          ord_v <= 1'b1;
-        end else if (ord_v && out_ready_i[k]) ord_v <= 1'b0;
+        if (cq_v) rv[cq_h[MW+DATA_WIDTH:DATA_WIDTH]] <= 1'b1;
+        if (rb_re) rv[ra] <= 1'b0;  // never the word written this cycle: that one's bit is still low
+        if (done_o) eptr <= '0;
+        else if (rb_re) eptr <= eptr + 1'b1;
+        if (rb_re) ord_v <= 1'b1;
+        else if (ord_v && out_ready_i[k]) ord_v <= 1'b0;
       end
+`ifndef SYNTHESIS
+    a_ps_half: assert property (@(posedge clk_i) disable iff (!rstn_i) cq_v |-> !rv[cq_h[MW+DATA_WIDTH:DATA_WIDTH]])
+      else $error("pool_stream: a_ps_half: lane %0d wrote a result over one not emitted", k);
+`endif
     assign out_valid_o[k] = ord_v;
     assign out_data_o[k]  = rb_q;
     assign lane_done[k]   = int'(eptr) == MO && (!ord_v || out_ready_i[k]);
@@ -442,6 +466,8 @@ module pool_stream #(
       // ── row lanes: H spans cross lanes; V partials come down the +V link ──
       localparam int NPL = c_count(FC, LC, 0);  // plain columns (span inside the lane)
       localparam int NHT = c_count(FC, LC, 2);  // head and tail
+      localparam int NTO = c_count(FC, LC, 3);  // tail only
+      localparam int NVI = NPL + c_count(FC, LC, 1);  // H values the lane's V takes a set
       localparam int NUP = ACT ? w_above(LROW) : 0;  // windows taking the partial from above
       localparam int NDN = ACT ? w_below(LROW) : 0;  // windows going on below
       localparam int RLO = w_first_holding(LROW);
@@ -467,11 +493,11 @@ module pool_stream #(
           hd[j] = {hf_tail[j], hf_oc[j], hf_val[j]};
           td[j] = hf_val[j];
         end
-      ps_mq #(.W(OCW + DATA_WIDTH), .NP(NA), .D(QD)) PQ (.clk_i(clk_i), .rstn_i(rstn_i), .clear_i(go), .push_i(pp), .data_i(pd),
+      ps_mq #(.W(OCW + DATA_WIDTH), .NP(NA), .D(QD)) PQ (.clk_i(clk_i), .rstn_i(rstn_i), .push_i(pp), .data_i(pd),
                                                          .pop_i(pq_pop), .valid_o(pq_v), .head_o(pq_h), .room_o(pq_room));
-      ps_mq #(.W(OCW + DATA_WIDTH + 1), .NP(NA), .D(QD)) HQ (.clk_i(clk_i), .rstn_i(rstn_i), .clear_i(go), .push_i(hp), .data_i(hd),
+      ps_mq #(.W(OCW + DATA_WIDTH + 1), .NP(NA), .D(QD)) HQ (.clk_i(clk_i), .rstn_i(rstn_i), .push_i(hp), .data_i(hd),
                                                              .pop_i(hq_pop), .valid_o(hq_v), .head_o(hq_h), .room_o(hq_room));
-      ps_mq #(.W(DATA_WIDTH), .NP(NA), .D(QD)) TQ (.clk_i(clk_i), .rstn_i(rstn_i), .clear_i(go), .push_i(tp), .data_i(td),
+      ps_mq #(.W(DATA_WIDTH), .NP(NA), .D(QD)) TQ (.clk_i(clk_i), .rstn_i(rstn_i), .push_i(tp), .data_i(td),
                                                    .pop_i(tq_pop), .valid_o(tq_v), .head_o(tq_h), .room_o(tq_room));
       // The reader stalls while a queue lacks room for two elements' spans (the one in flight and the next).
       assign stall = int'(pq_room) < 2 * NA || int'(hq_room) < 2 * NA || int'(tq_room) < 2 * NA;
@@ -489,24 +515,24 @@ module pool_stream #(
         assign hm_val = '0;
       end
       assign hq_pop = hmerge;
-      ps_mq #(.W(OCW + DATA_WIDTH), .NP(1), .D(QD)) MQ (.clk_i(clk_i), .rstn_i(rstn_i), .clear_i(go),
+      ps_mq #(.W(OCW + DATA_WIDTH), .NP(1), .D(QD)) MQ (.clk_i(clk_i), .rstn_i(rstn_i), 
           .push_i(hmerge && !hq_h[OCW+DATA_WIDTH]), .data_i({hq_h[OCW+DATA_WIDTH-1:DATA_WIDTH], hm_val}), .pop_i(mq_pop), .valid_o(mq_v),
           .head_o(mq_h), .room_o(mq_room));
-      ps_mq #(.W(DATA_WIDTH), .NP(1), .D(QD)) XQ (.clk_i(clk_i), .rstn_i(rstn_i), .clear_i(go), .push_i(hmerge && hq_h[OCW+DATA_WIDTH]),
+      ps_mq #(.W(DATA_WIDTH), .NP(1), .D(QD)) XQ (.clk_i(clk_i), .rstn_i(rstn_i), .push_i(hmerge && hq_h[OCW+DATA_WIDTH]),
                                                   .data_i(hm_val), .pop_i(xq_pop), .valid_o(xq_v), .head_o(xq_h), .room_o(xq_room));
       // The +1 link out: the NHT head-and-tail partials first, then the NTO tail-only ones.
       logic [$clog2(NA+2)-1:0] ht_sent;
       always_ff @(posedge clk_i or negedge rstn_i)
         if (!rstn_i) ht_sent <= '0;
-        else if (go) ht_sent <= '0;
-        else if (xq_pop) ht_sent <= ht_sent + 1'b1;
+        else if (xq_pop || tq_pop) ht_sent <= (int'(ht_sent) == NHT + NTO - 1) ? '0 : ht_sent + 1'b1;  // a set's partials, then the next set's
       assign hl_v[k] = (int'(ht_sent) < NHT) ? xq_v : tq_v;
       assign hl_d[k] = (int'(ht_sent) < NHT) ? xq_h : tq_h;
       assign xq_pop  = (int'(ht_sent) < NHT) && xq_v && hl_pop[k];
       assign tq_pop  = (int'(ht_sent) >= NHT) && tq_v && hl_pop[k];
 
       // ── V: H values in canonical order: the NPL plain ones (column order), then the NHO merged heads (column order) ──
-      logic [$clog2(OC+1)-1:0] vcnt;  // plain H values taken
+      logic [$clog2(OC+1)-1:0] vcnt;  // the set's H values taken
+      logic                    v_half;  // the set's half of the result buffer
       logic                    vin_v;
       logic [OCW-1:0]          vin_oc;
       logic [DATA_WIDTH-1:0]   vin_val;
@@ -543,19 +569,20 @@ module pool_stream #(
             automatic logic [DATA_WIDTH-1:0] v;
             v = (LROW == f_startr(o)) ? vin_val : fold(up[o - RLO], vin_val);
             cp_v[j] = 1'b1;
-            cp_d[j] = {rank_of(o, int'(vin_oc)), v};
+            cp_d[j] = {v_half, rank_of(o, int'(vin_oc)), v};
           end
         end
       end
       always_ff @(posedge clk_i or negedge rstn_i)
         if (!rstn_i) begin
-          vcnt <= '0;
-          vo_v <= 1'b0;
-        end else if (go) begin
-          vcnt <= '0;
-          vo_v <= 1'b0;
+          vcnt   <= '0;
+          v_half <= 1'b0;
+          vo_v   <= 1'b0;
         end else begin
-          if (pq_pop) vcnt <= vcnt + 1'b1;
+          if (vtake) begin
+            vcnt <= (int'(vcnt) == NVI - 1) ? '0 : vcnt + 1'b1;
+            if (int'(vcnt) == NVI - 1) v_half <= !v_half;
+          end
           if (vtake && NDN > 0) vo_v <= 1'b1;
           else if (k + V < NUM_LANES && vl_pop[k]) vo_v <= 1'b0;
         end
@@ -597,7 +624,7 @@ module pool_stream #(
           vp[j] = hf_v[j];
           vd[j] = {e_r, hf_oc[j], hf_val[j]};
         end
-      ps_mq #(.W(RW + OCW + DATA_WIDTH), .NP(NA), .D(QD)) VQ (.clk_i(clk_i), .rstn_i(rstn_i), .clear_i(go), .push_i(vp), .data_i(vd),
+      ps_mq #(.W(RW + OCW + DATA_WIDTH), .NP(NA), .D(QD)) VQ (.clk_i(clk_i), .rstn_i(rstn_i), .push_i(vp), .data_i(vd),
                                                                .pop_i(vq_pop), .valid_o(vq_v), .head_o(vq_h), .room_o(vq_room));
       assign stall = int'(vq_room) < 2 * NA;
       logic [RW-1:0]         v_r;
@@ -614,17 +641,22 @@ module pool_stream #(
       logic [OC-1:0]         ov_loc, ov_mrg;  // its local entries / its merged head entries are in
       logic [OCW:0]          m_oc, s_oc;   // the next column to merge / to send
       logic                  vtake, mtake;
+      logic                  v_half, m_half;  // the result buffer's half of V's set and of the merge's: the merge may be a set behind
+      logic                  v_free;          // the element's column holds nothing of the set before that its row would overwrite
       // Merge: the lane before's vector for column m_oc with the head windows' local parts.
       logic [NV-1:0][DATA_WIDTH-1:0] up;
       if (k > 0) begin : G_UP
         assign up = vl_d[k-1];
         assign vl_pop[k-1] = mtake;
-        assign mtake = NH > 0 && int'(m_oc) < OC && vl_v[k-1] && hs_rdy[m_oc[OCW-1:0]] && int'(cq_room) >= 2 * NV && !vtake;  // one source of completions a cycle: the merge waits
+        assign mtake = NH > 0 && int'(m_oc) < OC && vl_v[k-1] && hs_rdy[m_oc[OCW-1:0]] && (NHT == 0 || !ov_mrg[m_oc[OCW-1:0]]) &&
+                       int'(cq_room) >= 2 * NV && !vtake;  // one source of completions a cycle: the merge waits
       end else begin : G_UP0
         assign up = '0;
         assign mtake = 1'b0;
       end
-      assign vtake   = vq_v && int'(cq_room) >= 2 * NV;
+      // hs_rdy falls as the merge takes the column and ov_loc / ov_mrg as its vector goes, so set, before those rows, they are the last set's.
+      assign v_free  = !(NH > 0 && int'(v_r) <= HEND && hs_rdy[v_oc]) && !(NDN > 0 && int'(v_r) == LR && ov_loc[v_oc]);
+      assign vtake   = vq_v && v_free && int'(cq_room) >= 2 * NV;
       assign vq_pop  = vtake;
       always_comb begin
         cp_v = '0;
@@ -643,7 +675,7 @@ module pool_stream #(
             v = first ? v_val : fold(vacc[o % NV][v_oc], v_val);
             if (o <= rhi && int'(v_r) == f_endr(o) && f_startr(o) >= FR) begin
               cp_v[j] = 1'b1;
-              cp_d[j] = {rank_of(o, int'(v_oc)), v};
+              cp_d[j] = {v_half, rank_of(o, int'(v_oc)), v};
             end
           end
         end else if (mtake) begin
@@ -652,7 +684,7 @@ module pool_stream #(
             o = HB + j;
             if (j < NH && f_endr(o) <= LR) begin
               cp_v[j] = 1'b1;
-              cp_d[j] = {rank_of(o, int'(m_oc)), fold(up[j], hs[j][m_oc[OCW-1:0]])};
+              cp_d[j] = {m_half, rank_of(o, int'(m_oc)), fold(up[j], hs[j][m_oc[OCW-1:0]])};
             end
           end
         end
@@ -687,20 +719,24 @@ module pool_stream #(
       always_ff @(posedge clk_i or negedge rstn_i)
         if (!rstn_i) begin
           {hs_rdy, ov_loc, ov_mrg} <= '0;
-          m_oc <= '0;
-          s_oc <= '0;
-        end else if (go) begin
-          {hs_rdy, ov_loc, ov_mrg} <= '0;
+          {v_half, m_half} <= '0;
           m_oc <= '0;
           s_oc <= '0;
         end else begin
           if (vtake && int'(v_r) == HEND) hs_rdy[v_oc] <= 1'b1;
           if (vtake && int'(v_r) == LR) ov_loc[v_oc] <= 1'b1;
+          if (vtake && int'(v_r) == LR && int'(v_oc) == OC - 1) v_half <= !v_half;  // the set's last element
           if (mtake) begin
+            hs_rdy[m_oc[OCW-1:0]] <= 1'b0;
             ov_mrg[m_oc[OCW-1:0]] <= 1'b1;
-            m_oc <= m_oc + 1'b1;
+            m_oc <= (int'(m_oc) == OC - 1) ? '0 : m_oc + 1'b1;
+            if (int'(m_oc) == OC - 1) m_half <= !m_half;
           end
-          if (vl_v[k] && (k + 1 < NUM_LANES) && vl_pop[k]) s_oc <= s_oc + 1'b1;
+          if (vl_v[k] && (k + 1 < NUM_LANES) && vl_pop[k]) begin
+            ov_loc[s_oc[OCW-1:0]] <= 1'b0;
+            ov_mrg[s_oc[OCW-1:0]] <= 1'b0;
+            s_oc <= (int'(s_oc) == OC - 1) ? '0 : s_oc + 1'b1;
+          end
         end
       // The +1 link out: column s_oc's vector once its local entries and (with head windows going through) its merged ones are in.
       assign vl_v[k] = NDN > 0 && int'(s_oc) < OC && ov_loc[s_oc[OCW-1:0]] && (NHT == 0 || ov_mrg[s_oc[OCW-1:0]]);

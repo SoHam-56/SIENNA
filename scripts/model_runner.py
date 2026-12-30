@@ -8,7 +8,7 @@
 #                       LSTM: load_lstm_npz, lstm_forward (the cell as three lane jobs per step and host elementwise ops), ecg5000
 #   3. Middle end       tile_job (sets), format_layer and layer_epilogue (a layer's streams), pack_jobs, unpack, pack_precheck, packable
 #   4. Device protocol  write_layer and read_outputs (TB_sienna (layer)'s layer and result files), write_sets (TB_sienna (sets)'s set file)
-#   5. Device build     write_build_pkg (test_config_pkg.sv), write_sv_package, _config_items, SETS_IN_FLIGHT, COLLAPSE_K
+#   5. Device build     write_build_pkg (test_config_pkg.sv), write_sv_package, _config_items, design_credits, COLLAPSE_K
 #   6. Backends         RtlLayer (TB_sienna (layer)), RtlSets (TB_sienna (sets)), Emulator (numpy)
 #   7. Runtime          run_checked, maxpool2d, execute, execute_int8 (quantize_input, avgpool_int8, softmax_int8, tflite_run), macs_of; the model gate: check_layer, judge, layer_bound, tie_within_bound, gate_verdict, the bounds (LAYER_BOUND, SCORE_BOUND, REPORTED), test-only faults
 #   8. CLI              model_main (model_int8_run for FMT=int8; bert_run and lstm_run for those model names; tally_add), model_pack_run / model_pack_main (make pack's real layers), tflite_main, tflite_pack_main, main
@@ -52,6 +52,7 @@ from mesh_model import fpu  # noqa: E402
 sys.path.append(os.path.join(ROOT, "SystolicMesh", "commonLib", "Arithmetic", "models"))
 import ipu  # noqa: E402
 import truth  # noqa: E402
+import fmt_pkg  # noqa: E402  the one parser of fmt_pkg's define map
 import fourstate  # noqa: E402  4-state safe parsing: an x or z word or count fails its test by name
 
 
@@ -1475,7 +1476,43 @@ def write_sets(path, groups, act):
 
 # ── 5. Device build: the package the simulators compile against ──────────────
 
-SETS_IN_FLIGHT = 2 + 2 + 4 + 4 + 2 + 1  # sienna_top's default credits (its banks, ACC_BANKS=RESULT_BANKS=4); the testbenches read it from the package
+ACC_BANKS = RESULT_BANKS = 4  # sienna_top's defaults
+
+
+def lane_lat(f: str) -> dict:
+    """The gpnae lane's latencies in a format, from the package: the Horner step (LOOP), the input stage (ACT_IN), the post multiply and add."""
+    return {"LOOP": fmt_pkg.get(f, "HORNER_STEP_LATENCY"), "ACT_IN": fmt_pkg.get(f, "ACT_IN_LATENCY"), "ML": fmt_pkg.get(f, "LANE_MUL_LATENCY"),
+            "AL": fmt_pkg.get(f, "LANE_ADD_LATENCY"), "RQ": fmt_pkg.get(f, "REQUANT_LATENCY")}
+
+
+def lane_latency(f: str) -> int:
+    """gpnae_pkg::LANE_LAT: an element's pop to its result's put in the pipelined lane, from the packages."""
+    L = lane_lat(f)
+    steps = {"int8": 3, "bf16": 2, "fp32": 6}[f]
+    return 3 + L["ACT_IN"] + 2 + steps * L["LOOP"] + ((2 + fmt_pkg.get(f, "POST_MUL_LATENCY") + L["RQ"]) if f == "int8" else 4 + L["AL"] + L["ML"])
+
+
+def act_banks(n: int, lanes: int, host_words: int, rq_lat: int, loop: int = None, fmt: str = None) -> tuple:
+    """sienna_top's ACT_BANKS default and the cycles a bank is held: the larger of max(2, ceil(H / I)), H = 2 N^2/lanes + rq_lat + 5, I =
+    max(N^2/host_words, N^2/lanes) + 3, and for the lanes ceil((3 N^2/lanes + rq_lat + the ADD's latency + LANE_LAT + 13) / I) + 1."""
+    per_lane = n * n // lanes
+    hold = 2 * per_lane + rq_lat + 5
+    interval = max(n * n // host_words, per_lane) + 3
+    b = max(2, -(-hold // interval))
+    if loop is None:
+        return b, hold
+    f = fmt
+    lh = 3 * per_lane + fmt_pkg.get(f, "REQUANT_LATENCY") + fmt_pkg.get(f, "QUANT_ADD_LATENCY") + lane_latency(f) + 13
+    return max(b, -(-lh // interval) + 1), hold
+
+
+def design_credits(n: int, lanes: int, fmt: str, host_words: int = None) -> int:
+    """sienna_top's SETS_IN_FLIGHT default: 2 + 2 + ACC_BANKS + RESULT_BANKS + ACT_BANKS + 1, for this geometry and format (a row of N words per host
+    write unless host_words says otherwise). Every build uses it but the tests that name their own credits."""
+    rq = fmt_pkg.get(fmt, "REQUANT_LATENCY") if fmt == "int8" else 0
+    return 2 + 2 + ACC_BANKS + RESULT_BANKS + act_banks(n, lanes, host_words or n, rq, lane_lat(fmt)["LOOP"], fmt)[0] + 1
+
+
 COLLAPSE_K = 1  # the mesh's COLLAPSE_K the build uses; --collapse-k sets it for the bit-exact golden
 TB_DIR = os.path.join(ROOT, "testbenches")
 
@@ -1544,9 +1581,10 @@ def write_build_pkg(N: int, T: int, lanes: int, fmt: str) -> None:
     """test_config_pkg.sv of the model simulators' build (RtlSets, RtlLayer): matmul_relu_nopool's configuration in fmt, no stimulus."""
     os.makedirs(TB_DIR, exist_ok=True)
     cfg = {"n": N, "tile_size": T, "lanes": lanes, "host_words": N, "pool_h": 1, "pool_w": 1, "padding": 0}
+    credits = design_credits(N, lanes, fmt)
     drop_seed = 0x2ACE0000 + 42 + int(os.environ.get("SIENNA_SEED", "0"))  # the generators' seed, so the package matches theirs
     write_test_config(os.path.join(TB_DIR, "test_config_pkg.sv"),
-                      _config_items(cfg, fmt, "relu", SETS_IN_FLIGHT + 2, SETS_IN_FLIGHT, 1, [], fmt == "int8", drop_seed))
+                      _config_items(cfg, fmt, "relu", credits + 2, credits, 1, [], fmt == "int8", drop_seed))
 
 
 # ── 6. Backends: build(), run_job(job, tag) -> (outputs, sets, cycles) ───────

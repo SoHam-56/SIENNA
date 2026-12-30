@@ -7,6 +7,9 @@ module TB_add_lanes;
   logic [NUM_LANES-1:0][7:0] q1_i = '0, q2_i = '0, result_o;
   logic [TAG_W-1:0] tag_i = '0, tag_o;
   fmt_pkg::add_params_t words_i = '0;
+  logic [3:0][7:0] zp1_i, zp2_i;  // the zero point copies, one per 8 lanes, with the beat as the words
+  assign zp1_i = {4{words_i.in1_zero_point}};
+  assign zp2_i = {4{words_i.in2_zero_point}};
   if (!(fmt_pkg::HAS_RESIDUAL_ADD)) begin : G_BAD_FORMAT  // the bench's vectors are int8 words
     $fatal(1, "TB_add_lanes: build with FMT=int8 (+define+FMT_INT8), not %s", fmt_pkg::FORMAT_NAME);
   end

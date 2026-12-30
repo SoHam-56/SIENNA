@@ -20,17 +20,13 @@ module sienna_top #(
     // every N; int8 at REQUANT_LATENCY 11: 2 at N 8 and 16, 3 from N 32 (2 held int8 N 32 ReLU at 40.5 cycles per set against 36). Derived.
     parameter int ACT_HOLD_BANKS    = ((2 * (N * N / NUM_LANES) + fmt_pkg::REQUANT_LATENCY + 5 + ((N * N / HOST_WORDS > N * N / NUM_LANES) ? N * N / HOST_WORDS : N * N / NUM_LANES) + 3 - 1) / (((N * N / HOST_WORDS > N * N / NUM_LANES) ? N * N / HOST_WORDS : N * N / NUM_LANES) + 3) > 2)
                                       ? (2 * (N * N / NUM_LANES) + fmt_pkg::REQUANT_LATENCY + 5 + ((N * N / HOST_WORDS > N * N / NUM_LANES) ? N * N / HOST_WORDS : N * N / NUM_LANES) + 3 - 1) / (((N * N / HOST_WORDS > N * N / NUM_LANES) ? N * N / HOST_WORDS : N * N / NUM_LANES) + 3) : 2,
-    // Lane sets per barrel group (sienna_pipe's JOIN, gpnae_pkg::lane_join): ceil((HORNER_STEP_LATENCY + 1) / n) for n = N^2 / NUM_LANES words
-    // a lane, capped at the lane's K / n and FIFO / n (both 32 words), 1 from n = 32. Derived: not for overriding.
-    parameter int LANE_JOIN         = (N * N / NUM_LANES >= 32) ? 1
-                                      : ((fmt_pkg::HORNER_STEP_LATENCY + N * N / NUM_LANES) / (N * N / NUM_LANES) > 32 / (N * N / NUM_LANES))
-                                      ? 32 / (N * N / NUM_LANES) : (fmt_pkg::HORNER_STEP_LATENCY + N * N / NUM_LANES) / (N * N / NUM_LANES),
-    // ... and at least LANE_JOIN + 2: the sets waiting to fill a group hold a bank each, one more is being fed, one is with pooling. Where
-    // sets join (LANE_JOIN > 1), 3 LANE_JOIN + 2: a group takes LANE_JOIN sets (gpnae SET_MAX), the overlapped lane holds two groups, and
-    // the third's sets queue meanwhile, so the lanes never wait a refill (credits grow with it). 2 LANE_JOIN + 2 with groups free to grow
-    // to K / n sets took N8 / N16 72-set sigmoid 24-28% faster in the floats (fp32 N8 34.4 -> 24.9, 2026-12-05); C13 (2026-12-18).
-    parameter int ACT_JOIN_BANKS    = (LANE_JOIN > 1) ? 3 * LANE_JOIN + 2 : LANE_JOIN + 2,
-    parameter int ACT_BANKS         = (ACT_JOIN_BANKS > ACT_HOLD_BANKS) ? ACT_JOIN_BANKS : ACT_HOLD_BANKS,
+    // ... and a lane set's bank waits for the lanes too: the lanes are a pipeline of LANE_LAT cycles (gpnae_pkg), so a bank is held
+    // 3 N^2 / NUM_LANES (fill, results, copy) + REQUANT_LATENCY + QUANT_ADD_LATENCY + LANE_LAT + 13 (links, handshakes) cycles, a set coming
+    // every max(N^2 / HOST_WORDS, N^2 / NUM_LANES) + 3: the banks are their quotient rounded up, plus the one being filled. Derived.
+    parameter int ACT_LANE_HOLD     = 3 * (N * N / NUM_LANES) + fmt_pkg::REQUANT_LATENCY + fmt_pkg::QUANT_ADD_LATENCY + gpnae_pkg::LANE_LAT + 13,
+    parameter int ACT_INTERVAL      = ((N * N / HOST_WORDS > N * N / NUM_LANES) ? N * N / HOST_WORDS : N * N / NUM_LANES) + 3,
+    parameter int ACT_LANE_BANKS    = (ACT_LANE_HOLD + ACT_INTERVAL - 1) / ACT_INTERVAL + 1,
+    parameter int ACT_BANKS         = (ACT_LANE_BANKS > ACT_HOLD_BANKS) ? ACT_LANE_BANKS : ACT_HOLD_BANKS,
     parameter int SETS_IN_FLIGHT    = 2 + 2 + ACC_BANKS + RESULT_BANKS + ACT_BANKS + 1,  // credits per copy: every set the banks can hold
     parameter int ID_W              = $clog2(SETS_IN_FLIGHT + 1),  // set id width; ids count accepted starts
     parameter int WC_TILES          = 128,  // weight cache tiles per copy; every copy holds the same weights
@@ -53,7 +49,7 @@ module sienna_top #(
     parameter int LINK_STAGES       = 0,  // register stages on each pipeline's L0, L1, L3 and L9; L10 is not staged
     parameter int OUT_MAX           = 64,  // the most L9 credits a downstream consumer may grant per lane
     parameter int OUT_CRW           = 1,   // L9 credit width
-    parameter int LANE_OUT_SLOTS    = 32,  // the collector's L5 slots per lane: one barrel group (gpnae's K)
+    parameter int LANE_OUT_SLOTS    = gpnae_pkg::LANE_SLOTS,  // the collector's L5 credits per lane: the lane's latency at an element a cycle
     parameter int DESC_SHARE        = 8,   // C14: lanes per GPNAE descriptor table; 1 gives each lane its own
     parameter int DIM_W             = 16   // width of the layer contract's configured sizes
 ) (

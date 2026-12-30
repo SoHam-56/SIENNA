@@ -9,7 +9,6 @@ module ps_mq #(
 ) (
     input  logic                  clk_i,
     input  logic                  rstn_i,
-    input  logic                  clear_i,  // empty the queue (a new set)
     input  logic [NP-1:0]         push_i,
     input  logic [NP-1:0][W-1:0]  data_i,
     input  logic                  pop_i,
@@ -36,9 +35,6 @@ module ps_mq #(
     if (!rstn_i) begin
       rd  <= '0;
       cnt <= '0;
-    end else if (clear_i) begin
-      rd  <= '0;
-      cnt <= '0;
     end else begin
       if (pop_i && valid_o) rd <= AW'((int'(rd) + 1) % D);
       cnt <= CW'(int'(cnt) + npush - int'(pop_i && valid_o));
@@ -55,7 +51,7 @@ module ps_mq #(
   end
 
 `ifndef SYNTHESIS
-  a_mq_overflow: assert property (@(posedge clk_i) disable iff (!rstn_i) clear_i || (int'(cnt) + npush - int'(pop_i && valid_o) <= D))
+  a_mq_overflow: assert property (@(posedge clk_i) disable iff (!rstn_i) int'(cnt) + npush - int'(pop_i && valid_o) <= D)
     else $error("ps_mq: overflow: %0d held, %0d pushed, depth %0d", cnt, npush, D);
   a_mq_underflow: assert property (@(posedge clk_i) disable iff (!rstn_i) !(pop_i && !valid_o))
     else $error("ps_mq: pop of an empty queue");

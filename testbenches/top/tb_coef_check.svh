@@ -1,6 +1,6 @@
 // The lanes' coefficient-image check: every lane's memory, read hierarchically, against the image the host meant it to hold.
 // Include in a mode's scope after defining TB_CC_LANES (lanes to check) and TB_CC_LANE(i) (lane i's gpnae instance). The words are the
-// lane's own (COEF); the descriptors and tail sets are its table's (gpnae's dtab / ttab: its own, or the one its lane group shares, C14).
+// lane's own (COEF's banks); the descriptors are its table's (gpnae's dtab: its own, or the one its lane group shares, C14).
 localparam int CC_LANES = `TB_CC_LANES;
 localparam int CC_W = gpnae_pkg::ACT_W;
 localparam int CC_FD = gpnae_pkg::PMAX + 8;  // a descriptor's fields in Mem.contents() order: bounds, np, deg, base, reflect, exp_base, exp_deg, center, frac
@@ -14,13 +14,17 @@ logic [CC_LANES-1:0] cc_ready;  // each lane's memory holds its reset default (t
 for (genvar i = 0; i < CC_LANES; i++) begin : G_CC
   assign cc_ready[i] = `TB_CC_LANE(i).COEF.ready_o;
   for (genvar a = 0; a < gpnae_pkg::COEF_WORDS; a++) begin : G_W
-    assign cc_words[i][a] = `TB_CC_LANE(i).COEF.words[a];
+    if (a % gpnae_pkg::COEF_STRIDE <= gpnae_pkg::POLY_STEPS) begin : G_B  // word r COEF_STRIDE + i is bank i's row r
+      assign cc_words[i][a] = `TB_CC_LANE(i).COEF.BANK[a%gpnae_pkg::COEF_STRIDE].mem.mem[a/gpnae_pkg::COEF_STRIDE];
+    end else begin : G_NB  // no bank holds this place of a row
+      assign cc_words[i][a] = '0;
+    end
   end
   for (genvar t = 0; t < gpnae_pkg::NUM_TIERS; t++) begin : G_T
     for (genvar d = 0; d < gpnae_pkg::NUM_DESC; d++) begin : G_D
       assign cc_desc[i][t][d] = `TB_CC_LANE(i).dtab[t][d];
     end
-    assign cc_tail[i][t] = `TB_CC_LANE(i).ttab[t];  // zeros without the float tail
+    assign cc_tail[i][t] = '0;  // the pipelined lane has no float tail
   end
 end
 
@@ -55,7 +59,7 @@ task automatic cc_check(input string where);
     @(negedge clk_i);
   end
   for (int l = 0; l < CC_LANES; l++) begin
-    for (int a = 0; a < gpnae_pkg::COEF_WORDS; a++) cc_field(where, l, $sformatf("word %0d", a), a, 32'(cc_words[l][a]), cc_img[a], bad);
+    for (int a = 0; a < gpnae_pkg::COEF_WORDS; a++) if (a % gpnae_pkg::COEF_STRIDE <= gpnae_pkg::POLY_STEPS) cc_field(where, l, $sformatf("word %0d", a), a, 32'(cc_words[l][a]), cc_img[a], bad);
     k = gpnae_pkg::COEF_WORDS;
     for (int t = 0; t < gpnae_pkg::NUM_TIERS; t++)
       for (int d = 0; d < gpnae_pkg::NUM_DESC; d++) begin

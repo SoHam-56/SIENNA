@@ -55,8 +55,8 @@ module TB_sienna #(
   endfunction
   if (MODE == 0) begin : g_pipeline
     // LINK_STAGES: register stages on sienna_top's links; FAULT 1: a put with no credit and no rows, 3: a host link one bit wide.
-    // FAULT (TB_sienna's parameter): also 6: 8 L5 slots per lane (a_l5_starved); 7: output links one bit wider; 8: a put on the unused A row link (a_idle_contract)
-    // FAULT 9: the reset image's word 7 flipped after it is read, so the coefficient-image check must fail
+    // FAULT (TB_sienna's parameter): also 6: 8 L5 slots per lane (no fault: it only slows the lanes, and every check must still pass); 7: output links one bit wider; 8: a put on the unused A row link (a_idle_contract)
+    // FAULT 9: the reset image's word 5 flipped after it is read, so the coefficient-image check must fail
     // The build's format, from the define through fmt_pkg; EXP_W, MAN_W and IS_INT only decode words; protocol keys on the package's HAS_ flags.
     localparam int DATA_WIDTH = fmt_pkg::DATA_WIDTH, ACC_DATA_WIDTH = fmt_pkg::ACC_DATA_WIDTH;
     localparam int RESULT_DATA_WIDTH = fmt_pkg::RESULT_DATA_WIDTH;
@@ -116,7 +116,7 @@ module TB_sienna #(
     logic [CONTROL_WIDTH-1:0] activation_function_i;
     logic res_hold_i, res_add_i;  // int8 residual: the set's hold and add flags and its ADD's words (apply_add)
     localparam int PER_LANE = SRAM_DEPTH / NUM_LANES;  // result beats per set
-    localparam int RES_IDLE = (PER_LANE > 32) ? 32 : PER_LANE;  // result credits an idle stage has granted: the set's, or the stream's first 32 (sienna_pipe L3_INIT)
+    localparam int RES_IDLE = (PER_LANE > 16) ? 16 : PER_LANE;  // result credits an idle stage has granted: the set's, or the stream's first 16, half a lane's FIFO (sienna_pipe L3_INIT)
 
     // The test's TB-only settings, read from test_knobs.mem at time 0 (written with its stimulus): no build depends on them, so one build runs every test of its group.
     int k_activation_code, k_num_sets, k_has_bias, k_weight_cache, k_accum_passes, k_mixed_len, k_mixed_acts, k_packed, k_training_mode, k_dropout_seed;
@@ -232,6 +232,16 @@ module TB_sienna #(
     logic [HOST_WORDS-1:0][DATA_WIDTH-1:0] north_write_data_i;  // operands in the package's format
     logic west_write_enable_i, west_write_reset_i;
     logic [HOST_WORDS-1:0][DATA_WIDTH-1:0] west_write_data_i;
+    // The row buses reach the design just after the edge that changes them: the tasks drive them with blocking assignments at the edge, and a
+    // register that samples a port directly races with that (tool log D21).
+    wire north_we_d, west_we_d, north_rst_d, west_rst_d, wc_we_d;
+    wire [HOST_WORDS-1:0][DATA_WIDTH-1:0] north_data_d, west_data_d;
+    wire [$bits(wc_write_addr_i)-1:0] wc_addr_d;
+    assign #0.1 {north_we_d, west_we_d, north_rst_d, west_rst_d, wc_we_d} =
+        {north_write_enable_i, west_write_enable_i, north_write_reset_i, west_write_reset_i, wc_write_enable_i};
+    assign #0.1 north_data_d = north_write_data_i;
+    assign #0.1 west_data_d  = west_write_data_i;
+    assign #0.1 wc_addr_d    = wc_write_addr_i;
 
     logic                        [ID_W-1:0] done_set_id_o;
     logic systolic_busy_tb, gpnae_busy_tb;
@@ -298,7 +308,7 @@ module TB_sienna #(
         .PACK_ENTRIES     (PACK_ENTRIES),
         .LINK_STAGES      (LINK_STAGES),
         .OUT_MAX          (OUT_CAP),
-        .LANE_OUT_SLOTS   ((FAULT == 6) ? 8 : 32)
+        .LANE_OUT_SLOTS   ((FAULT == 6) ? 8 : gpnae_pkg::LANE_SLOTS)
     ) dut (
         .clk_i                      (clk_i),
         .rstn_i                     (rstn_i),
@@ -329,14 +339,14 @@ module TB_sienna #(
         .host                       (host_lnk),
         .bias_i                     (bias_i),
         .wc_region                  (wc_lnk),
-        .wc_write_enable_i          (wc_write_enable_i),
-        .wc_write_addr_i            (wc_write_addr_i),
-        .north_write_enable_i       (north_write_enable_i),
-        .north_write_data_i         (north_write_data_i),
-        .north_write_reset_i        (north_write_reset_i),
-        .west_write_enable_i        (west_write_enable_i),
-        .west_write_data_i          (west_write_data_i),
-        .west_write_reset_i         (west_write_reset_i),
+        .wc_write_enable_i          (wc_we_d),
+        .wc_write_addr_i            (wc_addr_d),
+        .north_write_enable_i       (north_we_d),
+        .north_write_data_i         (north_data_d),
+        .north_write_reset_i        (north_rst_d),
+        .west_write_enable_i        (west_we_d),
+        .west_write_data_i          (west_data_d),
+        .west_write_reset_i         (west_rst_d),
         .drained_i                  (1'b0),
         .copy_sel_o                 (),
         .coef_wr_i           (1'b0),  // the lanes keep their reset coefficient memory
@@ -368,7 +378,7 @@ module TB_sienna #(
     longint starved = 0;  // lane-cycles of a streaming pass with no L9 credit held by the DUT
     logic [DATA_WIDTH-1:0] lane_q[NUM_LANES][$];  // each lane's words of the set being output
     localparam bit TB_POOL_BYPASS = (POOL_H == 1) && (POOL_W == 1) && (STRIDE_ROWS == 1) && (STRIDE_COLS == 1) && (PADDING == 0);
-    localparam int TB_L5 = (FAULT == 6) ? 8 : 32;  // the collector's L5 slots per lane: as the pipeline instance's LANE_OUT_SLOTS
+    localparam int TB_L5 = (FAULT == 6) ? 8 : gpnae_pkg::LANE_SLOTS;  // the collector's L5 slots per lane: as the pipeline instance's LANE_OUT_SLOTS
     initial begin
       void'($value$plusargs("out_slots=%d", out_slots));
       void'($value$plusargs("out_stall_pct=%d", out_stall_pct));
@@ -794,8 +804,8 @@ module TB_sienna #(
       repeat (5) @(posedge clk_i);
       cc_image("coef_default.mem");
       if (FAULT == 9) begin
-        cc_img[7] ^= 32'd1;
-        $display("  [FAULT 9] the reset image's word 7 flipped");
+        cc_img[5] ^= 32'd1;
+        $display("  [FAULT 9] the reset image's word 5 flipped");
       end
       cc_check("reset");
       $display("  Reset complete @ %0t", $time);
@@ -836,10 +846,10 @@ module TB_sienna #(
           print_status("at timeout");
           // Which stage is stuck is the whole diagnosis; sys_busy alone does not say.
           $display("  stage states {g,p} = %0d", dut_stage);
-          $display("  lane sets queued (collector)=%b  rd=%0d wr=%0d  lanes_clear=%0b lane_flush=%0b", g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_v,
-                   g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_rd, g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_wr, g_pipeline.dut.G_SET.G_COPY[0].pipe.lanes_clear, g_pipeline.dut.G_SET.G_COPY[0].pipe.lane_flush);
-          $display("  res_ready=%0b  result beat=%0b  l3_armed=%0b  disp_done=%0b",
-                   res_ready, g_pipeline.dut.G_SET.G_COPY[0].pipe.wide_rd_valid, g_pipeline.dut.G_SET.G_COPY[0].pipe.l3_armed, g_pipeline.dut.G_SET.G_COPY[0].pipe.disp_done);
+          $display("  lane sets queued (collector)=%b  rd=%0d wr=%0d  lanes_clear=%0b", g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_v,
+                   g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_rd, g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_wr, g_pipeline.dut.G_SET.G_COPY[0].pipe.lanes_clear);
+          $display("  res_ready=%0b  result beat=%0b  l3_armed=%0b  pool reading=%0b holds a set=%0b",
+                   res_ready, g_pipeline.dut.G_SET.G_COPY[0].pipe.wide_rd_valid, g_pipeline.dut.G_SET.G_COPY[0].pipe.l3_armed, g_pipeline.dut.G_SET.G_COPY[0].pipe.ps_reading, g_pipeline.dut.G_SET.G_COPY[0].pipe.ps_avail);
           // The host side of L0 and the mesh's staging side of L1.
           $display("  host credits=%0d sets_out=%0d granted=%0d staging=%0d north_queue_empty=%0b west_queue_empty=%0b",
                    host_cnt, g_pipeline.dut.G_SET.G_COPY[0].pipe.sets_out, g_pipeline.dut.G_SET.G_COPY[0].pipe.l0_out, g_pipeline.dut.G_SET.G_COPY[0].pipe.l1_cnt, g_pipeline.dut.G_SET.G_COPY[0].pipe.north_queue_empty, g_pipeline.dut.G_SET.G_COPY[0].pipe.west_queue_empty);
@@ -1010,6 +1020,7 @@ module TB_sienna #(
       int wn[SRAM_DEPTH];  // results of the pass written so far, per element
       int beat[TR_IDS];  // beats of each set id read from the mesh so far
       int pj[NUM_LANES];  // dropout inputs of the pooled set so far, per lane
+      logic [DATA_WIDTH-1:0] ps_bank[$];  // pool_stream reads a bank before pooling accepts its set: the banks read and not accepted, a copy each
       int q_id[$], q_i[$];
       bit q_pk[$];
       logic [$clog2(TR_IDS)-1:0] h_id[$];  // int8 residual: hold beats inside requantize, their set id and beat index
@@ -1029,6 +1040,7 @@ module TB_sienna #(
           h_i.delete();
           a_q1.delete();
           a_q2.delete();
+          ps_bank.delete();
         end else begin
           for (int t = 0; t < TR_TPD * TR_TPD; t++)
             if (tr_we[t]) begin
@@ -1078,11 +1090,14 @@ module TB_sienna #(
             a_q1.push_back(dut.G_SET.G_COPY[0].pipe.add_q1_s);
             a_q2.push_back(dut.G_SET.G_COPY[0].pipe.add_q2_s);
           end
+          if (dut.G_SET.G_COPY[0].pipe.ps_start)
+            for (int e = 0; e < SRAM_DEPTH; e++) ps_bank.push_back(dut.G_SET.G_COPY[0].pipe.act_view[dut.G_SET.G_COPY[0].pipe.act_rd_base+e]);
           if (dut.G_SET.G_COPY[0].pipe.p_accept) begin
             for (int l = 0; l < NUM_LANES; l++) pj[l] = 0;
-            if (tr_on && tr_fd)
-              for (int e = 0; e < SRAM_DEPTH; e++)
-                $fdisplay(tr_fd, "A %s %0d %0d %h", tr_pass, tr_k[int'(dut.G_SET.G_COPY[0].pipe.p_next_id)], e, dut.G_SET.G_COPY[0].pipe.act_view[dut.G_SET.G_COPY[0].pipe.act_rd_base+e]);
+            for (int e = 0; e < SRAM_DEPTH; e++) begin
+              automatic logic [DATA_WIDTH-1:0] aw = dut.G_SET.G_COPY[0].pipe.POOL_BYPASS ? dut.G_SET.G_COPY[0].pipe.act_view[dut.G_SET.G_COPY[0].pipe.act_rd_base+e] : ps_bank.pop_front();
+              if (tr_on && tr_fd) $fdisplay(tr_fd, "A %s %0d %0d %h", tr_pass, tr_k[int'(dut.G_SET.G_COPY[0].pipe.p_next_id)], e, aw);
+            end
           end
           for (int l = 0; l < NUM_LANES; l++)
             if (dut.G_SET.G_COPY[0].pipe.dropout_in_valid[l]) begin
@@ -1114,15 +1129,15 @@ module TB_sienna #(
     task automatic print_lane_status(input string reason);
       if (!lane_fd) return;
       $fdisplay(lane_fd,
-                "---- %0t  (%s)  current_state=%0d  lane sets queued=%b  streaming_complete=%0b ----",
-                $time, reason, dut_stage, g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_v, g_pipeline.dut.G_SET.G_COPY[0].pipe.streaming_complete);
+                "---- %0t  (%s)  current_state=%0d  lane sets queued=%b  pool done=%0b ----",
+                $time, reason, dut_stage, g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_v, g_pipeline.dut.G_SET.G_COPY[0].pipe.pool_done);
       for (int lane = 0; lane < NUM_LANES; lane++) begin
         $fdisplay(
             lane_fd,
-            "  lane=%0d fill_count=%0d collector entry=%0d index=%0d load_finalized=%0b result due=%0b | L4 %0d L5 %0d pool-in %0d | maxpool out %0d of %0d | dropout_out_count=%0d",
+            "  lane=%0d fill_count=%0d collector entry=%0d index=%0d load_finalized=%0b result due=%0b | L4 %0d L5 %0d pool-in %0d | into dropout %0d of %0d | out %0d",
             lane, g_pipeline.dut.G_SET.G_COPY[0].pipe.fill_count[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_hp[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.cq_d[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.load_finalized[lane],
             g_pipeline.dut.G_SET.G_COPY[0].pipe.l5_want[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.l4_cnt[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.l5_out[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.pin_cnt[lane],
-            g_pipeline.dut.G_SET.G_COPY[0].pipe.mp_out_count[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.lane_windows_total[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.dropout_out_count[lane]);
+            g_pipeline.dut.G_SET.G_COPY[0].pipe.drp_in_n[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.lane_windows_total[lane], g_pipeline.dut.G_SET.G_COPY[0].pipe.drp_out_n[lane]);
       end
     endtask
 
@@ -1766,7 +1781,7 @@ module TB_sienna #(
       reset();
       activation_function_i = k_activation_code[CONTROL_WIDTH-1:0];
       training_mode_i       = k_training_mode[0];
-      repeat (100) @(posedge clk_i);
+      repeat (100 + TB_L5) @(posedge clk_i);  // each consumer advertises a slot a cycle: the longest link sets the wait
       if (!lanes_home(why)) begin
         failed++;
         $display("  [FAIL] Lane links not re-advertised after the second reset: %s", why);
@@ -2504,7 +2519,7 @@ module TB_sienna #(
     // Cycles with sets left but no A row taken, by cause, printed at the end.
     int st_credit = 0, st_staging = 0, st_bias = 0, st_tile = 0, st_input = 0, st_rows = 0, st_idle = 0;
     always_ff @(posedge clk_i) begin
-      if (rstn_i && dut.G_LAYER.sched.active && !a_lnk.put && dut.G_LAYER.sched.g_blk < dut.G_LAYER.sched.ct) begin
+      if (rstn_i && dut.G_LAYER.sched.active && !dut.G_LAYER.sched.a_take && dut.G_LAYER.sched.g_blk < dut.G_LAYER.sched.ct) begin
         if (dut.G_LAYER.sched.pend) st_input++;  // the set's rows are granted and not all sent
         else if (!dut.G_LAYER.sched.g_l0_ok && dut.G_LAYER.pipe.entry_full) st_credit++;  // the entry withholds the staging credit
         else if (!dut.G_LAYER.sched.g_l0_ok) st_staging++;
@@ -2512,7 +2527,7 @@ module TB_sienna #(
         else if (!dut.G_LAYER.sched.g_tile_ok) st_tile++;
         else st_idle++;
       end
-      if (rstn_i && a_lnk.put) st_rows++;
+      if (rstn_i && dut.G_LAYER.sched.a_take) st_rows++;
     end
     // Downstream: cycles a stage holds a ready set but cannot pass it on, and why.
     int dn_accbank = 0, dn_resbank = 0, dn_actbusy = 0, dn_actbank = 0, dn_poolbusy = 0, dn_bcast = 0;
@@ -3038,6 +3053,16 @@ module TB_sienna #(
     logic [HOST_WORDS-1:0][DATA_WIDTH-1:0] north_write_data_i;  // operands in the package's format
     logic west_write_enable_i, west_write_reset_i;
     logic [HOST_WORDS-1:0][DATA_WIDTH-1:0] west_write_data_i;
+    // The row buses reach the design just after the edge that changes them: the tasks drive them with blocking assignments at the edge, and a
+    // register that samples a port directly races with that (tool log D21).
+    wire north_we_d, west_we_d, north_rst_d, west_rst_d, wc_we_d;
+    wire [HOST_WORDS-1:0][DATA_WIDTH-1:0] north_data_d, west_data_d;
+    wire [$bits(wc_write_addr_i)-1:0] wc_addr_d;
+    assign #0.1 {north_we_d, west_we_d, north_rst_d, west_rst_d, wc_we_d} =
+        {north_write_enable_i, west_write_enable_i, north_write_reset_i, west_write_reset_i, wc_write_enable_i};
+    assign #0.1 north_data_d = north_write_data_i;
+    assign #0.1 west_data_d  = west_write_data_i;
+    assign #0.1 wc_addr_d    = wc_write_addr_i;
 
     logic [ NUM_LANES-1:0][DATA_WIDTH-1:0] final_result_o;
     logic [ NUM_LANES-1:0]                 result_valid_o;
@@ -3118,14 +3143,14 @@ module TB_sienna #(
         .host                       (host_lnk),  // unpacked sets: the sideband's pack fields and entries 1.. stay zero
         .bias_i                     (bias_i),
         .wc_region                  (wc_lnk),
-        .wc_write_enable_i          (wc_write_enable_i),
-        .wc_write_addr_i            (wc_write_addr_i),
-        .north_write_enable_i       (north_write_enable_i),
-        .north_write_data_i         (north_write_data_i),
-        .north_write_reset_i        (north_write_reset_i),
-        .west_write_enable_i        (west_write_enable_i),
-        .west_write_data_i          (west_write_data_i),
-        .west_write_reset_i         (west_write_reset_i),
+        .wc_write_enable_i          (wc_we_d),
+        .wc_write_addr_i            (wc_addr_d),
+        .north_write_enable_i       (north_we_d),
+        .north_write_data_i         (north_data_d),
+        .north_write_reset_i        (north_rst_d),
+        .west_write_enable_i        (west_we_d),
+        .west_write_data_i          (west_data_d),
+        .west_write_reset_i         (west_rst_d),
         .drained_i                  (1'b0),
         .copy_sel_o                 (),
         .coef_wr_i                  (coef_wr),  // +coef=<file>: the lanes' coefficient memory, loaded after reset
@@ -3548,6 +3573,16 @@ module TB_sienna #(
     logic [WCAW-1:0] wc_write_addr_i = '0;
     logic north_write_enable_i = 0, west_write_enable_i = 0, north_write_reset_i = 0, west_write_reset_i = 0;
     logic [HOST_WORDS-1:0][DATA_WIDTH-1:0] north_write_data_i = '0, west_write_data_i = '0;  // operands in the package's format
+    // The row buses reach the design just after the edge that changes them: the tasks drive them with blocking assignments at the edge, and a
+    // register that samples a port directly races with that (tool log D21).
+    wire north_we_d, west_we_d, north_rst_d, west_rst_d, wc_we_d;
+    wire [HOST_WORDS-1:0][DATA_WIDTH-1:0] north_data_d, west_data_d;
+    wire [$bits(wc_write_addr_i)-1:0] wc_addr_d;
+    assign #0.1 {north_we_d, west_we_d, north_rst_d, west_rst_d, wc_we_d} =
+        {north_write_enable_i, west_write_enable_i, north_write_reset_i, west_write_reset_i, wc_write_enable_i};
+    assign #0.1 north_data_d = north_write_data_i;
+    assign #0.1 west_data_d  = west_write_data_i;
+    assign #0.1 wc_addr_d    = wc_write_addr_i;
     logic [SW-1:0] copy_sel_o;
     logic [COPIES-1:0] pipeline_complete_o;
     logic [COPIES-1:0][$clog2(SETS_IN_FLIGHT+1)-1:0] done_set_id_o;
@@ -3650,14 +3685,14 @@ module TB_sienna #(
         .host                (host),
         .bias_i              (bias_i),
         .wc_region           (wc_region),
-        .wc_write_enable_i   (wc_write_enable_i),
-        .wc_write_addr_i     (wc_write_addr_i),
-        .north_write_enable_i(north_write_enable_i),
-        .north_write_data_i  (north_write_data_i),
-        .north_write_reset_i (north_write_reset_i),
-        .west_write_enable_i (west_write_enable_i),
-        .west_write_data_i   (west_write_data_i),
-        .west_write_reset_i  (west_write_reset_i),
+        .wc_write_enable_i   (wc_we_d),
+        .wc_write_addr_i     (wc_addr_d),
+        .north_write_enable_i(north_we_d),
+        .north_write_data_i  (north_data_d),
+        .north_write_reset_i (north_rst_d),
+        .west_write_enable_i (west_we_d),
+        .west_write_data_i   (west_data_d),
+        .west_write_reset_i  (west_rst_d),
         .drained_i           (drain_chk),
         .copy_sel_o          (copy_sel_o),
         .coef_wr_i           (1'b0),  // the lanes keep their reset coefficient memory

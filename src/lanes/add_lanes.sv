@@ -3,7 +3,8 @@
 // The residual ADD (fmt_pkg::HAS_RESIDUAL_ADD): one int8QuantizedAdder per lane on an add set's requantized beat and its hold_mem beat; the tag rides beside it for QUANT_ADD_LATENCY cycles; busy_o while a beat is inside.
 module add_lanes #(
     parameter int NUM_LANES = 32,
-    parameter int TAG_W     = 1  // the beat's destination as sienna_top packs it: {bypass, bank, packed, element index}
+    parameter int TAG_W     = 1,  // the beat's destination as sienna_top packs it: {bypass, bank, packed, element index}
+    parameter int ZP_LANES  = 8  // lanes that share one copy of the input zero points
 ) (
     input  logic                       clk_i,
     input  logic                       rstn_i,
@@ -11,7 +12,9 @@ module add_lanes #(
     input  logic [NUM_LANES-1:0][fmt_pkg::DATA_WIDTH-1:0] q1_i,  // hold_mem's beat: the conv's requantized codes
     input  logic [NUM_LANES-1:0][fmt_pkg::DATA_WIDTH-1:0] q2_i,  // the add set's beat: the residual's codes through the identity requantize
     input  logic [TAG_W-1:0]           tag_i,
-    input  fmt_pkg::add_params_t words_i,  // the set's ADD words, every lane
+    input  fmt_pkg::add_params_t words_i,  // the set's ADD words, every lane (the input zero points come as copies)
+    input  logic [(NUM_LANES+ZP_LANES-1)/ZP_LANES-1:0][7:0] zp1_i,  // the inputs' zero points: a copy per ZP_LANES lanes
+    input  logic [(NUM_LANES+ZP_LANES-1)/ZP_LANES-1:0][7:0] zp2_i,
     output logic                       valid_o,
     output logic [NUM_LANES-1:0][fmt_pkg::DATA_WIDTH-1:0] result_o,
     output logic [TAG_W-1:0]           tag_o,
@@ -30,8 +33,8 @@ module add_lanes #(
 
   for (genvar k = 0; k < NUM_LANES; k++) begin : LANE
     int8QuantizedAdder u (
-        .clk_i(clk_i), .rstn_i(rstn_i), .valid_i(valid_i), .q1_i(q1_i[k]), .q2_i(q2_i[k]), .zp1_i(fmt_pkg::ap_in1_zero_point(words_i)),
-        .zp2_i(fmt_pkg::ap_in2_zero_point(words_i)), .m1_i(fmt_pkg::ap_in1_mantissa(words_i)), .m2_i(fmt_pkg::ap_in2_mantissa(words_i)), .shift_i(fmt_pkg::ap_shift(words_i)),
+        .clk_i(clk_i), .rstn_i(rstn_i), .valid_i(valid_i), .q1_i(q1_i[k]), .q2_i(q2_i[k]), .zp1_i(zp1_i[k/ZP_LANES]),
+        .zp2_i(zp2_i[k/ZP_LANES]), .m1_i(fmt_pkg::ap_in1_mantissa(words_i)), .m2_i(fmt_pkg::ap_in2_mantissa(words_i)), .shift_i(fmt_pkg::ap_shift(words_i)),
         .zpo_i(fmt_pkg::ap_out_zero_point(words_i)), .act_min_i(fmt_pkg::ap_act_min(words_i)), .act_max_i(fmt_pkg::ap_act_max(words_i)), .result_o(result_o[k]), .done_o(done[k]));
   end
 

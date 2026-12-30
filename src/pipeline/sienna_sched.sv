@@ -46,7 +46,8 @@ module sienna_sched #(
     output logic                    busy_o,
     output logic                    done_o,  // one cycle: the layer's last result has left
 
-    // L10 credits leave a cycle after their grant (registered); the counts inside move with the grant.
+    // The rows are registered as they come in (their puts into the grants and counters were an input path of 0.94 ns); the credits leave in the cycle of
+    // their grant, so a set's last row brings the next set's credits a cycle later, as a register on the credits did.
     credit_link_if.consumer          a_rows,  // L10: one row of N words per put; a set's N credits may come with the last row's put (count 1 + N - 1 = N after it), so the producer counter needs MAX >= N
     credit_link_if.consumer          w_rows,  // L10: one row of N words per put, in the weight stream's order; two cache tiles may be granted, so the producer counter needs MAX 2N
     // int8 only: with each block's bias row on the weight stream
@@ -87,8 +88,11 @@ module sienna_sched #(
     return (x + DIM_W'(N - 1)) / DIM_W'(N);
   endfunction
 
-  // The rows put this cycle, and the first cycle out of reset.
-  logic [N-1:0][DATA_WIDTH-1:0] a_data_i, w_data_i;
+  // The rows, a cycle after their put, and the first cycle out of reset.
+  logic a_put_q, w_put_q;
+  logic [N-1:0][DATA_WIDTH-1:0] a_data_q, w_data_q;
+  logic [N-1:0][fmt_pkg::ACC_DATA_WIDTH-1:0] w_bias_q;
+  fmt_pkg::requant_scale_t [N-1:0] w_scale_q;
   logic live;  // out of reset for a cycle: no row credit before it
   // Configuration and what follows from it.
   logic [DIM_W-1:0] rt, ct, dt, np;  // row tiles, column blocks, weight tiles per block, passes per output tile
@@ -125,7 +129,6 @@ module sienna_sched #(
   logic int_res;  // an int8 residual layer: pass dt-1 holds, pass dt adds
   // The pipeline this layer runs on (sienna_pipe, beside this in sienna_top): a set's start and its sideband, the buses.
   logic                          p_start, p_acc, p_bias_v, p_cached, p_complete, p_complete_q, p_wc_we;  // p_complete_q: set_done_i registered, so the pipe's completion cone stays out of n_out
-  logic [RCW-1:0] a_credit_q, w_credit_q;  // the row credits, registered (the issue cone with the output delay was 1.18 ns)
   logic [N-1:0][ACC_DATA_WIDTH-1:0]       p_bias;
   fmt_pkg::requant_scale_t [N-1:0] p_scale;  // the requantize scales of the set being started
   logic [N-1:0][DATA_WIDTH-1:0]        p_west, p_north;
@@ -164,18 +167,32 @@ module sienna_sched #(
   logic [LFSR_WIDTH-1:0] seed_mul;  // 0x85EBCA6B times the sets started so far, kept by adding the constant per start (no multiplier)
   logic pend;  // a set is granted and not yet started
   logic [RCW-1:0] a_need, w_need;  // its rows still to come
+  logic a_n0, a_n1, w_n0, w_n1;  // a_need, w_need are 0, 1: registers beside them
+  logic [3:0] gt_q;  // per candidate: its cache tile is in
+  logic wt_ok_q;  // the loader's block has a tile to grant and room for its rows
+  logic [DIM_W-1:0] wl_tile1;  // wl_tile + 1
   logic [RW-1:0] a_row;  // its A rows in, for the residual pass's identity row
   logic a_take, w_set_row;  // an A row; a weight row that is the set's B row
   logic w_is_b;  // a weight row is the pending set's B row
   logic s_grant;  // a set's row credits go out this cycle
   logic [DIM_W-1:0] g_blk, g_p;  // the set the next grant is for
-  logic g_res, g_need_w, g_l0_ok, g_bias_ok, g_tile_ok, g_ok, g_ok_res;
+  logic g_res, g_need_w, g_l0_ok, g_bias_ok, g_tile_ok, g_ok;
   logic [DIM_W-1:0] gc_blk[4], gc_p[4];  // its candidates: the next block's first set, this block's pass 0, pass is_p1, pass is_p
   // The block compares as counters, each moved by one with the counters it compares (is_blk1 < ct, the magnitude compare at the head
   // of the issue and loader grants, was the scheduler's limit at 0.8 ns: is_blk1 -> gc_blk_ok -> g_ok -> wt_tg1, 1.03-1.08 ns).
   logic [DIM_W-1:0]        blk_rem, wl_rem;  // ct - is_blk, ct - wl_blk
   logic signed [DIM_W:0]   wl_ahead;  // wl_blk - is_blk
+  logic signed [DIM_W:0]   wl_ahead_up, wl_ahead_dn;  // it plus 1, less 1
+  // Their compares, each a register that moves with its counters: no compare stands ahead of a grant or a counter's enable (0.89-0.97 ns at 0.8).
   logic blk_lt_ct, blk1_lt_ct, wl_lt_ct, wl_le_blk, wl_le_blk1, wl_eq_blk, wl_eq_blk1;
+  logic wl_full, wl_full1;  // wl_tile == dt, wl_tile1 == dt
+  logic d_is0, d_is1;  // dt == 0, dt == 1
+  logic p1_dt;  // is_p1 == dt
+  logic wl_due_c, wl_may_c, wl_row_last;  // wl_bias_due and wl_may as a cached layer has them; wl_row == N - 1, a register
+  logic wl_step;  // wl_next, a cycle later: the loader's counters move on it, and the loader decides nothing in that cycle
+  logic start_q;  // p_start, a cycle later: the seed product and the count of sets out move on it
+  logic res_wait;  // a residual set may be granted next: no new tile grant
+  logic wl_next, is_next;  // the loader's, the issuer's block is done: its counters step
   logic [3:0] gc_res, gc_bias, gc_tile, gc_blk_ok, gc_wl_le;  // g_res, g_bias_ok, g_tile_ok, g_blk < ct and wl_blk <= g_blk for each
   logic [1:0] gc_sel;  // which one it is, from registers only
 
@@ -186,8 +203,17 @@ module sienna_sched #(
       $fatal(1, "sienna_top: the row links need data %0d bits and credit %0d, found A %0d and %0d, W %0d and %0d", N * DATA_WIDTH, RCW,
              $bits(a_rows.data), $bits(a_rows.credit), $bits(w_rows.data), $bits(w_rows.credit));
 `endif
-  assign a_data_i = a_rows.data;
-  assign w_data_i = w_rows.data;
+  always_ff @(posedge clk_i or negedge rstn_i)
+    if (!rstn_i) {a_put_q, w_put_q} <= '0;
+    else {a_put_q, w_put_q} <= {a_rows.put, w_rows.put};
+  always_ff @(posedge clk_i) begin
+    if (a_rows.put) a_data_q <= a_rows.data;
+    if (w_rows.put) begin
+      w_data_q  <= w_rows.data;
+      w_bias_q  <= w_bias_i;
+      w_scale_q <= w_req_scale_i;
+    end
+  end
   always_ff @(posedge clk_i or negedge rstn_i)
     if (!rstn_i) live <= 1'b0;
     else live <= 1'b1;
@@ -265,14 +291,41 @@ module sienna_sched #(
   end
   // The loader may start block b once the issuer has finished block b-2, whose half it overwrites, and (cached) has opened the half's fill on its region's credit.
   // Uncached, block b's bias row follows block b-1's last B row in the stream, so its credit waits until that set's are granted.
-  assign blk_lt_ct  = blk_rem != '0;  // is_blk < ct
-  assign blk1_lt_ct = |blk_rem[DIM_W-1:1];  // is_blk1 < ct: ct - is_blk > 1
-  assign wl_lt_ct   = wl_rem != '0;  // wl_blk < ct
-  assign wl_le_blk  = wl_ahead <= 0;  // wl_blk <= is_blk
-  assign wl_le_blk1 = wl_ahead <= 1;  // wl_blk <= is_blk1
-  assign wl_eq_blk  = wl_ahead == 0;
-  assign wl_eq_blk1 = wl_ahead == 1;
-  assign wl_pre = active && wl_lt_ct && wl_le_blk1 && (cached || gc_wl_le[gc_sel]);
+  //   blk_lt_ct: is_blk < ct (blk_rem > 0); blk1_lt_ct: is_blk1 < ct (blk_rem > 1); wl_lt_ct: wl_blk < ct (wl_rem > 0)
+  //   wl_le_blk, wl_le_blk1: wl_blk <= is_blk, is_blk1 (wl_ahead <= 0, 1); wl_eq_blk, wl_eq_blk1: equal to them (wl_ahead == 0, 1)
+  // The block step is decided in one cycle and moves the counters in the next: the decision waits on a row's arrival, the bias and, uncached, the
+  // issuer's candidate, and drove every loader counter through their adders (0.877 ns at N8, longer with DIM_W). One cycle per block.
+  assign wl_next = active && wl_may && (!bias_q || wl_bias_done || wl_take_bias) && (!cached || ((wl_take_tile && wl_row_last) ? wl_full1 : wl_full));
+  always_ff @(posedge clk_i or negedge rstn_i)
+    if (!rstn_i) {wl_step, start_q} <= '0;
+    else {wl_step, start_q} <= {wl_next, p_start};
+  assign wl_due_c = active && !wl_step && wl_lt_ct && wl_le_blk1 && bias_q && !wl_bias_done;
+  assign wl_may_c = active && !wl_step && wl_lt_ct && wl_le_blk1 && wl_opened;
+  assign is_next = active && p_start && p_last && r_last;
+  assign wl_ahead_up = wl_ahead + (DIM_W+1)'(1);
+  assign wl_ahead_dn = wl_ahead - (DIM_W+1)'(1);
+  always_ff @(posedge clk_i or negedge rstn_i)
+    if (!rstn_i) begin
+      {blk_lt_ct, blk1_lt_ct, wl_lt_ct, wl_eq_blk1} <= '0;
+      {wl_le_blk, wl_le_blk1, wl_eq_blk} <= '1;
+      {wl_full, d_is0} <= '1;
+      {wl_full1, d_is1, p1_dt} <= '0;
+    end else if (c_load3) begin
+      {blk_lt_ct, wl_lt_ct} <= {2{c_c != '0}};
+      blk1_lt_ct <= |c_c[DIM_W-1:1];
+      {wl_le_blk, wl_le_blk1, wl_eq_blk, wl_eq_blk1} <= 4'b1110;
+      {wl_full, d_is0} <= {2{c_p_dt}};
+      {wl_full1, d_is1, p1_dt} <= {3{c_p_dlast}};
+    end else if (active) begin
+      if (is_next) {blk_lt_ct, blk1_lt_ct} <= {blk1_lt_ct, blk_rem > DIM_W'(2)};
+      if (wl_step) wl_lt_ct <= |wl_rem[DIM_W-1:1];
+      if (wl_step && !is_next) {wl_le_blk, wl_le_blk1, wl_eq_blk, wl_eq_blk1} <= {wl_ahead < 0, wl_le_blk, wl_ahead == -1, wl_eq_blk};
+      if (is_next && !wl_step) {wl_le_blk, wl_le_blk1, wl_eq_blk, wl_eq_blk1} <= {wl_le_blk1, wl_ahead <= 2, wl_eq_blk1, wl_ahead == 2};
+      if (wl_step) {wl_full, wl_full1} <= {d_is0, d_is1};
+      else if (wl_take_tile && wl_row_last) {wl_full, wl_full1} <= {wl_full1, wl_tile1 == dt_m1};
+      if (p_start) p1_dt <= p_last ? d_is1 : (is_p1 == dt_m1);
+    end
+  assign wl_pre = active && !wl_step && wl_lt_ct && wl_le_blk1 && (cached || gc_wl_le[gc_sel]);
   assign wl_put = wl_pre && cached && !wl_opened && wc_has[wl_blk[0]];
   assign wl_may = wl_pre && (!cached || wl_opened);
   assign wl_bias_due = wl_pre && bias_q && !wl_bias_done;  // the next weight row the loader expects is its block's bias
@@ -280,13 +333,13 @@ module sienna_sched #(
   // ── Set issuer: for each block, row tile and pass, N rows of A (and B if not cached) on the credits it grants, then the start ──
   assign is_res_pass    = res_q && p_dt;
   assign is_cached_pass = cached && !is_res_pass;
-  assign a_take         = a_rows.put;
+  assign a_take         = a_put_q;
   // A weight row is the pending set's B row while it needs any (they precede the next bias row in the stream), else the loader's.
-  assign w_is_b         = !cached && pend && (w_need != '0);
-  assign wl_take_bias   = w_rows.put && !w_is_b && wl_bias_due;
-  assign wl_take_tile   = w_rows.put && cached && !wl_bias_due;
-  assign w_set_row      = w_rows.put && w_is_b;
-  assign p_start        = pend && (a_need == RCW'(int'(a_take))) && (w_need == RCW'(int'(w_set_row)));
+  assign w_is_b         = !cached && pend && !w_n0;
+  assign wl_take_bias   = w_put_q && !w_is_b && wl_bias_due;
+  assign wl_take_tile   = w_put_q && cached && !wl_due_c;
+  assign w_set_row      = w_put_q && w_is_b;
+  assign p_start        = pend && (a_take ? a_n1 : a_n0) && (w_set_row ? w_n1 : w_n0);  // the last rows due arrive now, or are in
 
   // The set the next grant is for: the one after the pending set, else the issuer's.
   always_comb begin
@@ -304,9 +357,9 @@ module sienna_sched #(
   assign gc_p   = '{'0, '0, is_p1, is_p};
   assign gc_sel = !pend ? 2'd3 : !p_last ? 2'd2 : r_last ? 2'd0 : 2'd1;
   for (genvar k = 0; k < 4; k++) begin : G_GC
-    assign gc_res[k]    = res_q && (gc_p[k] == dt);
+    assign gc_res[k]    = res_q && ((k == 3) ? p_dt : (k == 2) ? p1_dt : d_is0);  // gc_p[k] == dt
     assign gc_bias[k]   = !bias_q || bias_in[gc_blk[k][0]] || (wl_take_bias && ((k == 0) ? wl_eq_blk1 : wl_eq_blk));  // its bias row in, or arriving now
-    assign gc_tile[k]   = !(cached && !gc_res[k]) || tiles_in[gc_blk[k][0]] > gc_p[k];
+    assign gc_tile[k]   = !(cached && !gc_res[k]) || gt_q[k];
     assign gc_blk_ok[k] = (k == 0) ? blk1_lt_ct : blk_lt_ct;  // gc_blk[k] < ct (gc_blk[0] is is_blk1, the others is_blk)
     assign gc_wl_le[k]  = (k == 0) ? wl_le_blk1 : wl_le_blk;  // wl_blk <= gc_blk[k]
   end
@@ -316,30 +369,34 @@ module sienna_sched #(
   assign g_bias_ok = gc_bias[gc_sel];
   assign g_tile_ok = gc_tile[gc_sel];
   assign g_ok      = live && active && gc_blk_ok[gc_sel] && (!pend || p_start) && g_l0_ok && g_bias_ok && g_tile_ok;
-  // g_ok && g_res without the tile check: a residual candidate's gc_tile is 1 (it needs no cache tile), so the loader's grant does not
-  // wait on the tiles_in select and its compare (is_blk -> tiles_in[..] -> gc_tile -> g_ok -> wt_grant -> wt_tg was fp32's 0.981).
-  assign g_ok_res  = g_res && live && active && gc_blk_ok[gc_sel] && (!pend || p_start) && g_l0_ok && g_bias_ok;
-  // A residual pass writes identity rows on the north bus, so it waits for no cache tile row to be outstanding, and holds back new tile grants.
-  assign s_grant   = g_ok && (!g_res || wt_out == '0);
+  // A residual pass writes identity rows on the north bus, so it waits for no cache tile row to be outstanding or being granted, and
+  // holds back new tile grants (res_wait, a register). The tile grant looks at registers only: it used to wait on the whole set grant, whose
+  // depth it then added to its own counters. A grant in res_wait's first cycle only makes the residual set wait for that tile's rows.
+  assign s_grant   = g_ok && (!g_res || (wt_out == '0 && !wt_grant));
   assign wb_grant  = live && wl_may && bias_q && !wl_bias_done && !wb_gr;
-  assign wt_grant  = live && wl_may && cached && (!bias_q || wl_bias_done) && (wt_tg < dt) && (int'(wt_out) <= N) &&
-                     !g_ok_res && !(pend && is_res_pass);
-  // One grant per stream per cycle: a set's, a bias row's or a tile's are never due together, so the counts never add.
-  always_ff @(posedge clk_i or negedge rstn_i)  // the credits a cycle after the grant; the counts below move with the grant
-    if (!rstn_i) {a_credit_q, w_credit_q} <= '0;
+  assign wt_grant  = live && wl_may_c && cached && (!bias_q || wl_bias_done) && wt_ok_q && !res_wait && !(pend && is_res_pass);
+  always_ff @(posedge clk_i or negedge rstn_i)
+    if (!rstn_i) res_wait <= 1'b0;
+    else res_wait <= g_res && active && gc_blk_ok[gc_sel] && (!pend || a_n0 || a_n1) && g_l0_ok && g_bias_ok;  // from the pending set's last row on
+  // The tile checks as registers, a cycle behind the counts. Both counts only move the safe way (a tile more is in, a row fewer is out) but at
+  // the events that clear the flag for a cycle: a start or a load changes the candidates and frees a half, a grant takes room.
+  always_ff @(posedge clk_i or negedge rstn_i)
+    if (!rstn_i) {gt_q, wt_ok_q} <= '0;
     else begin
-      a_credit_q <= s_grant ? RCW'(N) : '0;
-      w_credit_q <= (s_grant && g_need_w) || wt_grant ? RCW'(N) : RCW'(int'(wb_grant));
+      for (int k = 0; k < 4; k++) gt_q[k] <= active && !p_start && (tiles_in[gc_blk[k][0]] > gc_p[k]);
+      wt_ok_q <= active && !wt_grant && (wt_tg < dt) && (int'(wt_out) <= N);
     end
-  assign a_rows.credit = a_credit_q;
-  assign w_rows.credit = w_credit_q;
+  // One grant per stream per cycle: a set's, a bias row's or a tile's are never due together, so the counts never add.
+  assign a_rows.credit = s_grant ? RCW'(N) : '0;
+  // g_need_w is never a residual set's, so its grant is g_ok: the residual's wait for the cache rows stays out of this output.
+  assign w_rows.credit = ((g_ok && g_need_w) || wt_grant) ? RCW'(N) : RCW'(int'(wb_grant));
 
   // Drive the pipeline: A rows on west; B rows, identity rows or cache fills on north.
   always_comb begin
     p_west_we  = a_take;
-    p_west     = a_data_i;
+    p_west     = a_data_q;
     p_north_we = (a_take && is_res_pass) || w_set_row;
-    p_north    = w_data_i;
+    p_north    = w_data_q;
     if (a_take && is_res_pass)
       for (int c = 0; c < N; c++) p_north[c] = (c == int'(a_row)) ? ONE : '0;
     p_wc_we    = wl_take_tile;
@@ -386,6 +443,7 @@ module sienna_sched #(
       wl_bias_done <= 1'b0;
       wl_tile <= '0;
       wl_row <= '0;
+      wl_row_last <= N == 1;
       wl_opened <= 1'b0;
       tiles_in[0] <= '0;
       tiles_in[1] <= '0;
@@ -401,6 +459,8 @@ module sienna_sched #(
       wt_out <= '0;
       pend <= 1'b0;
       a_need <= '0;
+      {a_n0, a_n1, w_n0, w_n1} <= 4'b1010;
+      wl_tile1 <= DIM_W'(1);
       w_need <= '0;
       a_row <= '0;
       n_out <= '0;
@@ -408,7 +468,7 @@ module sienna_sched #(
       done_o <= 1'b0;
     end else begin
       done_o <= 1'b0;
-      if (c_load3 && !active) begin
+      if (c_load3) begin
         automatic logic [DIM_W-1:0] r, c, d;
         {r, c, d} = {c_r, c_c, c_d};
         active <= 1'b1;
@@ -442,6 +502,7 @@ module sienna_sched #(
         wl_bias_done <= 1'b0;
         wl_tile <= '0;
         wl_row <= '0;
+        wl_row_last <= N == 1;
         wl_opened <= 1'b0;
         tiles_in[0] <= '0;
         tiles_in[1] <= '0;
@@ -457,47 +518,52 @@ module sienna_sched #(
         wt_out <= '0;
         pend <= 1'b0;
         a_need <= '0;
+        {a_n0, a_n1, w_n0, w_n1} <= 4'b1010;
+        wl_tile1 <= DIM_W'(1);
         w_need <= '0;
         a_row <= '0;
         n_out <= '0;
         seed_mul <= '0;
       end else if (active) begin
-        automatic logic signed [DIM_W:0] ahead;  // wl_blk - is_blk after this edge's steps
-        ahead = wl_ahead;
         // Loader: a block is loaded once its bias (if any) and, for a cached layer, its tiles are in.
         begin
-          automatic logic bias_now = wl_bias_done || wl_take_bias;
-          automatic logic last_row = wl_take_tile && (wl_row == RW'(N - 1));
-          automatic logic [DIM_W-1:0] tiles_now = wl_tile + DIM_W'(last_row);
+          automatic logic last_row = wl_take_tile && wl_row_last;
+          automatic logic [DIM_W-1:0] tiles_now = last_row ? wl_tile1 : wl_tile;
           if (wl_take_bias) begin
-            for (int c = 0; c < N; c++) bias_buf[wl_blk[0]][c] <= BIAS_ROW ? (ACC_DATA_WIDTH'(w_data_i[c]) << BIAS_SHIFT) : w_bias_i[c];
+            for (int c = 0; c < N; c++) bias_buf[wl_blk[0]][c] <= BIAS_ROW ? (ACC_DATA_WIDTH'(w_data_q[c]) << BIAS_SHIFT) : w_bias_q[c];
             bias_in[wl_blk[0]] <= 1'b1;
           end
           if (last_row) tiles_in[wl_blk[0]] <= tiles_now;
           if (wl_put) wl_opened <= 1'b1;
           wt_out <= wt_out + (wt_grant ? TOW'(N) : '0) - TOW'(wl_take_tile);
-          if (wl_may && (!bias_q || bias_now) && (!cached || tiles_now == dt)) begin
+          if (wl_step) begin
             wl_blk <= wl_blk + 1'b1;
             wl_rem <= wl_rem - 1'b1;
-            ahead = ahead + 1;
             wl_bias_done <= 1'b0;
-            wl_tile <= '0;
-            wl_row <= '0;
-            wl_opened <= 1'b0;
             wb_gr <= 1'b0;
-            wt_tg <= '0;
-            wt_tg1 <= DIM_W'(1);
           end else begin
             if (wl_take_bias) wl_bias_done <= 1'b1;
             if (wb_grant) wb_gr <= 1'b1;
             else if (wl_take_bias) wb_gr <= 1'b0;
+          end
+          if (wl_step) begin
+            wl_tile <= '0;
+            wl_tile1 <= DIM_W'(1);
+            wl_row <= '0;
+            wl_row_last <= N == 1;
+            wl_opened <= 1'b0;
+            wt_tg <= '0;
+            wt_tg1 <= DIM_W'(1);
+          end else begin
             if (wt_grant) begin
               wt_tg  <= wt_tg1;
               wt_tg1 <= wt_tg1 + 1'b1;
             end
             if (wl_take_tile) begin
               wl_row <= last_row ? '0 : wl_row + 1'b1;
+              wl_row_last <= (N == 1) || (int'(wl_row) == N - 2);
               wl_tile <= tiles_now;
+              if (last_row) wl_tile1 <= wl_tile1 + 1'b1;
             end
           end
         end
@@ -505,18 +571,24 @@ module sienna_sched #(
         if (s_grant) begin
           pend <= 1'b1;
           a_need <= RCW'(N);
+          {a_n0, a_n1} <= {1'b0, N == 1};
+          {w_n0, w_n1} <= {!g_need_w, g_need_w && (N == 1)};
           w_need <= g_need_w ? RCW'(N) : '0;
           a_row <= '0;
         end else begin
           if (p_start) pend <= 1'b0;
           if (a_take) begin
             a_need <= a_need - 1'b1;
+            {a_n0, a_n1} <= {a_n1, a_need == RCW'(2)};
             a_row <= a_row + 1'b1;
           end
-          if (w_set_row) w_need <= w_need - 1'b1;
+          if (w_set_row) begin
+            w_need <= w_need - 1'b1;
+            {w_n0, w_n1} <= {w_n1, w_need == RCW'(2)};
+          end
         end
+        if (start_q) seed_mul <= seed_mul + LFSR_WIDTH'(32'h85EBCA6B);  // the next start is at least a set's N rows away
         if (p_start) begin
-          seed_mul <= seed_mul + LFSR_WIDTH'(32'h85EBCA6B);
           if (p_last) begin
             is_p <= '0;
             is_p1 <= DIM_W'(1);
@@ -529,7 +601,6 @@ module sienna_sched #(
               is_blk  <= is_blk1;
               is_blk1 <= is_blk1 + 1'b1;
               blk_rem <= blk_rem - 1'b1;
-              ahead = ahead - 1;
               // This half is free for block is_blk + 2 once its sets are broadcast.
               tiles_in[is_blk[0]] <= '0;
               bias_in[is_blk[0]] <= 1'b0;
@@ -545,9 +616,14 @@ module sienna_sched #(
             p_dt <= is_p1 == dt;
           end
         end
-        n_out <= n_out + NOW'(p_start) - NOW'(p_complete_q);
-        wl_ahead <= ahead;
-        if (blk_rem == '0 && n_out == '0) begin  // is_blk == ct
+        n_out <= n_out + NOW'(signed'({1'b0, start_q}) - signed'({1'b0, p_complete_q}));  // one adder
+        // wl_blk - is_blk after this edge's steps: both sums stand ready, the late block flags only pick one.
+        unique case ({wl_step, is_next})
+          2'b10:   wl_ahead <= wl_ahead_up;
+          2'b01:   wl_ahead <= wl_ahead_dn;
+          default: ;
+        endcase
+        if (!blk_lt_ct && n_out == '0 && !start_q) begin  // is_blk == ct
           active <= 1'b0;
           done_o <= 1'b1;
         end
@@ -558,13 +634,13 @@ module sienna_sched #(
   // D-8: the requantize words carry no reset, so rstn_i is no hold enable on them; readers wait for bias_in, set by the same beat.
   always_ff @(posedge clk_i)
     if (wl_take_bias) begin
-      scale_buf[wl_blk[0]] <= w_req_scale_i;
+      scale_buf[wl_blk[0]] <= w_scale_q;
     end
 
   assign busy_o = active || c_load || c_load2 || c_load3;  // busy from the cycle after the load, before active sets
   always_ff @(posedge clk_i or negedge rstn_i)
     if (!rstn_i) {c_load, c_load2, c_load3} <= '0;
-    else {c_load, c_load2, c_load3} <= {cfg_load_i && !active, c_load && !active, c_load2 && !active};
+    else {c_load, c_load2, c_load3} <= {cfg_load_i && !active, c_load && !active, c_load2 && !active && !c_load3};  // c_load3: never while active
   always_ff @(posedge clk_i)  // no reset: read only with c_load2
     if (c_load) {c_r, c_c, c_d} <= {tiles(c_m), tiles(c_n), tiles(c_kb)};
   always_ff @(posedge clk_i)  // no reset: read only with c_load3
@@ -613,7 +689,7 @@ module sienna_sched #(
     else $error("sienna_top: a cache fill and a set's B row on the north bus in one cycle");
   always_ff @(posedge clk_i or negedge rstn_i)
     if (!rstn_i) {ap_q, ap_ok_q, wp_q, wp_ok_q} <= '0;
-    else {ap_q, ap_ok_q, wp_q, wp_ok_q} <= {a_take, pend && a_need != '0, w_rows.put,
+    else {ap_q, ap_ok_q, wp_q, wp_ok_q} <= {a_take, pend && a_need != '0, w_put_q,
                                             w_is_b || (cached ? (wl_bias_due ? wb_gr : wt_out != '0) : (wl_bias_due && wb_gr))};
   a_a_granted: assert property (@(posedge clk_i) disable iff (!rstn_i) ap_q |-> ap_ok_q)
     else $error("sienna_top: an A row arrived with no A row credit granted (no set granted, or its N rows already in)");
@@ -631,7 +707,7 @@ module sienna_sched #(
     else chk_bias_v <= active && wl_take_bias && BIAS_ROW;
   always_ff @(posedge clk_i) begin  // no reset: read only with chk_bias_v
     chk_bias_h <= wl_blk[0];
-    chk_bias_row <= w_data_i;
+    chk_bias_row <= w_data_q;
   end
   for (genvar c = 0; c < N; c++) begin : G_A_BIAS
     a_bias_widened: assert property (@(posedge clk_i) disable iff (!rstn_i)
@@ -646,11 +722,31 @@ module sienna_sched #(
   a_blk_flags: assert property (@(posedge clk_i) disable iff (!rstn_i) active |->
       (blk_lt_ct == (is_blk < ct)) && (blk1_lt_ct == (is_blk1 < ct)) && (wl_lt_ct == (wl_blk < ct)) && (wl_le_blk == (wl_blk <= is_blk))
       && (wl_le_blk1 == (wl_blk <= is_blk1)) && (wl_eq_blk == (wl_blk == is_blk)) && (wl_eq_blk1 == (wl_blk == is_blk1))
-      && ((blk_rem == '0) == (is_blk == ct)))
+      && ((blk_rem == '0) == (is_blk == ct)) && (wl_full == (wl_tile == dt)) && (wl_full1 == (wl_tile1 == dt)) && (p1_dt == (is_p1 == dt)) && (p_dt == (is_p == dt))
+      && (d_is0 == (dt == '0)) && (d_is1 == (dt == DIM_W'(1))))
     else $error("sienna_sched: a_blk_flags: is_blk %0d wl_blk %0d ct %0d, but blk_rem %0d wl_rem %0d wl_ahead %0d", is_blk, wl_blk, ct, blk_rem,
                 wl_rem, wl_ahead);
-  // The loader's residual check is the set grant's: g_ok_res leaves out only the tile check, which a residual candidate always passes.
-  a_g_ok_res: assert property (@(posedge clk_i) disable iff (!rstn_i) g_ok_res == (g_ok && g_res) && (!g_res || g_tile_ok))
-    else $error("sienna_sched: a_g_ok_res: g_ok_res %0b, but g_ok %0b g_res %0b g_tile_ok %0b", g_ok_res, g_ok, g_res, g_tile_ok);
+  a_need_flags: assert property (@(posedge clk_i) disable iff (!rstn_i) {a_n0, a_n1, w_n0, w_n1} == {a_need == 0, a_need == 1, w_need == 0, w_need == 1})
+    else $error("sienna_sched: a_need_flags: %b for a_need %0d, w_need %0d", {a_n0, a_n1, w_n0, w_n1}, a_need, w_need);
+  for (genvar k = 0; k < 4; k++) begin : G_GT_CHK  // a registered tile flag never says more than the counts do
+    a_gt_q: assert property (@(posedge clk_i) disable iff (!rstn_i) active && gt_q[k] |-> tiles_in[gc_blk[k][0]] > gc_p[k])
+      else $error("sienna_sched: a_gt_q: candidate %0d's tile %0d is not in", k, gc_p[k]);
+  end
+  a_wt_ok: assert property (@(posedge clk_i) disable iff (!rstn_i) active && wt_ok_q |-> (wt_tg < dt) && (int'(wt_out) <= N))
+    else $error("sienna_sched: a_wt_ok: tile %0d of %0d, %0d rows out", wt_tg, dt, wt_out);
+  a_wl_cached: assert property (@(posedge clk_i) disable iff (!rstn_i) (!cached || (wl_due_c == wl_bias_due && wl_may_c == wl_may)) &&
+                                (!active || wl_row_last == (int'(wl_row) == N - 1)))
+    else $error("sienna_sched: a_wl_cached: a cached layer's bias due %b, may %b or last row %b against %b, %b, row %0d", wl_due_c, wl_may_c,
+                wl_row_last, wl_bias_due, wl_may, wl_row);
+  a_step_idle: assert property (@(posedge clk_i) disable iff (!rstn_i) wl_step |-> !(w_put_q && !w_is_b))
+    else $error("sienna_sched: a_step_idle: a bias or tile row arrived in the loader's step cycle");
+  a_start_apart: assert property (@(posedge clk_i) disable iff (!rstn_i) start_q |-> !p_start)
+    else $error("sienna_sched: a_start_apart: starts on consecutive cycles, the seed product is one behind");
+  a_load_idle: assert property (@(posedge clk_i) disable iff (!rstn_i) c_load3 |-> !active)
+    else $error("sienna_sched: a_load_idle: a configuration loaded while active");
+  a_res_bus: assert property (@(posedge clk_i) disable iff (!rstn_i) (pend && is_res_pass) |-> wt_out == '0)
+    else $error("sienna_sched: a_res_bus: %0d cache rows outstanding under a residual set", wt_out);
+  a_tile1: assert property (@(posedge clk_i) disable iff (!rstn_i) wl_tile1 == DIM_W'(wl_tile + 1'b1))
+    else $error("sienna_sched: a_tile1: %0d after wl_tile %0d", wl_tile1, wl_tile);
 `endif
 endmodule
